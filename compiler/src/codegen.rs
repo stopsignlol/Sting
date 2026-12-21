@@ -466,14 +466,66 @@ static int32_t tcp_ask(char const *host, int32_t port, char const *msg) {
     return (int32_t)(unsigned char)buf[0];
 }
 
-static int32_t http_get(char const *host, int32_t port, char const *path) {
+static int sting_http_content_length(char const *h, int n) {
+    int i;
+    for (i = 0; i + 15 < n; i++) {
+        int k;
+        int same = 1;
+        char const *lit = "content-length:";
+        for (k = 0; k < 15; k++) {
+            char c = h[i + k];
+            char d = lit[k];
+            if (c >= 'A' && c <= 'Z') {
+                c = (char)(c - 'A' + 'a');
+            }
+            if (c != d) {
+                same = 0;
+                break;
+            }
+        }
+        if (same) {
+            int v = 0;
+            int any = 0;
+            i += 15;
+            while (i < n && (h[i] == ' ' || h[i] == '\t')) {
+                i++;
+            }
+            while (i < n && h[i] >= '0' && h[i] <= '9') {
+                any = 1;
+                v = v * 10 + (h[i] - '0');
+                i++;
+                if (v > 1048576) {
+                    return v;
+                }
+            }
+            if (any) {
+                return v;
+            }
+        }
+    }
+    return -1;
+}
+
+static int sting_http_exchange(
+    char const *host,
+    int32_t port,
+    char const *path,
+    char *resp,
+    int cap,
+    int *status_out,
+    char **body_out,
+    int *body_len_out
+) {
     SOCKET s;
     char req[512];
-    char resp[512];
     int nreq;
     int got;
     int r;
     int status;
+    char *blank;
+    int header_len;
+    int cl;
+    int body_len;
     if (!path || path[0] == '\0') {
         path = "/";
     }
@@ -500,16 +552,12 @@ static int32_t http_get(char const *host, int32_t port, char const *path) {
         exit(1);
     }
     got = 0;
-    while (got < (int)sizeof(resp) - 1) {
-        r = recv(s, resp + got, (int)sizeof(resp) - 1 - got, 0);
+    while (got < cap - 1) {
+        r = recv(s, resp + got, cap - 1 - got, 0);
         if (r <= 0) {
             break;
         }
         got += r;
-        resp[got] = '\0';
-        if (strstr(resp, "\r\n") != NULL) {
-            break;
-        }
     }
     sting_tcp_close(s);
     if (got < 12) {
@@ -527,7 +575,51 @@ static int32_t http_get(char const *host, int32_t port, char const *path) {
         exit(1);
     }
     status = (resp[9] - '0') * 100 + (resp[10] - '0') * 10 + (resp[11] - '0');
+    blank = strstr(resp, "\r\n\r\n");
+    if (blank == NULL) {
+        header_len = got;
+        body_len = 0;
+        *body_out = resp + got;
+    } else {
+        header_len = (int)(blank - resp);
+        *body_out = blank + 4;
+        body_len = got - (header_len + 4);
+        if (body_len < 0) {
+            body_len = 0;
+        }
+        cl = sting_http_content_length(resp, header_len);
+        if (cl >= 0 && cl < body_len) {
+            body_len = cl;
+        }
+    }
+    *status_out = status;
+    *body_len_out = body_len;
+    return got;
+}
+
+static int32_t http_get(char const *host, int32_t port, char const *path) {
+    char resp[2048];
+    int status;
+    char *body;
+    int body_len;
+    sting_http_exchange(host, port, path, resp, (int)sizeof(resp), &status, &body, &body_len);
+    (void)body;
+    (void)body_len;
     return (int32_t)status;
+}
+
+static int32_t http_get_byte(char const *host, int32_t port, char const *path, int32_t index) {
+    char resp[2048];
+    int status;
+    char *body;
+    int body_len;
+    sting_http_exchange(host, port, path, resp, (int)sizeof(resp), &status, &body, &body_len);
+    (void)status;
+    if (index < 0 || index >= body_len) {
+        fprintf(stderr, "error: http body index out of range\n");
+        exit(1);
+    }
+    return (int32_t)(unsigned char)body[index];
 }
 
 static DWORD WINAPI sting_thread_proc(LPVOID p) {
@@ -973,6 +1065,7 @@ mod tests {
         assert!(c.contains("file_byte("), "{c}");
         assert!(c.contains("tcp_ask("), "{c}");
         assert!(c.contains("http_get("), "{c}");
+        assert!(c.contains("http_get_byte("), "{c}");
         assert!(c.contains("GET %s HTTP/1.1"), "{c}");
         assert!(c.contains("thread_val("), "{c}");
         assert!(c.contains("inet_pton"), "{c}");

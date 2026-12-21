@@ -108,8 +108,15 @@ path        := ident ("::" ident)*
     numeric status code from the status line (`HTTP/1.x NNN`). A response
     that is not HTTP/1.x, a short/garbage reply, or a connect/send failure
     is a runtime error (`error: not an HTTP response` or
-    `error: connection refused`) and `exit(1)` — never a fake 200. No TLS,
-    HTTP/2, cookies, redirects, response-body API, or browser.
+    `error: connection refused`) and `exit(1)` — never a fake 200.
+  - `http_get_byte(host, port, path, index) -> i32` — same HTTP/1.1 GET as
+    `http_get`: one response supplies both the status line and the body.
+    After `\r\n\r\n`, the body is the remaining bytes, truncated by
+    `Content-Length` when that header is present. Returns body[`index`] as
+    `i32` (0–255). An index `< 0` or past the body prints
+    `error: http body index out of range` and `exit(1)` — not a silent 0.
+    The body is not invented. No TLS, HTTP/2, cookies, redirects, chunked
+    decoding, or browser.
   - `thread_val(n) -> i32` — spawn one OS thread that returns `n`, join it,
     return `n`. This is not D4 automatic parallelism. `spawn` is a rejected
     keyword.

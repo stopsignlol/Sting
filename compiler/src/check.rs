@@ -271,7 +271,7 @@ fn claim_name(
 
 fn register_builtins(tables: &mut Tables) {
     let span = Span::point(0);
-    let builtins: [(&str, Vec<Ty>, Vec<String>); 4] = [
+    let builtins: [(&str, Vec<Ty>, Vec<String>); 5] = [
         (
             "file_byte",
             vec![Ty::Str, Ty::I32],
@@ -286,6 +286,11 @@ fn register_builtins(tables: &mut Tables) {
             "http_get",
             vec![Ty::Str, Ty::I32, Ty::Str],
             vec!["host".into(), "port".into(), "path".into()],
+        ),
+        (
+            "http_get_byte",
+            vec![Ty::Str, Ty::I32, Ty::Str, Ty::I32],
+            vec!["host".into(), "port".into(), "path".into(), "index".into()],
         ),
         ("thread_val", vec![Ty::I32], vec!["n".into()]),
     ];
@@ -3045,6 +3050,8 @@ mod tests {
         check_src("fn main() -> i32 { return file_byte(\"x\", 0); }").unwrap();
         check_src("fn main() -> i32 { return tcp_ask(\"127.0.0.1\", 1, \"hi\"); }").unwrap();
         check_src("fn main() -> i32 { return http_get(\"127.0.0.1\", 1, \"/\"); }").unwrap();
+        check_src("fn main() -> i32 { return http_get_byte(\"127.0.0.1\", 1, \"/\", 0); }")
+            .unwrap();
         check_src("fn main() -> i32 { return thread_val(9); }").unwrap();
     }
 

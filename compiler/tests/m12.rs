@@ -405,6 +405,103 @@ fn http_non_http_response_is_error() {
 }
 
 #[test]
+fn http_get_byte_reads_body() {
+    let (listener, port) = serve_once();
+    let src = write_src(
+        "http_body",
+        &format!(
+            "fn main() -> i32 {{ return http_get_byte(\"127.0.0.1\", {port}, \"/\", 0); }}\n"
+        ),
+    );
+    let out = tmp_name("exe", "http_body").with_extension("exe");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on http_get_byte:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let handle = accept_and_write(
+        listener,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nHi!",
+    );
+    let run = Command::new(&out).output().expect("run http body");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+    handle.join().expect("listener thread");
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(code, 72, "expected body[0]='H'=72, stderr:\n{stderr}");
+    assert_ne!(code, 200, "must return body byte, not status");
+}
+
+#[test]
+fn http_get_byte_past_body_is_error() {
+    let (listener, port) = serve_once();
+    let src = write_src(
+        "http_body_oob",
+        &format!(
+            "fn main() -> i32 {{ return http_get_byte(\"127.0.0.1\", {port}, \"/\", 3); }}\n"
+        ),
+    );
+    let out = tmp_name("exe", "http_body_oob").with_extension("exe");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on http_get_byte oob:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let handle = accept_and_write(
+        listener,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nHi!",
+    );
+    let run = Command::new(&out).output().expect("run");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+    handle.join().expect("listener thread");
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_ne!(code, 0, "out-of-range body index must not succeed; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("http body index out of range"),
+        "expected range error, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn http_get_byte_empty_body_is_error() {
+    let (listener, port) = serve_once();
+    let src = write_src(
+        "http_body_empty",
+        &format!(
+            "fn main() -> i32 {{ return http_get_byte(\"127.0.0.1\", {port}, \"/\", 0); }}\n"
+        ),
+    );
+    let out = tmp_name("exe", "http_body_empty").with_extension("exe");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on empty-body program:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let handle = accept_and_write(
+        listener,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let run = Command::new(&out).output().expect("run");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+    handle.join().expect("listener thread");
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_ne!(code, 0, "empty body index 0 must not succeed; stderr:\n{stderr}");
+    assert_ne!(code, 200, "must not invent a body or status; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("http body index out of range"),
+        "expected range error, got:\n{stderr}"
+    );
+}
+
+#[test]
 fn http_connection_refused_is_runtime_error() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().unwrap().port() as i32;

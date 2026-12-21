@@ -4,18 +4,18 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M11 passed (2026-12-21). **Bounded M12 slice** (file/TCP/HTTP GET/thread
-builtins) is implemented on this machine; it is **not** full M12, not
-`std.net`, and not the PLAN.md backend swap.
+M0–M11 passed (2026-12-21). **Bounded M12 slice** (file/TCP/HTTP GET + one
+body byte/thread builtins) is implemented on this machine; it is **not**
+full M12, not `std.net`, and not the PLAN.md backend swap.
 
 M9 generics/traits/comptime remain provisional (D6 open). M10 was an MSVC
 driver fix; remeasured cold compile is overhead removal, not a 10x language
 result. M11 is a **minimal** contract checker, not Lean/SMT/dependent types.
 
-See PROGRESS.md for commands and exit codes. Tests: **125** passed.
-`http_get("127.0.0.1", port, "/")` exits **200**. `tcp_ask` exits **77**.
-`file_byte` exits **65**. `thread_val` exits **9**. Non-HTTP replies and
-connection refused exit **1**, not a fake 200.
+See PROGRESS.md for commands and exit codes. Tests: **128** passed.
+`http_get_byte` on body `Hi!` index 0 exits **72** (`H`). `http_get` exits
+**200**. Out-of-range body index exits **1**, not 0. `tcp_ask` exits **77**.
+`file_byte` exits **65**. `thread_val` exits **9**.
 
 ## Commands
 
@@ -25,9 +25,10 @@ $env:CARGO_BUILD_JOBS = "1"
 cargo test --jobs 1
 ```
 
-HTTP/1.1 GET: `http_get(host, port, path) -> i32` returns the status code.
-Host and path come from the program. Tests start a local listener on
-127.0.0.1. No TLS, HTTP/2, cookies, or redirects.
+HTTP/1.1 GET: `http_get(host, port, path) -> i32` is the status.
+`http_get_byte(host, port, path, index) -> i32` is one body byte from the
+same response. Tests start a local listener on 127.0.0.1. No TLS, HTTP/2,
+cookies, redirects, or chunked decoding.
 
 CLI: `sting [--error-format=human|json] <input.sting> [-o <output.exe>]`
 and `sting fmt <input.sting>`.
@@ -51,9 +52,9 @@ Reasonable next language work, only if the owner asks:
 | Path | Role |
 |---|---|
 | `compiler/src/check.rs` | Types, moves, FFI, generics, traits, comptime, contracts, M12 builtins |
-| `compiler/src/codegen.rs` | C11 + `file_byte` / `tcp_ask` / `http_get` / `thread_val` |
+| `compiler/src/codegen.rs` | C11 + `file_byte` / `tcp_ask` / `http_get` / `http_get_byte` / `thread_val` |
 | `compiler/src/link.rs` | MSVC once-per-process; `cl.exe` + `ws2_32.lib` |
-| `compiler/tests/m12.rs` | File, TCP, HTTP GET, refused/non-HTTP errors |
+| `compiler/tests/m12.rs` | File, TCP, HTTP GET/body, refused/non-HTTP errors |
 | `examples/file_byte.sting` | Local file byte (CWD-relative path) |
 | `examples/thread_val.sting` | Join-thread returns 9 |
 | `compiler/src/inc.rs` | Whole-source-v2 cache; compiler binary fingerprint |
