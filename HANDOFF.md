@@ -4,18 +4,16 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M23 passed (2026-12-21). This pass added an **optional, incomplete**
-Cranelift backend. C remains the default. `--backend=cranelift` uses Cranelift
-0.138.2 and MSVC `link.exe` (same discovery as the C path). It accepts only
-crate-root `fn name() -> i32 { return <expr>; }` with decimal `i32` literals,
-unary `-`, and `+` `-` `*` `/`. Unsupported constructs are a Sting diagnostic
-and no exe; there is no silent C fallback. LLVM is not used. This is not a
-complete backend and not a production swap.
+M0–M24 passed (2026-12-21). This pass extended the **optional, incomplete**
+Cranelift backend with `let` / `let mut` of `i32`, assignment, returning a
+local, and checked overflow / division by zero (same runtime messages as C).
+C remains the default. `--backend=cranelift` still rejects `if`, `while`,
+calls, structs, I/O, and the rest. No silent C fallback. LLVM is not used.
 
-Tests: **218** passed. Cranelift `return_42` exits **42**. Cranelift `add`
-(`2+3*4`) exits **14**. Unsupported `let` with `--backend=cranelift` exits **1**
-with `error: cranelift backend does not yet support \`let\`` and writes no exe.
-Default (no flag) `return_42` still **42** via C.
+Tests: **225** passed. Cranelift `return_42` exits **42**. Default C
+`return_42` exits **42**. Cranelift `let x: i32 = 7 * 7; return x;` exits
+**49**. Cranelift `overflow_add` exits **1** with `error: arithmetic overflow`.
+Cranelift `div_zero` exits **1** with `error: division by zero`.
 
 M9 generics/traits/comptime remain provisional (D6 open). Bounded M12/M13
 I/O and DNS remain; not `std.net`, not TLS. Field assign / `&mut T` remain
@@ -48,17 +46,18 @@ Reasonable next language work, only if the owner asks:
 1. Nested / literal patterns, `..` rest, or tuple types as a language type.
 2. A larger traits or comptime slice.
 3. NLL / reborrow / field-level loans (only with a clear D3-compatible plan).
-4. A larger Cranelift subset (`let`, `if`, calls) behind `--backend=cranelift`,
+4. A larger Cranelift subset (`if`, calls) behind `--backend=cranelift`,
    still with C as default and no silent fallback.
 
 ## File map
 
 | Path | Role |
 |---|---|
-| `compiler/src/cranelift.rs` | Optional Cranelift subset + COFF emit |
+| `compiler/src/cranelift.rs` | Optional Cranelift subset: i32 locals + checked arith |
 | `compiler/src/link.rs` | `cl.exe` C path; `link.exe` for Cranelift objects |
 | `compiler/src/main.rs` | `--backend=c\|cranelift` (default C) |
-| `compiler/tests/m24.rs` | Cranelift 42 / 14 / reject `let` / no C reuse |
+| `compiler/tests/m24.rs` | Cranelift 42 / 14 / 49 / reject `if` / no C reuse |
+| `compiler/tests/m25.rs` | Cranelift locals, overflow, `/0`, default C 42 |
 | `compiler/src/inc.rs` | Whole-source-v2 cache; compiler binary + backend |
 
 Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`,

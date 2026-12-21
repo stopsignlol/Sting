@@ -85,9 +85,10 @@
   a single `return` of a const-evaluable expression.
 - The C backend is the default and the complete language path. Cranelift
   **0.138.2** is an optional `--backend=cranelift` object path: crate-root
-  `fn name() -> i32 { return <expr>; }` with decimal literals, unary `-`, and
-  `+` `-` `*` `/` only. It is incomplete. It does not emit checked overflow
-  aborts; wrapping `iadd`/`isub`/`imul` and Cranelift `sdiv` (trap on `/0`)
-  are not the C runtime messages. Unsupported syntax is a Sting diagnostic
-  and no exe; there is no silent C fallback. LLVM is not used. This is not a
-  production backend swap.
+  `fn name() -> i32` with `let` / `let mut` of `i32`, assignment, `return`,
+  decimal literals, unary `-`, and `+` `-` `*` `/`. Runtime overflow and
+  `/ 0` abort with the same `error: arithmetic overflow` /
+  `error: division by zero` messages as C. It still rejects `if`, `while`,
+  calls, structs, I/O, and the rest of the language. Unsupported syntax is a
+  Sting diagnostic and no exe; there is no silent C fallback. LLVM is not
+  used. This is not a production backend swap.

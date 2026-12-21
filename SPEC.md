@@ -286,15 +286,18 @@ not used. It does not fall back to C.
 
 Cranelift accepts only:
 
-- crate-root `fn name() -> i32 { return <expr>; }`
+- crate-root `fn name() -> i32 { … }`
 - no parameters, generics, contracts, or `extern "C"`
 - no `struct`, `enum`, `mod`, `trait`, or `impl`
-- `<expr>`: decimal `i32` literals, unary `-`, binary `+` `-` `*` `/`
-  (nested; `*` `/` already bind tighter in the AST)
+- body: `let` / `let mut` of `i32`, assignment to an `i32` local, `return`
+- `<expr>`: decimal `i32` literals, local names, unary `-`, binary `+` `-` `*` `/`
 
-Anything else is `error: cranelift backend does not yet support …` with
-`file:line:col` and no exe. Cranelift arithmetic is wrapping; runtime `/ 0`
-is a Cranelift trap, not the C backend's `error: division by zero` abort.
+Anything else (`if`, `while`, calls, …) is
+`error: cranelift backend does not yet support …` with `file:line:col` and no
+exe. Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
+and `exit(1)`. Runtime `/ 0` prints `error: division by zero` and `exit(1)`.
+`INT32_MIN / -1` is overflow. Constant overflow and `/ 0` remain compile-time
+Sting errors from the checker.
 
 `sting fmt <file>` rewrites a program that parses to a canonical layout
 (4-space indent, spaces around binary operators, braces on the same style as

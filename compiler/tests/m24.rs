@@ -75,12 +75,30 @@ fn cranelift_add_exits_14() {
 }
 
 #[test]
-fn cranelift_rejects_let_with_diagnostic_and_no_exe() {
+fn cranelift_let_mul_exits_49() {
     let src = write_src(
-        "let",
-        "fn main() -> i32 {\n    let x: i32 = 1;\n    return x;\n}\n",
+        "let49",
+        "fn main() -> i32 {\n    let x: i32 = 7 * 7;\n    return x;\n}\n",
     );
-    let out = tmp_name("exe", "let_clif").with_extension("exe");
+    let out = tmp_name("exe", "let49_clif").with_extension("exe");
+    let output = compile_backend(&src, &out, "cranelift");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(run_exe(&out), 49);
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+}
+
+#[test]
+fn cranelift_rejects_if_with_diagnostic_and_no_exe() {
+    let src = write_src(
+        "if",
+        "fn main() -> i32 {\n    if 1 {\n        return 1;\n    } else {\n        return 0;\n    }\n}\n",
+    );
+    let out = tmp_name("exe", "if_clif").with_extension("exe");
     let output = compile_backend(&src, &out, "cranelift");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -92,8 +110,8 @@ fn cranelift_rejects_let_with_diagnostic_and_no_exe() {
         "expected cranelift diagnostic, got: {stderr}"
     );
     assert!(
-        stderr.contains("`let`"),
-        "expected `let` in diagnostic, got: {stderr}"
+        stderr.contains("`if`"),
+        "expected `if` in diagnostic, got: {stderr}"
     );
     assert!(!out.exists(), "must not write an exe for unsupported cranelift");
     let _ = std::fs::remove_file(&src);
