@@ -4,12 +4,22 @@ Date: 2026-12-21. Host: Windows 10, rustc 1.98.1, MSVC 14.44.35207.
 
 ## Passed
 
-- **M0.** `compiler/` is a Cargo package named `sting`.
-- **M1.** Lexer, parser, AST, spans, diagnostics.
-- **M2.** Native exe: `return_42` exits 42, `add` exits 14.
-- **M3.** Variables, extra functions, `if`/`else`, `while`, multiple returns.
-- **M4.** Structs, enums + `match`, arrays, slices, modules. Independently
-  verified M0–M3 still hold.
+- **M0–M4.** Unchanged; independently verified.
+- **M5.** Type checking and diagnostics. Slice returns and other type errors
+  are Sting `error:` + `file:line:col`. They do not reach `cl.exe`.
+  Non-exhaustive `match` points at the `match`, not the enum variant.
+
+## Defect fix (confirmed)
+
+`fn first() -> [i32] { let a: [i32; 2] = [1, 2]; return a; }` previously type-checked
+(array coerced to slice) and then `cl.exe` failed with C2440. Now:
+
+```
+error: cannot return slice `[i32]`; returning a slice is not allowed (it would dangle)
+ --> compiler\tests\fail\return_slice.sting:1:15
+```
+
+Compiler exit 1, no exe, no `cl.exe` in the diagnostic.
 
 ## Commands
 
@@ -19,29 +29,20 @@ $env:CARGO_BUILD_JOBS = "1"
 cargo test --jobs 1
 ```
 
-Result (2026-12-21, after M4): **16** lib unit tests, **6** M2, **6** M3, **10** M4.
-All passed. Total **38**.
+Result (after M5): **19** lib, **6** M2, **6** M3, **10** M4, **7** M5. Total **48**, all passed.
 
-From the repo root, using `compiler\target\debug\sting.exe`:
-
-| Input | Output | Process exit code |
-|---|---|---|
-| `examples/return_42.sting` | `return_42.exe` | **42** |
-| `examples/add.sting` | `add.exe` | **14** |
-| `examples/vars.sting` | (M3 tests) | **14** |
-| `examples/fn_add.sting` | (M3 tests) | **14** |
-| `examples/if_else.sting` | (M3 tests) | **5** |
-| `examples/while_countdown.sting` | (M3 tests) | **6** |
-| `examples/multi_return.sting` | (M3 tests) | **10** |
-| `examples/struct_point.sting` | `struct_point.exe` | **7** |
-| `examples/enum_match.sting` | `enum_match.exe` | **2** |
-| `examples/array_index.sting` | `array_index.exe` | **20** |
-| `examples/slice_index.sting` | `slice_index.exe` | **6** |
-| `examples/modules.sting` (loads `examples/util.sting`) | `modules.exe` | **11** |
-
-CLI: `sting <input.sting> -o <output.exe>`.
+| Input | Exit |
+|---|---|
+| `examples/return_42.sting` | **42** |
+| `examples/add.sting` | **14** |
+| `examples/struct_point.sting` | **7** |
+| `examples/enum_match.sting` | **2** |
+| `examples/array_index.sting` | **20** |
+| `examples/slice_index.sting` | **6** |
+| `examples/modules.sting` | **11** |
+| `compiler/tests/fail/return_slice.sting` | **1**, no exe |
 
 ## Not done
 
 Ownership/borrowing, generics, enum payloads, methods, runtime index checks,
-Cranelift backend. See KNOWN_ISSUES.md and ROADMAP.md.
+definite-return analysis, Cranelift backend.

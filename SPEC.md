@@ -54,7 +54,8 @@ path        := ident ("::" ident)*
 - Structs have one or more fields. Construction is `Name { field: expr, ... }`.
   All fields required. Field read is `expr.field`.
 - Enums are unit variants only (`Color::Green`). `match` is exhaustive unless
-  an arm is `_`. Arm bodies are expressions.
+  an arm is `_`. Arm bodies are expressions. A non-exhaustive `match`
+  diagnostic points at the `match` expression, not at the enum definition.
 - `[T; N]` is a fixed array, `N > 0`. `[T]` is a slice (pointer + length, copied
   by value). An array may be passed where a slice of the same element type is
   expected. Indexing is `a[i]` with an `i32` index. Constant indexes on arrays
@@ -74,10 +75,13 @@ path        := ident ("::" ident)*
 - `for`, `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`
 - Logical `!` / `&&` / `||`
 - Implicit returns, omitted types, omitted semicolons
-- Returning a slice (would dangle); slice parameters are allowed
+- Returning a slice (would dangle); slice parameters are allowed. A function
+  whose return type is `[T]` is a checker error with `file:line:col`. It must
+  not reach `cl.exe`.
 
-The lexer and parser reject these with `error:` plus `file:line:col`. The
-compiler does not emit an exe.
+The lexer, parser, and checker reject invalid programs with `error:` plus
+`file:line:col`. The compiler does not emit an exe. Type errors are Sting
+diagnostics, not MSVC C2440.
 
 ## Semantics that are still open
 

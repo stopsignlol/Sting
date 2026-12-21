@@ -13,10 +13,10 @@
 - Missing-semicolon diagnostics point at the following token (often `}`).
 - Non-constant array/slice indexes are not bounds-checked at run time. Constant
   indexes on `[T; N]` are checked in the type checker.
-- Slice `[T]` is a copied fat pointer, not a borrow. Returning a slice is
-  rejected. `&T` / `&[T]` are hard errors (ownership is M6).
+- Slice `[T]` is a copied fat pointer, not a borrow. A function may not return
+  `[T]`; that is a Sting diagnostic (`return_slice.sting:1:15` for the fixture).
+  `&T` / `&[T]` are hard errors (ownership is M6).
 - Enum variants have no payloads. `match` arms are expressions, not statement
   blocks. Field assignment (`p.x = 1`) is not implemented (parse treats `p` as
   an expression then expects `;`).
-- Recursive struct fields can make generated C ill-formed; not diagnosed.
 - The C backend is intermediate and reversible. Cranelift is not in this crate.

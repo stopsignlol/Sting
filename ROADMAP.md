@@ -1,8 +1,7 @@
 # Roadmap
 
-Compiler-slice milestones. M0–M3 are the seed compiler. M4–M12 are later
-PLAN.md language work, not started. Do not treat later rows as a commitment to
-implement them next without the owner.
+Compiler-slice milestones. M0–M5 passed. Later rows are not a commitment to
+implement next without the owner.
 
 | ID | Deliverable | Status |
 |---|---|---|
@@ -11,7 +10,7 @@ implement them next without the owner.
 | M2 | Native Windows exe: `return_42` exits 42, `add` (`2+3*4`) exits 14; invalid programs rejected with line/col | **passed** |
 | M3 | Variables, functions besides `main`, `if`/`else`, `while`, multiple returns | **passed** |
 | M4 | Structs, enums, `match`, arrays, slices, modules | **passed** |
-| M5 | Enum payloads / methods (not requested) | not started |
+| M5 | Type checking, semantic analysis, error handling | **passed** |
 | M6 | Ownership and borrowing | not started |
 | M7 | (old label; modules landed in M4) | — |
 | M8 | Memory model (blocked on D3) | not started |

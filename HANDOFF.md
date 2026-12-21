@@ -4,10 +4,13 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M4 passed on 2026-12-21. `sting` compiles a Rust-like subset (functions,
+M0–M5 passed on 2026-12-21. `sting` compiles a Rust-like subset (functions,
 control flow, structs, unit enums, `match`, arrays, slices, modules) to a native
-Windows exe by emitting C and invoking `cl.exe`. See PROGRESS.md for commands
-and exit codes.
+Windows exe by emitting C and invoking `cl.exe`. The checker rejects type
+errors, including slice returns, with `file:line:col` and does not invoke
+`cl.exe` for those programs.
+
+See PROGRESS.md for commands and exit codes.
 
 ## Commands
 
@@ -19,7 +22,7 @@ cargo run --jobs 1 -- ..\examples\struct_point.sting -o ..\struct_point.exe
 ..\struct_point.exe; echo $LASTEXITCODE
 ```
 
-Expected: tests all pass (38); last command prints `7`.
+Expected: tests all pass (48); last command prints `7`.
 
 CLI shape: `sting <input.sting> -o <output.exe>`.
 
@@ -27,14 +30,13 @@ CLI shape: `sting <input.sting> -o <output.exe>`.
 
 ## Next task
 
-Do **not** start ownership/borrowing, generics, a stdlib, net, or proof unless
-the owner unblocks them. Do not swap the C backend unless asked (D11 is
-separate; do not wait on it for language work).
+Do **not** start ownership/borrowing (M6), generics (M9), a stdlib, net, or
+proof unless the owner unblocks them. Do not swap the C backend unless asked.
 
 Reasonable next language work, only if the owner asks:
 
 1. Enum variant payloads / tuples, or field assignment (`p.x = …`).
-2. Runtime bounds checks on non-constant indexes.
+2. Runtime bounds checks on non-constant indexes; definite-return analysis.
 3. M6 ownership, or M9 generics, when unblocked.
 4. M12 backend swap after D11, behind the same AST.
 
@@ -42,21 +44,9 @@ Reasonable next language work, only if the owner asks:
 
 | Path | Role |
 |---|---|
-| `compiler/Cargo.toml` | Package `sting` |
-| `compiler/src/main.rs` | CLI |
-| `compiler/src/lib.rs` | Pipeline |
-| `compiler/src/lex.rs` | Lexer |
-| `compiler/src/parse.rs` | Parser (including `mod name;` file load) |
-| `compiler/src/ast.rs` | AST |
-| `compiler/src/span.rs` | Byte spans, line/col |
-| `compiler/src/diag.rs` | Diagnostics |
-| `compiler/src/check.rs` | Types, visibility, exhaustiveness |
-| `compiler/src/codegen.rs` | C11 emitter |
-| `compiler/src/link.rs` | vswhere + vcvars + cl.exe |
-| `compiler/tests/m2.rs` | M2 acceptance |
-| `compiler/tests/m3.rs` | M3 acceptance |
-| `compiler/tests/m4.rs` | M4 acceptance |
-| `compiler/tests/fail/` | Negative fixtures |
-| `examples/*.sting` | Programs that must compile |
+| `compiler/src/check.rs` | Types, visibility, exhaustiveness, slice-return ban |
+| `compiler/tests/m5.rs` | Type-error diagnostics; no cl.exe leak |
+| `compiler/tests/fail/return_slice.sting` | Regression: slice return |
+| `compiler/tests/m2.rs` / `m3.rs` / `m4.rs` | Earlier acceptance |
 
 Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`.

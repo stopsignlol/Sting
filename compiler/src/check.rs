@@ -75,8 +75,56 @@ pub fn check(file: &str, src: &str, program: &mut Program) -> Result<(), Compile
         Some(_) => {}
     }
 
+    check_struct_cycles(file, src, &tables)?;
     check_items(file, src, &mut program.items, &[], &tables)?;
     Ok(())
+}
+
+fn check_struct_cycles(file: &str, src: &str, tables: &Tables) -> Result<(), CompileError> {
+    for info in tables.structs.values() {
+        for (fname, fty, fspan) in &info.fields {
+            if type_contains_struct(fty, &info.qual, tables, &mut HashSet::new()) {
+                return Err(CompileError::at(
+                    file,
+                    src,
+                    *fspan,
+                    format!(
+                        "recursive field `{fname}` on struct `{}` without indirection",
+                        info.qual.join("::")
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn type_contains_struct(
+    ty: &Ty,
+    target: &[String],
+    tables: &Tables,
+    walking: &mut HashSet<String>,
+) -> bool {
+    match ty {
+        Ty::Struct(q) if q == target => true,
+        Ty::Struct(q) => {
+            let k = key(q);
+            if !walking.insert(k.clone()) {
+                return false;
+            }
+            match tables.structs.get(&k) {
+                Some(info) => info
+                    .fields
+                    .iter()
+                    .any(|(_, t, _)| type_contains_struct(t, target, tables, walking)),
+                None => false,
+            }
+        }
+        Ty::Array { elem, .. } | Ty::Slice { elem } => {
+            type_contains_struct(elem, target, tables, walking)
+        }
+        Ty::I32 | Ty::Enum(_) => false,
+    }
 }
 
 fn key(path: &[String]) -> String {
@@ -223,6 +271,17 @@ fn fill_signatures(
                     params.push(resolve_type(file, src, prefix, &p.ty.kind, p.ty.span, tables)?);
                 }
                 let ret = resolve_type(file, src, prefix, &f.ret.kind, f.ret.span, tables)?;
+                if matches!(ret, Ty::Slice { .. }) {
+                    return Err(CompileError::at(
+                        file,
+                        src,
+                        f.ret.span,
+                        format!(
+                            "cannot return slice `{}`; returning a slice is not allowed (it would dangle)",
+                            ret.display()
+                        ),
+                    ));
+                }
                 let slot = tables.fns.get_mut(&k).unwrap();
                 slot.params = params;
                 slot.ret = ret;
@@ -509,8 +568,30 @@ fn check_stmt(
             Ok(())
         }
         Stmt::Return { value, span } => {
+            if matches!(fn_ret, Ty::Slice { .. }) {
+                return Err(CompileError::at(
+                    file,
+                    src,
+                    *span,
+                    format!(
+                        "cannot return slice `{}`; returning a slice is not allowed (it would dangle)",
+                        fn_ret.display()
+                    ),
+                ));
+            }
             let got = check_expr(file, src, value, prefix, tables, scopes, Some(fn_ret))?;
-            if !assignable(fn_ret, &got) {
+            if matches!(got, Ty::Slice { .. }) {
+                return Err(CompileError::at(
+                    file,
+                    src,
+                    value.span,
+                    format!(
+                        "cannot return slice `{}`; returning a slice is not allowed (it would dangle)",
+                        got.display()
+                    ),
+                ));
+            }
+            if got != *fn_ret {
                 return Err(CompileError::at(
                     file,
                     src,
@@ -897,20 +978,28 @@ fn check_expr(
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            check_match(file, src, scrutinee, arms, prefix, tables, scopes, expected)?
+            check_match(
+                file,
+                src,
+                expr.span,
+                scrutinee,
+                arms,
+                prefix,
+                tables,
+                scopes,
+                expected,
+            )?
         }
     };
     expr.ty = Some(ty.clone());
     if let Some(want) = expected {
         if !assignable(want, &ty) {
-            // Array-to-slice: the expr type stays Array; caller uses assignable.
-            if !matches!((want, &ty), (Ty::Slice { elem: w }, Ty::Array { elem: g, .. }) if w == g) {
-                // Don't fail here for exact mismatch if we already returned errors.
-                // For Int in i32 context it's equal. For struct vs i32, fail.
-                if want != &ty {
-                    // allow array expr used where array expected already equal
-                }
-            }
+            return Err(CompileError::at(
+                file,
+                src,
+                expr.span,
+                format!("expected `{}`, found `{}`", want.display(), ty.display()),
+            ));
         }
     }
     Ok(ty)
@@ -919,6 +1008,7 @@ fn check_expr(
 fn check_match(
     file: &str,
     src: &str,
+    match_span: Span,
     scrutinee: &mut Expr,
     arms: &mut [MatchArm],
     prefix: &[String],
@@ -943,7 +1033,7 @@ fn check_match(
         return Err(CompileError::at(
             file,
             src,
-            scrutinee.span,
+            match_span,
             "`match` needs at least one arm",
         ));
     }
@@ -1015,14 +1105,14 @@ fn check_match(
         }
     }
     if !has_wild {
-        for (v, _, span) in &info.variants {
+        for (v, _, _) in &info.variants {
             if !covered.contains(v) {
                 return Err(CompileError::at(
                     file,
                     src,
-                    *span,
+                    match_span,
                     format!(
-                        "non-exhaustive match: variant `{}` of `{}` is not covered",
+                        "non-exhaustive `match`: variant `{}` of `{}` is not covered",
                         v,
                         enum_qual.join("::")
                     ),
@@ -1172,5 +1262,39 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("non-exhaustive"));
+    }
+
+    #[test]
+    fn nonexhaustive_match_points_at_match_not_variant() {
+        let src = "enum C {\n    A,\n    B,\n}\nfn main() -> i32 {\n    return match C::A {\n        C::A => 1,\n    };\n}\n";
+        let err = check_src(src).unwrap_err();
+        let rendered = err.render();
+        assert!(rendered.contains("non-exhaustive"));
+        assert!(
+            rendered.contains("t.sting:6:"),
+            "diagnostic should point at the match, got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("t.sting:2:"),
+            "diagnostic must not point only at the enum variant, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn rejects_slice_return_type() {
+        let err = check_src(
+            "fn id(s: [i32]) -> [i32] { return s; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot return slice"));
+        assert!(err.render().contains("t.sting:1:"));
+    }
+
+    #[test]
+    fn rejects_returning_array_as_slice() {
+        let src = "fn first() -> [i32] {\n    let a: [i32; 2] = [1, 2];\n    return a;\n}\nfn main() -> i32 { return 0; }\n";
+        let err = check_src(src).unwrap_err();
+        assert!(err.message.contains("cannot return slice"));
+        assert!(err.render().contains("t.sting:1:"));
     }
 }
