@@ -2,7 +2,7 @@
 name = "sting"
 version = "0.1.0"
 edition = "2021"
-description = "Sting compiler (seed, C backend)"
+description = "Sting compiler (seed, C backend; optional incomplete Cranelift)"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -13,3 +13,12 @@ path = "src/main.rs"
 [lib]
 name = "sting"
 path = "src/lib.rs"
+
+[dependencies]
+# Same pin as experiments/cranelift-link (Wasmtime 51.0.2). Optional CLI backend.
+# C remains the default. LLVM is not used.
+cranelift-codegen = { version = "=0.138.2", default-features = true }
+cranelift-frontend = "=0.138.2"
+cranelift-module = "=0.138.2"
+cranelift-native = "=0.138.2"
+cranelift-object = "=0.138.2"

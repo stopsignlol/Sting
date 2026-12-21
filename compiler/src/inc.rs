@@ -52,8 +52,9 @@ fn canon(path: &Path) -> PathBuf {
 }
 
 /// Reuse `out_exe` if it exists and the sidecar still matches: compiler id,
-/// crate-root path, and FNV-1a of every recorded source file's bytes.
-pub fn try_reuse(root: &Path, out_exe: &Path) -> Result<bool, CompileError> {
+/// backend, crate-root path, and FNV-1a of every recorded source file's bytes.
+/// A C-built exe is not reused for `--backend=cranelift`, and vice versa.
+pub fn try_reuse(root: &Path, out_exe: &Path, backend: &str) -> Result<bool, CompileError> {
     if !out_exe.exists() {
         return Ok(false);
     }
@@ -67,6 +68,9 @@ pub fn try_reuse(root: &Path, out_exe: &Path) -> Result<bool, CompileError> {
         None => return Ok(false),
     };
     if rec.compiler != compiler_id() {
+        return Ok(false);
+    }
+    if rec.backend != backend {
         return Ok(false);
     }
     if rec.root != canon(root).to_string_lossy() {
@@ -84,14 +88,14 @@ pub fn try_reuse(root: &Path, out_exe: &Path) -> Result<bool, CompileError> {
     Ok(true)
 }
 
-pub fn store(root: &Path, out_exe: &Path, files: &[PathBuf]) -> Result<(), CompileError> {
-    let body = write_sidecar_json(root, files)?;
+pub fn store(root: &Path, out_exe: &Path, files: &[PathBuf], backend: &str) -> Result<(), CompileError> {
+    let body = write_sidecar_json(root, files, backend)?;
     let side = sidecar_path(out_exe);
     fs::write(&side, body.as_bytes()).map_err(|e| io_error(&side, e))?;
     Ok(())
 }
 
-fn write_sidecar_json(root: &Path, files: &[PathBuf]) -> Result<String, CompileError> {
+fn write_sidecar_json(root: &Path, files: &[PathBuf], backend: &str) -> Result<String, CompileError> {
     let mut files_json = Vec::new();
     let mut seen = Vec::new();
     for f in files {
@@ -109,9 +113,10 @@ fn write_sidecar_json(root: &Path, files: &[PathBuf]) -> Result<String, CompileE
         ));
     }
     Ok(format!(
-        "{{\n  \"format\": {},\n  \"compiler\": {},\n  \"root\": {},\n  \"files\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"format\": {},\n  \"compiler\": {},\n  \"backend\": {},\n  \"root\": {},\n  \"files\": [\n{}\n  ]\n}}\n",
         json_string(FORMAT),
         json_string(&compiler_id()),
+        json_string(backend),
         json_string(&canon(root).to_string_lossy()),
         files_json.join(",\n")
     ))
@@ -119,6 +124,7 @@ fn write_sidecar_json(root: &Path, files: &[PathBuf]) -> Result<String, CompileE
 
 struct Record {
     compiler: String,
+    backend: String,
     root: String,
     files: Vec<(String, String)>,
 }
@@ -130,6 +136,8 @@ fn parse_sidecar(text: &str) -> Option<Record> {
         return None;
     }
     let compiler = json_field(text, "compiler")?;
+    // Missing field: old sidecars were C-only.
+    let backend = json_field(text, "backend").unwrap_or_else(|| "c".into());
     let root = json_field(text, "root")?;
     let mut files = Vec::new();
     let mut rest = text;
@@ -150,6 +158,7 @@ fn parse_sidecar(text: &str) -> Option<Record> {
     }
     Some(Record {
         compiler,
+        backend,
         root,
         files,
     })

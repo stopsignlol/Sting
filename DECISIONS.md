@@ -3,17 +3,17 @@
 Only decisions this compiler slice actually made. PLAN.md remains the source of
 open hypotheses.
 
-## C backend (reversible)
+## C backend (default)
 
-**Choice:** the seed compiler emits C11 and compiles it with MSVC `cl.exe`.
+**Choice:** the seed compiler's default path emits C11 and compiles it with
+MSVC `cl.exe`. `--backend=c` is that path. Compiles with no `--backend` flag
+still use C.
 
-**Why now:** PLAN.md section 12 lists Cranelift vs C as reversible. A Cranelift
-size experiment already occupies `experiments/d11/`. This machine has `cl.exe`
-via vswhere and does not have `cl`/`gcc` on PATH. Emitting C is the smallest
-path to a real Windows exe tonight. Cranelift crates are **not** dependencies of
-`compiler/`. LLVM is not downloaded.
+**Why:** PLAN.md section 12 lists Cranelift vs C as reversible. This machine
+has `cl.exe` via vswhere and does not have `cl`/`gcc` on PATH. Emitting C is
+the complete language path. LLVM is not downloaded.
 
-**This is not the permanent backend.** M12 is the swap-or-keep point after D11.
+**This is not the permanent backend.** A production swap is still open.
 
 **Exact host command** (2026-12-21):
 
@@ -29,6 +29,22 @@ path to a real Windows exe tonight. Cranelift crates are **not** dependencies of
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 cl.exe /nologo /std:c11 /TC /Fe"<out.exe>" /Fo"<out.obj>" "<file.c>"
 ```
+
+## Optional Cranelift backend (incomplete)
+
+**Choice:** `sting --backend=cranelift` emits a COFF object with Cranelift
+**0.138.2** (same pin as `experiments/cranelift-link` / Wasmtime 51.0.2) and
+links it with the same MSVC `link.exe` the C path already discovers (sibling
+of `cl.exe`, same `LIB`/`PATH`). It is a dependency of `compiler/`. The owner
+unblocked this; it is not a silent replacement of C.
+
+**Subset:** crate-root `fn name() -> i32 { return <expr>; }` where `<expr>` is
+decimal `i32` literals, unary `-`, and binary `+` `-` `*` `/`. No parameters,
+generics, contracts, `extern "C"`, other items, `let`, `if`, calls, or I/O.
+Arithmetic is wrapping. Unsupported constructs are a Sting diagnostic; the
+compiler does **not** fall back to C and claim Cranelift compiled them.
+
+**This is not a complete backend.** It is not the PLAN.md M12 swap.
 
 ## Syntax (user override, D7 still open)
 

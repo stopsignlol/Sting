@@ -10,14 +10,25 @@ enum ErrorFormat {
 fn usage() -> String {
     "sting — compile a .sting file to a native Windows executable\n\n\
      Usage:\n\
-       sting [--error-format=human|json] <input.sting> [-o <output.exe>]\n\
+       sting [--backend=c|cranelift] [--error-format=human|json] <input.sting> [-o <output.exe>]\n\
        sting fmt <input.sting>\n\
      \n\
+     Default backend is C (`cl.exe`). `--backend=cranelift` is optional and incomplete.\n\
      Default diagnostics are human (`error:` plus file:line:col).\n\
      `--error-format=json` prints one JSON object per diagnostic on stderr.\n\
      `sting fmt` rewrites the file to canonical form (parse only; comments dropped).\n\
-     Incremental compile reuses the exe when source bytes and compiler version match.\n"
+     Incremental compile reuses the exe when source bytes, backend, and compiler version match.\n"
         .to_string()
+}
+
+fn parse_backend(name: &str) -> sting::Backend {
+    match sting::Backend::parse(name) {
+        Some(b) => b,
+        None => {
+            eprintln!("error: unknown backend `{name}`; expected `c` or `cranelift`");
+            process::exit(1);
+        }
+    }
 }
 
 fn emit_err(err: &sting::diag::CompileError, format: &ErrorFormat) {
@@ -32,6 +43,7 @@ fn main() {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut error_format = ErrorFormat::Human;
+    let mut backend = sting::Backend::C;
     let mut fmt = false;
 
     while let Some(arg) = args.next() {
@@ -49,6 +61,16 @@ fn main() {
                     process::exit(1);
                 });
                 output = Some(PathBuf::from(path));
+            }
+            "--backend" => {
+                let val = args.next().unwrap_or_else(|| {
+                    eprintln!("error: `--backend` requires `c` or `cranelift`");
+                    process::exit(1);
+                });
+                backend = parse_backend(&val);
+            }
+            other if other.starts_with("--backend=") => {
+                backend = parse_backend(other.trim_start_matches("--backend="));
             }
             "--error-format=json" => error_format = ErrorFormat::Json,
             "--error-format=human" => error_format = ErrorFormat::Human,
@@ -92,7 +114,7 @@ fn main() {
 
     let output = output.unwrap_or_else(|| sting::default_output_path(&input));
 
-    match sting::compile_file(&input, &output) {
+    match sting::compile_file_with(&input, &output, backend) {
         Ok(sting::CompileStatus::Built) => {}
         Ok(sting::CompileStatus::Reused) => {
             eprintln!("note: incremental: reused {}", output.display());

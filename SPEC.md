@@ -275,6 +275,27 @@ errors are Sting diagnostics, not MSVC C2440.
 `--error-format=json` prints one JSON object per diagnostic on stderr:
 `file`, `line`, `column`, `severity`, `message`. Human form remains the default.
 
+## Backends
+
+Default (`sting file.sting` or `--backend=c`): emit C11 and compile with MSVC
+`cl.exe`. This is the complete language path.
+
+`--backend=cranelift` is optional and **incomplete**. It uses Cranelift 0.138.2
+and links a COFF object with the same MSVC `link.exe` as the C path. LLVM is
+not used. It does not fall back to C.
+
+Cranelift accepts only:
+
+- crate-root `fn name() -> i32 { return <expr>; }`
+- no parameters, generics, contracts, or `extern "C"`
+- no `struct`, `enum`, `mod`, `trait`, or `impl`
+- `<expr>`: decimal `i32` literals, unary `-`, binary `+` `-` `*` `/`
+  (nested; `*` `/` already bind tighter in the AST)
+
+Anything else is `error: cranelift backend does not yet support …` with
+`file:line:col` and no exe. Cranelift arithmetic is wrapping; runtime `/ 0`
+is a Cranelift trap, not the C backend's `error: division by zero` abort.
+
 `sting fmt <file>` rewrites a program that parses to a canonical layout
 (4-space indent, spaces around binary operators, braces on the same style as
 the examples). Formatting twice is identical. A program that does not parse is
@@ -289,13 +310,15 @@ sidecar records:
 - cache format `whole-source-v2`
 - compiler id: `CARGO_PKG_VERSION` + that format string + FNV-1a of the
   **running compiler binary** (`current_exe` bytes), as `len:hex`
+- backend: `c` or `cranelift` (old sidecars without the field are treated as `c`)
 - crate-root path
 - FNV-1a of the **bytes** of the crate root and every file loaded by `mod name;`
 
 A later compile of the same root to the same `-o` path reuses the exe (skips
-lex, check, codegen, and `cl.exe`) when those fields still match. A source
-byte change, a missing sidecar/exe, a different root path, or a compiler-id
-change (including a rebuilt `sting.exe`) compiles from scratch. This is **not**
+lex, check, codegen, and `cl.exe` / `link.exe`) when those fields still match.
+A source byte change, a missing sidecar/exe, a different root path, a different
+backend, or a compiler-id change (including a rebuilt `sting.exe`) compiles from
+scratch. A C-built exe is not reused for `--backend=cranelift`. This is **not**
 function-level incremental compilation. The compiler id is not version-only.
 
 ## Semantics that are still open

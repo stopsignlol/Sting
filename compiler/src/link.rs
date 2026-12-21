@@ -89,6 +89,74 @@ pub fn compile_c_to_exe(c_src: &str, out_exe: &Path) -> Result<(), CompileError>
     Ok(())
 }
 
+/// Link a Cranelift-emitted COFF object with the same MSVC `link.exe` the C
+/// path uses (`cl.exe`'s directory, plus that process's LIB/PATH). No LLVM.
+pub fn link_obj_to_exe(obj_bytes: &[u8], out_exe: &Path) -> Result<(), CompileError> {
+    let msvc = msvc()?;
+    let link = msvc.cl.with_file_name("link.exe");
+    if !link.is_file() {
+        return Err(CompileError::message(format!(
+            "could not find link.exe next to {}",
+            msvc.cl.display()
+        )));
+    }
+
+    let out_exe = absolute(out_exe)?;
+    if let Some(parent) = out_exe.parent() {
+        fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+    }
+
+    let stamp = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("sting-obj-{}-{}", std::process::id(), stamp));
+    fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+
+    let stem = out_exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("out");
+    let obj_path = dir.join(format!("{stem}.obj"));
+    fs::write(&obj_path, obj_bytes).map_err(|e| io_error(&obj_path, e))?;
+
+    let output = Command::new(&link)
+        .arg("/nologo")
+        .arg("/SUBSYSTEM:CONSOLE")
+        .arg(format!("/OUT:{}", out_exe.display()))
+        .arg(&obj_path)
+        .arg("libcmt.lib")
+        .arg("libucrt.lib")
+        .arg("libvcruntime.lib")
+        .arg("kernel32.lib")
+        .env("LIB", &msvc.lib)
+        .env("LIBPATH", &msvc.lib)
+        .env("PATH", &msvc.path)
+        .output()
+        .map_err(|e| CompileError::message(format!("failed to invoke link.exe: {e}")))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(CompileError::message(format!(
+            "link.exe failed (status {:?})\ncommand:\n  {} /nologo /SUBSYSTEM:CONSOLE /OUT:{} {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status.code(),
+            link.display(),
+            out_exe.display(),
+            obj_path.display()
+        )));
+    }
+
+    if !out_exe.exists() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(CompileError::message(format!(
+            "link.exe reported success but {} was not created\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out_exe.display()
+        )));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 fn msvc() -> Result<&'static Msvc, CompileError> {
     match MSVC.get_or_init(discover_msvc) {
         Ok(t) => Ok(t),

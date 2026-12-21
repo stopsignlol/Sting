@@ -83,4 +83,11 @@
   invariants. `&&` / `||` / `!` are still missing, so compound contracts are
   not expressible. Compile-time `ensures` only folds a function whose body is
   a single `return` of a const-evaluable expression.
-- The C backend is intermediate and reversible. Cranelift is not in this crate.
+- The C backend is the default and the complete language path. Cranelift
+  **0.138.2** is an optional `--backend=cranelift` object path: crate-root
+  `fn name() -> i32 { return <expr>; }` with decimal literals, unary `-`, and
+  `+` `-` `*` `/` only. It is incomplete. It does not emit checked overflow
+  aborts; wrapping `iadd`/`isub`/`imul` and Cranelift `sdiv` (trap on `/0`)
+  are not the C runtime messages. Unsupported syntax is a Sting diagnostic
+  and no exe; there is no silent C fallback. LLVM is not used. This is not a
+  production backend swap.
