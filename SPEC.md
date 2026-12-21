@@ -56,6 +56,18 @@ path        := ident ("::" ident)*
 - Comparisons yield `0` or `1` and require `i32` operands.
 - Binary `*` / `/` bind tighter than `+` / `-`. Unary `-`, `&`, and `*` bind
   tighter than binary `*` / `/`.
+- Every path through a function body must reach a `return`. A function that
+  can finish without `return` is a Sting error with `file:line:col`. The
+  compiler does not emit C that falls off the end. `while` is not treated as
+  always-taken; a return after the loop (or in both `if`/`else` branches) is
+  required.
+- Signed `i32` `+`, `-`, `*` and unary `-` are checked. Constant overflow is
+  a compile-time Sting error. Runtime overflow prints `error: arithmetic overflow`
+  and `exit(1)`. It is not C undefined behavior.
+- Division is toward zero. A constant divisor of `0` is a compile-time Sting
+  error. Runtime division by zero prints `error: division by zero` and
+  `exit(1)`. `INT32_MIN / -1` is overflow, not a quotient. Remainder `%` is
+  not in this slice.
 - Functions may be called before they are defined. Crate-root `main` takes no
   parameters and returns `i32`.
 - `let` bindings are immutable unless `let mut`. Assignment to an immutable
@@ -223,7 +235,5 @@ function-level incremental compilation. The compiler id is not version-only.
 
 ## Semantics that are still open
 
-Division is C11 `int32_t` division (toward zero). Signed overflow in generated C
-is not defined by this spec. Falling off a function without `return` is not
-diagnosed. None of this is the Sting ABI. The C backend is temporary. **D3
-(memory model) is open.** This ownership checker is a foundation and can change.
+None of this is the Sting ABI. The C backend is temporary. **D3 (memory model)
+is open.** This ownership checker is a foundation and can change.

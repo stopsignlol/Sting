@@ -1402,7 +1402,38 @@ fn check_fn(
         }
     }
     cx.check_stmts(&mut f.body, &ret)?;
+    if !stmts_always_return(&f.body) {
+        return Err(CompileError::at(
+            file,
+            src,
+            f.name_span,
+            format!("function `{}` may finish without `return`", f.name),
+        ));
+    }
     Ok(())
+}
+
+fn stmts_always_return(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_always_return)
+}
+
+fn stmt_always_return(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { .. } => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => match else_body {
+            Some(else_body) => stmts_always_return(then_body) && stmts_always_return(else_body),
+            None => false,
+        },
+        Stmt::Let { .. }
+        | Stmt::Assign { .. }
+        | Stmt::While { .. }
+        | Stmt::Match { .. }
+        | Stmt::Expr { .. } => false,
+    }
 }
 
 impl<'a> Cx<'a> {
@@ -1876,6 +1907,15 @@ impl<'a> Cx<'a> {
                 if t.ty != Ty::I32 {
                     return Err(self.error(expr.span, "unary `-` requires `i32`"));
                 }
+                match fold_arith(inner) {
+                    Fold::Overflow => {
+                        return Err(self.error(expr.span, "arithmetic overflowed `i32`"));
+                    }
+                    Fold::Value(v) if v.checked_neg().is_none() => {
+                        return Err(self.error(expr.span, "arithmetic overflowed `i32`"));
+                    }
+                    _ => {}
+                }
                 ExprInfo::of(Ty::I32)
             }
             ExprKind::Borrow { inner } => {
@@ -1933,6 +1973,15 @@ impl<'a> Cx<'a> {
                         expr.span,
                         format!("operator `{}` requires `i32` operands", op.as_str()),
                     ));
+                }
+                match fold_binary(*op, left, right) {
+                    Fold::Overflow => {
+                        return Err(self.error(expr.span, "arithmetic overflowed `i32`"));
+                    }
+                    Fold::DivZero => {
+                        return Err(self.error(expr.span, "division by zero"));
+                    }
+                    Fold::Value(_) | Fold::NotConst => {}
                 }
                 ExprInfo::of(Ty::I32)
             }
@@ -2646,6 +2695,47 @@ fn resolve_variant(
     Ok((Ty::Enum(qual), discr))
 }
 
+enum Fold {
+    NotConst,
+    Value(i32),
+    Overflow,
+    DivZero,
+}
+
+fn fold_arith(expr: &Expr) -> Fold {
+    match &expr.kind {
+        ExprKind::Int(n) => Fold::Value(*n),
+        ExprKind::UnaryNeg(inner) => match fold_arith(inner) {
+            Fold::Value(v) => v.checked_neg().map(Fold::Value).unwrap_or(Fold::Overflow),
+            other => other,
+        },
+        ExprKind::Binary { op, left, right } => fold_binary(*op, left, right),
+        _ => Fold::NotConst,
+    }
+}
+
+fn fold_binary(op: BinOp, left: &Expr, right: &Expr) -> Fold {
+    let l = fold_arith(left);
+    let r = fold_arith(right);
+    if matches!(op, BinOp::Div) {
+        if let Fold::Value(0) = r {
+            return Fold::DivZero;
+        }
+    }
+    match (l, r) {
+        (Fold::Overflow, _) | (_, Fold::Overflow) => Fold::Overflow,
+        (Fold::DivZero, _) | (_, Fold::DivZero) => Fold::DivZero,
+        (Fold::Value(a), Fold::Value(b)) => match op {
+            BinOp::Add => a.checked_add(b).map(Fold::Value).unwrap_or(Fold::Overflow),
+            BinOp::Sub => a.checked_sub(b).map(Fold::Value).unwrap_or(Fold::Overflow),
+            BinOp::Mul => a.checked_mul(b).map(Fold::Value).unwrap_or(Fold::Overflow),
+            BinOp::Div => a.checked_div(b).map(Fold::Value).unwrap_or(Fold::Overflow),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Fold::NotConst,
+        },
+        _ => Fold::NotConst,
+    }
+}
+
 fn eval_const_i32(file: &str, src: &str, expr: &Expr) -> Result<i32, CompileError> {
     eval_const_i32_env(file, src, expr, &HashMap::new(), false)
 }
@@ -3088,6 +3178,52 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("out of bounds"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn missing_return_is_compile_error() {
+        let err = check_src("fn main() -> i32 { let x: i32 = 1; }").unwrap_err();
+        assert!(err.message.contains("without `return`"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn if_without_else_missing_return_is_error() {
+        let err = check_src(
+            "fn abs(x: i32) -> i32 { if x < 0 { return 0 - x; } } fn main() -> i32 { return abs(1); }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("without `return`"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn if_else_both_return_is_ok() {
+        check_src(
+            "fn abs(x: i32) -> i32 { if x < 0 { return 0 - x; } else { return x; } } fn main() -> i32 { return abs(1); }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn constant_division_by_zero_is_compile_error() {
+        let err = check_src("fn main() -> i32 { return 1 / 0; }").unwrap_err();
+        assert!(err.message.contains("division by zero"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn variable_divided_by_constant_zero_is_compile_error() {
+        let err = check_src("fn main() -> i32 { let x: i32 = 1; return x / 0; }").unwrap_err();
+        assert!(err.message.contains("division by zero"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn constant_add_overflow_is_compile_error() {
+        let err = check_src("fn main() -> i32 { return 2000000000 + 2000000000; }").unwrap_err();
+        assert!(err.message.contains("overflow"), "{}", err.message);
         assert!(err.render().contains("t.sting:"));
     }
 }

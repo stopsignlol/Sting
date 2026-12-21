@@ -9,8 +9,13 @@
 - The host rustc/cargo link of `sting.exe` itself prints
   `LNK4044: unrecognized option '/fuse-ld=lld'`. That is the Rust toolchain on
   this machine, not the Sting driver.
-- Generated C uses `int32_t` arithmetic. Signed overflow is not diagnosed.
-  Falling off a function without `return` is not diagnosed.
+- Generated C uses `int32_t` arithmetic. Signed `+` `-` `*` and unary `-`
+  overflow abort at run time (`error: arithmetic overflow`, `exit(1)`).
+  Constant overflow is a compile-time Sting error. Division by a constant
+  `0` is a compile-time error; runtime `/ 0` aborts (`error: division by
+  zero`). Remainder `%` is not in the language. A function path that can
+  finish without `return` is a compile-time Sting error. `while` is not
+  assumed to run.
 - `i32::MIN` cannot be written as a decimal literal.
 - Negative `main` return values become unsigned Windows process exit codes.
 - Missing-semicolon diagnostics point at the following token (often `}`).

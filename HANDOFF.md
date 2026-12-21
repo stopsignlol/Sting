@@ -4,24 +4,23 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M11 passed (2026-12-21). **Bounded M12 slice** (file/TCP/HTTP GET + one
-body byte/thread builtins) is implemented on this machine; it is **not**
-full M12, not `std.net`, and not the PLAN.md backend swap.
+M0–M13 passed (2026-12-21). **Bounded M12 slice** (file/TCP/HTTP GET + one
+body byte/thread builtins) and the M13 bounds/`str`/DNS slice are in;
+they are **not** full M12, not `std.net`, and not the PLAN.md backend swap.
 
-This pass added: runtime bounds checks for non-constant array/slice indexes,
-a real `str` type (locals, parameters, returns of string literals), and
-system DNS (`getaddrinfo`, IPv4) for `tcp_ask` / `http_get` /
-`http_get_byte`. Tests use `localhost` or `127.0.0.1` only.
+This pass fixed three confirmed defects: a function path that can finish
+without `return` is a Sting compile error; runtime signed overflow on
+`+` `-` `*` and unary `-` aborts (`error: arithmetic overflow`); runtime
+`/ 0` aborts (`error: division by zero`). Constant overflow and constant
+`/ 0` are compile errors. Remainder `%` is not in the language.
 
 M9 generics/traits/comptime remain provisional (D6 open). M10 was an MSVC
 driver fix; remeasured cold compile is overhead removal, not a 10x language
 result. M11 is a **minimal** contract checker, not Lean/SMT/dependent types.
 
-See PROGRESS.md for commands and exit codes. Tests: **140** passed.
-`http_get_byte` on body `Hi!` index 0 exits **72** (`H`). `http_get` with
-hostname `localhost` exits **200**. `examples/str_hi.sting` exits **11**.
-Runtime `a[i]` oob exits **1**. `return_42` still exits **42**. `tcp_ask`
-exits **77**. `file_byte` exits **65**. `thread_val` exits **9**.
+See PROGRESS.md for commands and exit codes. Tests: **153** passed.
+`return_42` exits **42**. `str_hi` exits **11**. Missing-return sting
+exits **1** (no exe). Runtime overflow and `/ 0` exit **1**.
 
 ## Commands
 
@@ -58,15 +57,16 @@ Reasonable next language work, only if the owner asks:
 
 | Path | Role |
 |---|---|
-| `compiler/src/check.rs` | Types, moves, FFI, generics, traits, comptime, contracts, M12 builtins |
-| `compiler/src/codegen.rs` | C11 + bounds helper + `file_byte` / `tcp_ask` / `http_get` / `http_get_byte` / `thread_val` + `getaddrinfo` |
+| `compiler/src/check.rs` | Types, moves, FFI, generics, traits, comptime, contracts, M12 builtins, return-path and const overflow/`/0` |
+| `compiler/src/codegen.rs` | C11 + bounds/overflow/div helpers + file/TCP/HTTP/thread builtins + `getaddrinfo` |
 | `compiler/src/link.rs` | MSVC once-per-process; `cl.exe` + `ws2_32.lib` |
 | `compiler/tests/m12.rs` | File, TCP, HTTP GET/body, refused/non-HTTP errors |
 | `compiler/tests/m13.rs` | Runtime index abort, `str`, localhost hostname, unresolved host |
+| `compiler/tests/m14.rs` | Missing return, overflow, division by zero |
 | `examples/index_oob.sting` | Runtime array index abort |
+| `examples/overflow_add.sting` | Runtime `i32` add overflow |
+| `examples/div_zero.sting` | Runtime `/ 0` |
 | `examples/str_hi.sting` | `str` local / param / return, exits 11 |
-| `examples/file_byte.sting` | Local file byte (CWD-relative path) |
-| `examples/thread_val.sting` | Join-thread returns 9 |
 | `compiler/src/inc.rs` | Whole-source-v2 cache; compiler binary fingerprint |
 
 Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`,

@@ -381,6 +381,53 @@ static int32_t sting_check_index(int32_t i, int32_t len) {
     return i;
 }
 
+static int32_t sting_rt_add(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r < (int64_t)INT32_MIN || r > (int64_t)INT32_MAX) {
+        fprintf(stderr, "error: arithmetic overflow\n");
+        exit(1);
+    }
+    return (int32_t)r;
+}
+
+static int32_t sting_rt_sub(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r < (int64_t)INT32_MIN || r > (int64_t)INT32_MAX) {
+        fprintf(stderr, "error: arithmetic overflow\n");
+        exit(1);
+    }
+    return (int32_t)r;
+}
+
+static int32_t sting_rt_mul(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r < (int64_t)INT32_MIN || r > (int64_t)INT32_MAX) {
+        fprintf(stderr, "error: arithmetic overflow\n");
+        exit(1);
+    }
+    return (int32_t)r;
+}
+
+static int32_t sting_rt_neg(int32_t a) {
+    if (a == INT32_MIN) {
+        fprintf(stderr, "error: arithmetic overflow\n");
+        exit(1);
+    }
+    return -a;
+}
+
+static int32_t sting_rt_div(int32_t a, int32_t b) {
+    if (b == 0) {
+        fprintf(stderr, "error: division by zero\n");
+        exit(1);
+    }
+    if (a == INT32_MIN && b == -1) {
+        fprintf(stderr, "error: arithmetic overflow\n");
+        exit(1);
+    }
+    return a / b;
+}
+
 static int32_t file_byte(char const *path, int32_t index) {
     FILE *f;
     int c;
@@ -922,23 +969,24 @@ fn emit_expr(expr: &Expr) -> String {
         ExprKind::Str(s) => emit_c_string(s),
         ExprKind::Name(name) => c_var(name),
         ExprKind::Variant { discr, .. } => discr.expect("variant discriminant").to_string(),
-        ExprKind::UnaryNeg(inner) => format!("(-({}))", emit_expr(inner)),
+        ExprKind::UnaryNeg(inner) => format!("sting_rt_neg(({}))", emit_expr(inner)),
         ExprKind::Borrow { inner } => format!("(&({}))", emit_expr(inner)),
         ExprKind::Deref { inner } => format!("(*({}))", emit_expr(inner)),
         ExprKind::Binary { op, left, right } => {
-            let c_op = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Div => "/",
-                BinOp::Eq => "==",
-                BinOp::Ne => "!=",
-                BinOp::Lt => "<",
-                BinOp::Le => "<=",
-                BinOp::Gt => ">",
-                BinOp::Ge => ">=",
-            };
-            format!("(({}) {} ({}))", emit_expr(left), c_op, emit_expr(right))
+            let l = emit_expr(left);
+            let r = emit_expr(right);
+            match op {
+                BinOp::Add => format!("sting_rt_add(({}), ({}))", l, r),
+                BinOp::Sub => format!("sting_rt_sub(({}), ({}))", l, r),
+                BinOp::Mul => format!("sting_rt_mul(({}), ({}))", l, r),
+                BinOp::Div => format!("sting_rt_div(({}), ({}))", l, r),
+                BinOp::Eq => format!("(({}) == ({}))", l, r),
+                BinOp::Ne => format!("(({}) != ({}))", l, r),
+                BinOp::Lt => format!("(({}) < ({}))", l, r),
+                BinOp::Le => format!("(({}) <= ({}))", l, r),
+                BinOp::Gt => format!("(({}) > ({}))", l, r),
+                BinOp::Ge => format!("(({}) >= ({}))", l, r),
+            }
         }
         ExprKind::Call {
             args,
@@ -1074,9 +1122,10 @@ mod tests {
     #[test]
     fn precedence_is_parenthesized() {
         let c = c_for("fn main() -> i32 { return 2+3*4; }");
-        assert!(c.contains("+"), "{c}");
-        assert!(c.contains("*"), "{c}");
-        assert!(c.contains("return ((2) + (((3) * (4))));"), "{c}");
+        assert!(
+            c.contains("return sting_rt_add((2), (sting_rt_mul((3), (4))));"),
+            "{c}"
+        );
     }
 
     #[test]
@@ -1110,6 +1159,8 @@ mod tests {
         assert!(c.contains("inet_pton"), "{c}");
         assert!(c.contains("getaddrinfo"), "{c}");
         assert!(c.contains("sting_check_index"), "{c}");
+        assert!(c.contains("sting_rt_add"), "{c}");
+        assert!(c.contains("sting_rt_div"), "{c}");
         assert!(!c.contains("0x7F000001"), "{c}");
         assert!(!c.contains("127.0.0.1"), "{c}");
     }
