@@ -35,8 +35,12 @@
   `*r = expr`. Overlapping `&` and `&mut` is a compile error. Use of a binding
   while it is mutably borrowed is a compile error. If it cannot prove a case,
   it rejects. **D3 is open; this checker can change.**
-- Enum variants have no payloads. `match` arms are expressions, not statement
-  blocks.
+- Enum payloads are `i32` or named structs only, in tuple form `A(i32)` or
+  struct form `B { x: i32 }`. Nested / literal / `ref` / `mut` / `@` patterns,
+  `..` rest, `if let`, tuple types as a language type, and enum/`str`/array/
+  slice/ref/generic payloads are not in this slice. `match` arms are
+  expressions, not statement blocks. Enums with a struct payload are not
+  Copy; unit and i32-only payload enums are Copy.
 - D3 (memory model) is open. M6 is a foundation and can change.
 - `extern "C"` is i32-only. No struct FFI, no other ABIs. `putchar(10)` goes
   through the CRT in text mode, so Windows writes CRLF. `str` is a Copy

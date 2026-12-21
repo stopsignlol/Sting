@@ -1,0 +1,15 @@
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+enum Shape {
+    Dot(Point),
+}
+
+fn main() -> i32 {
+    let s: Shape = Shape::Dot(Point { x: 6, y: 1 });
+    return match s {
+        Shape::Dot(p) => p.x,
+    };
+}

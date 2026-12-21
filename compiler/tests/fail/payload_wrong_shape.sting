@@ -1,0 +1,11 @@
+enum Msg {
+    Num(i32),
+    Pair { x: i32 },
+}
+
+fn main() -> i32 {
+    return match Msg::Num(1) {
+        Msg::Num { x } => x,
+        Msg::Pair { x } => x,
+    };
+}

@@ -81,6 +81,17 @@ pub struct EnumDef {
 pub struct EnumVariant {
     pub name: String,
     pub span: Span,
+    pub payload: VariantPayload,
+}
+
+/// Payload on an enum variant. Unit variants remain valid.
+#[derive(Debug, Clone)]
+pub enum VariantPayload {
+    Unit,
+    /// `A(i32, Point)`
+    Tuple(Vec<TypeRef>),
+    /// `B { x: i32 }`
+    Struct(Vec<StructField>),
 }
 
 #[derive(Debug, Clone)]
@@ -154,7 +165,7 @@ pub enum TypeKind {
 pub enum Ty {
     I32,
     Struct(Vec<String>),
-    Enum(Vec<String>),
+    Enum { path: Vec<String>, copy: bool },
     Array { elem: Box<Ty>, len: i32 },
     Slice { elem: Box<Ty> },
     /// Shared or mutable reference. Lifetime is tracked by the checker, not this type.
@@ -169,7 +180,8 @@ impl Ty {
     pub fn display(&self) -> String {
         match self {
             Ty::I32 => "i32".into(),
-            Ty::Struct(p) | Ty::Enum(p) => p.join("::"),
+            Ty::Struct(p) => p.join("::"),
+            Ty::Enum { path, .. } => path.join("::"),
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.display()),
             Ty::Slice { elem } => format!("[{}]", elem.display()),
             Ty::Ref { inner, mutable } => {
@@ -193,7 +205,8 @@ impl Ty {
 
     pub fn is_copy(&self) -> bool {
         match self {
-            Ty::I32 | Ty::Enum(_) | Ty::Str => true,
+            Ty::I32 | Ty::Str => true,
+            Ty::Enum { copy, .. } => *copy,
             Ty::Ref { mutable, .. } => !mutable,
             Ty::Struct(_) | Ty::Array { .. } | Ty::Slice { .. } | Ty::Inst { .. } => false,
         }
@@ -262,8 +275,27 @@ pub struct MatchArm {
 
 #[derive(Debug, Clone)]
 pub enum Pat {
-    Variant { path: Path },
+    Variant {
+        path: Path,
+        form: PatForm,
+        binds: Vec<PatBind>,
+    },
     Wild { span: Span },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatForm {
+    Unit,
+    Tuple,
+    Struct,
+}
+
+#[derive(Debug, Clone)]
+pub struct PatBind {
+    pub name: String,
+    pub span: Span,
+    /// Struct-variant field name. `None` for tuple positions.
+    pub field: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,10 +328,12 @@ pub enum ExprKind {
     /// String literal. Type is `Ty::Str`.
     Str(String),
     Name(String),
-    /// `Color::Green` (resolved discriminant filled by checker).
+    /// `Color::Green`, `E::A(1)`, or `E::B { x: 1 }`. Discriminant filled by checker.
     Variant {
         path: Path,
         discr: Option<i32>,
+        args: Vec<Expr>,
+        fields: Vec<FieldInit>,
     },
     UnaryNeg(Box<Expr>),
     Binary {

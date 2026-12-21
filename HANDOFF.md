@@ -4,22 +4,20 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M14 passed (2026-12-21). This pass added field assignment and a
-conservative `&mut T` slice. **D3 is open;** the borrow checker can change.
+M0–M15 passed (2026-12-21). This pass added enum variant payloads: tuple
+`A(i32)` / `Dot(Point)` and struct `B { x: i32 }`. `match` binds the payload
+and can return it. Non-exhaustive matches and wrong payload shapes are
+compile errors with no exe. Unit enums still work.
 
-Tests: **163** passed. `examples/field_assign.sting` exits **7**.
-`examples/mut_ref_field.sting` exits **7**. Assignment to an immutable
-field and overlapping `&` / `&mut` are compile errors (sting **1**, no exe).
-`return_42` exits **42**.
-
-The checker rejects overlapping shared and mutable borrows, use of a
-binding while it is mutably borrowed, `&mut` of an immutable binding, and
-any case it cannot prove (no silent aliasing). It does **not** implement
-NLL, reborrows, field-level loans, or `*r = expr`.
+Tests: **172** passed. `examples/enum_payload.sting` exits **11**.
+`examples/enum_payload_struct.sting` exits **6**. `examples/enum_match.sting`
+exits **2**. `field_assign` still exits **7**. `return_42` still exits **42**.
+Non-exhaustive and wrong-shape payload matches are sting **1**, no exe.
 
 M9 generics/traits/comptime remain provisional (D6 open). M10 was an MSVC
 driver fix. M11 is a minimal contract checker. Bounded M12/M13 I/O and
-DNS remain; not `std.net`, not TLS.
+DNS remain; not `std.net`, not TLS. Field assign / conservative `&mut T`
+remain (D3 open).
 
 See PROGRESS.md for commands and exit codes.
 
@@ -43,7 +41,7 @@ impersonation.
 
 Reasonable next language work, only if the owner asks:
 
-1. Enum variant payloads / tuples.
+1. Nested / literal patterns, `..` rest, or tuple types as a language type.
 2. A larger traits or comptime slice.
 3. NLL / reborrow / field-level loans (only with a clear D3-compatible plan).
 4. PLAN.md M12 backend swap after D11, behind the same AST.
@@ -52,12 +50,13 @@ Reasonable next language work, only if the owner asks:
 
 | Path | Role |
 |---|---|
-| `compiler/src/check.rs` | Types, moves, `&`/`&mut`, field assign, contracts, builtins |
-| `compiler/src/codegen.rs` | C11 + bounds/overflow/div helpers + file/TCP/HTTP + `getaddrinfo` |
-| `compiler/src/parse.rs` | `p.x = …`, `&mut T` types and borrows |
-| `compiler/tests/m15.rs` | Field assign, `&mut`, immutable assign, overlapping borrows |
-| `examples/field_assign.sting` | `p.x = 7`, exits 7 |
-| `examples/mut_ref_field.sting` | mutate through `&mut Point`, exits 7 |
+| `compiler/src/check.rs` | Types, moves, `&`/`&mut`, field assign, enum payloads, contracts, builtins |
+| `compiler/src/codegen.rs` | C11 tagged-union enums + bounds/overflow/div helpers + file/TCP/HTTP |
+| `compiler/src/parse.rs` | Variant payloads, payload patterns, `p.x = …`, `&mut T` |
+| `compiler/tests/m16.rs` | Payload construct/match, non-exhaustive, wrong shape, regressions |
+| `examples/enum_payload.sting` | `Msg::Num` + `Msg::Pair { x }`, exits 11 |
+| `examples/enum_payload_struct.sting` | `Shape::Dot(Point)`, exits 6 |
+| `examples/enum_match.sting` | unit `Color::Green`, exits 2 |
 | `compiler/src/inc.rs` | Whole-source-v2 cache; compiler binary fingerprint |
 
 Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`,

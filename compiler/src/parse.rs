@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::{
     EnumDef, EnumVariant, Expr, ExprKind, FieldInit, Function, ImplDef, Item, MatchArm, ModDef,
-    Param, Pat, Path as AstPath, Program, Stmt, StructDef, StructField, TraitDef, TraitMethod,
-    TypeKind, TypeRef,
+    Param, Pat, PatBind, PatForm, Path as AstPath, Program, Stmt, StructDef, StructField, TraitDef,
+    TraitMethod, TypeKind, TypeRef, VariantPayload,
 };
 use crate::diag::CompileError;
 use crate::lex::{self, Token, TokenKind};
@@ -499,15 +499,11 @@ impl<'a> Parser<'a> {
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
             self.reject_unsupported()?;
             let (vname, vspan) = self.expect_ident()?;
-            if matches!(self.peek_kind(), TokenKind::LParen | TokenKind::LBrace) {
-                return Err(self.error(
-                    self.peek().span,
-                    "enum variant payloads are not in this compiler slice; use a unit variant",
-                ));
-            }
+            let payload = self.parse_variant_payload()?;
             variants.push(EnumVariant {
                 name: vname,
                 span: vspan,
+                payload,
             });
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 self.bump();
@@ -1206,7 +1202,12 @@ impl<'a> Parser<'a> {
                 } else {
                     let span = path.span;
                     Ok(Expr::new(
-                        ExprKind::Variant { path, discr: None },
+                        ExprKind::Variant {
+                            path,
+                            discr: None,
+                            args: Vec::new(),
+                            fields: Vec::new(),
+                        },
                         span,
                     ))
                 }
@@ -1316,7 +1317,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::FatArrow, "`=>`")?;
         let body = self.parse_expr()?;
         let span = Span::new(match &pat {
-            Pat::Variant { path } => path.span.start as usize,
+            Pat::Variant { path, .. } => path.span.start as usize,
             Pat::Wild { span } => span.start as usize,
         }, body.span.end as usize);
         Ok(MatchArm { pat, body, span })
@@ -1331,13 +1332,159 @@ impl<'a> Parser<'a> {
             }
         }
         let path = self.parse_path()?;
-        if matches!(self.peek_kind(), TokenKind::LParen | TokenKind::LBrace) {
-            return Err(self.error(
-                self.peek().span,
-                "pattern payloads are not in this compiler slice",
-            ));
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            self.bump();
+            let mut binds = Vec::new();
+            if !matches!(self.peek_kind(), TokenKind::RParen) {
+                loop {
+                    binds.push(self.parse_tuple_bind()?);
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                        if matches!(self.peek_kind(), TokenKind::RParen) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen, "`)` after tuple pattern")?;
+            if binds.is_empty() {
+                return Err(self.error(
+                    path.span,
+                    "tuple pattern must bind at least one field",
+                ));
+            }
+            return Ok(Pat::Variant {
+                path,
+                form: PatForm::Tuple,
+                binds,
+            });
         }
-        Ok(Pat::Variant { path })
+        if matches!(self.peek_kind(), TokenKind::LBrace) {
+            self.bump();
+            let mut binds = Vec::new();
+            while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                binds.push(self.parse_struct_bind()?);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBrace, "`}` after struct pattern")?;
+            if binds.is_empty() {
+                return Err(self.error(
+                    path.span,
+                    "struct pattern must bind at least one field",
+                ));
+            }
+            return Ok(Pat::Variant {
+                path,
+                form: PatForm::Struct,
+                binds,
+            });
+        }
+        Ok(Pat::Variant {
+            path,
+            form: PatForm::Unit,
+            binds: Vec::new(),
+        })
+    }
+
+    fn parse_variant_payload(&mut self) -> Result<VariantPayload, CompileError> {
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            let start = self.bump().span;
+            let mut types = Vec::new();
+            if !matches!(self.peek_kind(), TokenKind::RParen) {
+                loop {
+                    types.push(self.parse_type()?);
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                        if matches!(self.peek_kind(), TokenKind::RParen) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen, "`)` after tuple payload")?;
+            if types.is_empty() {
+                return Err(self.error(
+                    start,
+                    "tuple variant payload must have at least one field",
+                ));
+            }
+            return Ok(VariantPayload::Tuple(types));
+        }
+        if matches!(self.peek_kind(), TokenKind::LBrace) {
+            let start = self.bump().span;
+            let mut fields = Vec::new();
+            while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                self.reject_unsupported()?;
+                let (fname, fspan) = self.expect_ident()?;
+                self.expect(TokenKind::Colon, "`:` after payload field name")?;
+                let ty = self.parse_type()?;
+                fields.push(StructField {
+                    name: fname,
+                    name_span: fspan,
+                    ty,
+                });
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBrace, "`}` after struct payload")?;
+            if fields.is_empty() {
+                return Err(self.error(
+                    start,
+                    "struct variant payload must have at least one field",
+                ));
+            }
+            return Ok(VariantPayload::Struct(fields));
+        }
+        Ok(VariantPayload::Unit)
+    }
+
+    fn parse_tuple_bind(&mut self) -> Result<PatBind, CompileError> {
+        let (name, span) = self.expect_pat_ident()?;
+        Ok(PatBind {
+            name,
+            span,
+            field: None,
+        })
+    }
+
+    fn parse_struct_bind(&mut self) -> Result<PatBind, CompileError> {
+        let (field, fspan) = self.expect_ident()?;
+        if matches!(self.peek_kind(), TokenKind::Colon) {
+            self.bump();
+            let (name, span) = self.expect_pat_ident()?;
+            Ok(PatBind {
+                name,
+                span,
+                field: Some(field),
+            })
+        } else {
+            Ok(PatBind {
+                name: field.clone(),
+                span: fspan,
+                field: Some(field),
+            })
+        }
+    }
+
+    fn expect_pat_ident(&mut self) -> Result<(String, Span), CompileError> {
+        match self.peek_kind() {
+            TokenKind::Ident(_) => self.expect_ident(),
+            _ => Err(self.error(
+                self.peek().span,
+                "expected identifier or `_` in pattern",
+            )),
+        }
     }
 }
 

@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use crate::ast::{
-    BinOp, Expr, ExprKind, Function, Item, MatchArm, MonoFn, Pat, Program, Stmt, StructDef, Ty,
-    TypeRef,
+    BinOp, Expr, ExprKind, Function, Item, MatchArm, MonoFn, Pat, PatForm, Program, Stmt, StructDef,
+    Ty, TypeRef, VariantPayload,
 };
 
 /// Lower a checked program to C11. The result is an intermediate, not the
@@ -22,8 +24,9 @@ pub fn emit_c(program: &Program) -> String {
     o.push_str(RUNTIME_HELPERS);
     o.push('\n');
 
-    emit_enum_typedefs(&mut o, &program.items, &[]);
+    emit_forward_typedefs(&mut o, &program.items, &[]);
     emit_struct_typedefs(&mut o, &program.items, &[]);
+    emit_enum_typedefs(&mut o, &program.items, &[]);
     let mut arrays = Vec::new();
     let mut slices = Vec::new();
     collect_ty_defs(&program.items, &mut arrays, &mut slices);
@@ -103,7 +106,8 @@ fn c_field(name: &str) -> String {
 fn c_ty(ty: &Ty) -> String {
     match ty {
         Ty::I32 => "int32_t".into(),
-        Ty::Struct(p) | Ty::Enum(p) => c_ident(p),
+        Ty::Struct(p) => c_ident(p),
+        Ty::Enum { path, .. } => c_ident(path),
         Ty::Array { elem, len } => format!("sting_a_{}_{len}", ty_tag(elem)),
         Ty::Slice { elem } => format!("sting_s_{}", ty_tag(elem)),
         Ty::Ref { inner, mutable } => {
@@ -121,7 +125,8 @@ fn c_ty(ty: &Ty) -> String {
 fn ty_tag(ty: &Ty) -> String {
     match ty {
         Ty::I32 => "i32".into(),
-        Ty::Struct(p) | Ty::Enum(p) => p.join("_"),
+        Ty::Struct(p) => p.join("_"),
+        Ty::Enum { path, .. } => path.join("_"),
         Ty::Array { elem, len } => format!("a_{}_{len}", ty_tag(elem)),
         Ty::Slice { elem } => format!("s_{}", ty_tag(elem)),
         Ty::Ref { inner, mutable } => {
@@ -155,6 +160,31 @@ fn resolved(ty: &TypeRef) -> &Ty {
     ty.resolved.as_ref().expect("types filled by checker")
 }
 
+fn emit_forward_typedefs(o: &mut String, items: &[Item], prefix: &[String]) {
+    for item in items {
+        match item {
+            Item::Struct(s) if s.type_params.is_empty() => {
+                let mut qual = prefix.to_vec();
+                qual.push(s.name.clone());
+                let name = c_ident(&qual);
+                o.push_str(&format!("typedef struct {name} {name};\n"));
+            }
+            Item::Enum(e) => {
+                let mut qual = prefix.to_vec();
+                qual.push(e.name.clone());
+                let name = c_ident(&qual);
+                o.push_str(&format!("typedef struct {name} {name};\n"));
+            }
+            Item::Mod(m) => {
+                let mut child = prefix.to_vec();
+                child.push(m.name.clone());
+                emit_forward_typedefs(o, &m.items, &child);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn emit_enum_typedefs(o: &mut String, items: &[Item], prefix: &[String]) {
     for item in items {
         match item {
@@ -162,7 +192,43 @@ fn emit_enum_typedefs(o: &mut String, items: &[Item], prefix: &[String]) {
                 let mut qual = prefix.to_vec();
                 qual.push(e.name.clone());
                 let name = c_ident(&qual);
-                o.push_str(&format!("typedef int32_t {name};\n"));
+                o.push_str(&format!("struct {name} {{\n"));
+                o.push_str("    int32_t tag;\n");
+                let has_payload = e
+                    .variants
+                    .iter()
+                    .any(|v| !matches!(v.payload, VariantPayload::Unit));
+                if has_payload {
+                    o.push_str("    union {\n");
+                    for v in &e.variants {
+                        match &v.payload {
+                            VariantPayload::Unit => {}
+                            VariantPayload::Tuple(types) => {
+                                o.push_str("        struct {\n");
+                                for (i, t) in types.iter().enumerate() {
+                                    o.push_str(&format!(
+                                        "            {} f_{i};\n",
+                                        c_ty(resolved(t))
+                                    ));
+                                }
+                                o.push_str(&format!("        }} p_{};\n", v.name));
+                            }
+                            VariantPayload::Struct(fields) => {
+                                o.push_str("        struct {\n");
+                                for f in fields {
+                                    o.push_str(&format!(
+                                        "            {} {};\n",
+                                        c_ty(resolved(&f.ty)),
+                                        c_field(&f.name)
+                                    ));
+                                }
+                                o.push_str(&format!("        }} p_{};\n", v.name));
+                            }
+                        }
+                    }
+                    o.push_str("    } u;\n");
+                }
+                o.push_str("};\n");
                 o.push_str("enum {\n");
                 for (i, v) in e.variants.iter().enumerate() {
                     let mut vqual = qual.clone();
@@ -202,7 +268,7 @@ fn emit_struct(o: &mut String, s: &StructDef, prefix: &[String]) {
     let mut qual = prefix.to_vec();
     qual.push(s.name.clone());
     let name = c_ident(&qual);
-    o.push_str(&format!("typedef struct {name} {{\n"));
+    o.push_str(&format!("struct {name} {{\n"));
     for f in &s.fields {
         o.push_str(&format!(
             "    {} {};\n",
@@ -210,7 +276,7 @@ fn emit_struct(o: &mut String, s: &StructDef, prefix: &[String]) {
             c_field(&f.name)
         ));
     }
-    o.push_str(&format!("}} {name};\n\n"));
+    o.push_str("};\n\n");
 }
 
 fn emit_slice_typedef(o: &mut String, ty: &Ty) {
@@ -250,7 +316,28 @@ fn collect_ty_defs(items: &[Item], arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
                 }
             }
             Item::Mod(m) => collect_ty_defs(&m.items, arrays, slices),
-            Item::Enum(_) | Item::Trait(_) | Item::Impl(_) => {}
+            Item::Enum(e) => {
+                for v in &e.variants {
+                    match &v.payload {
+                        VariantPayload::Unit => {}
+                        VariantPayload::Tuple(types) => {
+                            for t in types {
+                                if let Some(ty) = &t.resolved {
+                                    push_ty(ty, arrays, slices);
+                                }
+                            }
+                        }
+                        VariantPayload::Struct(fields) => {
+                            for f in fields {
+                                if let Some(ty) = &f.ty.resolved {
+                                    push_ty(ty, arrays, slices);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Item::Trait(_) | Item::Impl(_) => {}
         }
     }
 }
@@ -326,6 +413,14 @@ fn walk_expr(expr: &Expr, arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
             walk_expr(index, arrays, slices);
         }
         ExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                walk_expr(&f.value, arrays, slices);
+            }
+        }
+        ExprKind::Variant { args, fields, .. } => {
+            for a in args {
+                walk_expr(a, arrays, slices);
+            }
             for f in fields {
                 walk_expr(&f.value, arrays, slices);
             }
@@ -897,7 +992,7 @@ fn emit_stmt(o: &mut String, stmt: &Stmt, indent: usize, ensures: Option<&Expr>)
                 "{p}{} {} = {};\n",
                 c_ty(want),
                 c_var(name),
-                emit_as(value, want)
+                emit_as(value, want, &HashMap::new())
             ));
         }
         Stmt::Assign { target, value, .. } => {
@@ -940,7 +1035,10 @@ fn emit_stmt(o: &mut String, stmt: &Stmt, indent: usize, ensures: Option<&Expr>)
             o.push_str(&format!("{p}}}\n"));
         }
         Stmt::Match { scrutinee, arms, .. } => {
-            o.push_str(&format!("{p}(void)({});\n", emit_match(scrutinee, arms)));
+            o.push_str(&format!(
+                "{p}(void)({});\n",
+                emit_match(scrutinee, arms, &HashMap::new())
+            ));
         }
         Stmt::Expr { expr, .. } => {
             o.push_str(&format!("{p}(void)({});\n", emit_expr(expr)));
@@ -964,32 +1062,79 @@ fn emit_c_string(s: &str) -> String {
     o
 }
 
-fn emit_as(expr: &Expr, want: &Ty) -> String {
+fn emit_as(expr: &Expr, want: &Ty, env: &HashMap<String, String>) -> String {
     let got = expr.ty.as_ref();
     match (want, got) {
         (Ty::Slice { elem: w }, Some(Ty::Array { elem: g, len })) if w == g => {
             format!(
                 "({}){{ .data = ({}).d, .len = {len} }}",
                 c_ty(want),
-                emit_expr(expr)
+                emit_expr_in(expr, env)
             )
         }
-        _ => emit_expr(expr),
+        _ => emit_expr_in(expr, env),
     }
 }
 
 fn emit_expr(expr: &Expr) -> String {
+    emit_expr_in(expr, &HashMap::new())
+}
+
+fn emit_expr_in(expr: &Expr, env: &HashMap<String, String>) -> String {
     match &expr.kind {
         ExprKind::Int(n) => n.to_string(),
         ExprKind::Str(s) => emit_c_string(s),
-        ExprKind::Name(name) => c_var(name),
-        ExprKind::Variant { discr, .. } => discr.expect("variant discriminant").to_string(),
-        ExprKind::UnaryNeg(inner) => format!("sting_rt_neg(({}))", emit_expr(inner)),
-        ExprKind::Borrow { inner, .. } => format!("(&({}))", emit_expr(inner)),
-        ExprKind::Deref { inner } => format!("(*({}))", emit_expr(inner)),
+        ExprKind::Name(name) => env
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| c_var(name)),
+        ExprKind::Variant {
+            path,
+            discr,
+            args,
+            fields,
+        } => {
+            let d = discr.expect("variant discriminant");
+            let ty = expr.ty.as_ref().expect("enum type filled by checker");
+            let cname = c_ty(ty);
+            let tag = c_ident(&path.segments);
+            let _ = d;
+            let vname = path.segments.last().unwrap();
+            if args.is_empty() && fields.is_empty() {
+                format!("({cname}){{ .tag = {tag} }}")
+            } else if !args.is_empty() {
+                let inits = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| format!(".f_{i} = {}", emit_expr_in(a, env)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "({cname}){{ .tag = {tag}, .u = {{ .p_{vname} = {{ {inits} }} }} }}"
+                )
+            } else {
+                let inits = fields
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            ".{} = {}",
+                            c_field(&f.name),
+                            emit_expr_in(&f.value, env)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "({cname}){{ .tag = {tag}, .u = {{ .p_{vname} = {{ {inits} }} }} }}"
+                )
+            }
+        }
+        ExprKind::UnaryNeg(inner) => format!("sting_rt_neg(({}))", emit_expr_in(inner, env)),
+        ExprKind::Borrow { inner, .. } => format!("(&({}))", emit_expr_in(inner, env)),
+        ExprKind::Deref { inner } => format!("(*({}))", emit_expr_in(inner, env)),
         ExprKind::Binary { op, left, right } => {
-            let l = emit_expr(left);
-            let r = emit_expr(right);
+            let l = emit_expr_in(left, env);
+            let r = emit_expr_in(right, env);
             match op {
                 BinOp::Add => format!("sting_rt_add(({}), ({}))", l, r),
                 BinOp::Sub => format!("sting_rt_sub(({}), ({}))", l, r),
@@ -1016,10 +1161,14 @@ fn emit_expr(expr: &Expr) -> String {
                 Some(pts) => args
                     .iter()
                     .zip(pts.iter())
-                    .map(|(a, t)| emit_as(a, t))
+                    .map(|(a, t)| emit_as(a, t, env))
                     .collect::<Vec<_>>()
                     .join(", "),
-                None => args.iter().map(emit_expr).collect::<Vec<_>>().join(", "),
+                None => args
+                    .iter()
+                    .map(|a| emit_expr_in(a, env))
+                    .collect::<Vec<_>>()
+                    .join(", "),
             };
             let name = match inst_tys {
                 Some(inst) if !inst.is_empty() => mono_c_name(q, inst),
@@ -1035,38 +1184,38 @@ fn emit_expr(expr: &Expr) -> String {
         } => {
             let q = callee.as_ref().expect("method callee filled by checker");
             let recv = match param_tys.as_ref().and_then(|p| p.first()) {
-                Some(t) => emit_as(base, t),
-                None => emit_expr(base),
+                Some(t) => emit_as(base, t, env),
+                None => emit_expr_in(base, env),
             };
             format!("{}({recv})", c_fn_name(q))
         }
-        ExprKind::Comptime { inner } => emit_expr(inner),
+        ExprKind::Comptime { inner } => emit_expr_in(inner, env),
         ExprKind::Field { base, field, .. } => {
             if matches!(base.ty, Some(Ty::Ref { .. })) {
-                format!("({})->{}", emit_expr(base), c_field(field))
+                format!("({})->{}", emit_expr_in(base, env), c_field(field))
             } else {
-                format!("({}).{}", emit_expr(base), c_field(field))
+                format!("({}).{}", emit_expr_in(base, env), c_field(field))
             }
         }
         ExprKind::Index { base, index } => match base.ty.as_ref() {
             Some(Ty::Array { len, .. }) => {
                 format!(
                     "({}).d[sting_check_index({}, {len})]",
-                    emit_expr(base),
-                    emit_expr(index)
+                    emit_expr_in(base, env),
+                    emit_expr_in(index, env)
                 )
             }
             Some(Ty::Slice { .. }) => {
-                let b = emit_expr(base);
+                let b = emit_expr_in(base, env);
                 format!(
                     "({b}).data[sting_check_index({}, ({b}).len)]",
-                    emit_expr(index)
+                    emit_expr_in(index, env)
                 )
             }
             _ => format!(
                 "({})[sting_check_index({}, 0)]",
-                emit_expr(base),
-                emit_expr(index)
+                emit_expr_in(base, env),
+                emit_expr_in(index, env)
             ),
         },
         ExprKind::StructLit { fields, qual, .. } => {
@@ -1079,36 +1228,70 @@ fn emit_expr(expr: &Expr) -> String {
             };
             let inits = fields
                 .iter()
-                .map(|f| format!(".{} = {}", c_field(&f.name), emit_expr(&f.value)))
+                .map(|f| {
+                    format!(
+                        ".{} = {}",
+                        c_field(&f.name),
+                        emit_expr_in(&f.value, env)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("({name}){{ {inits} }}")
         }
         ExprKind::ArrayLit { elems } => {
             let ty = expr.ty.as_ref().expect("array type filled by checker");
-            let inner = elems.iter().map(emit_expr).collect::<Vec<_>>().join(", ");
+            let inner = elems
+                .iter()
+                .map(|e| emit_expr_in(e, env))
+                .collect::<Vec<_>>()
+                .join(", ");
             format!("({}){{ .d = {{ {inner} }} }}", c_ty(ty))
         }
-        ExprKind::Match { scrutinee, arms } => emit_match(scrutinee, arms),
+        ExprKind::Match { scrutinee, arms } => emit_match(scrutinee, arms, env),
     }
 }
 
-fn emit_match(scrutinee: &Expr, arms: &[MatchArm]) -> String {
-    let s = emit_expr(scrutinee);
+fn emit_match(scrutinee: &Expr, arms: &[MatchArm], env: &HashMap<String, String>) -> String {
+    let s = emit_expr_in(scrutinee, env);
     let mut acc = String::from("0");
     for arm in arms.iter().rev() {
-        let body = emit_expr(&arm.body);
         match &arm.pat {
-            Pat::Wild { .. } => acc = body,
-            Pat::Variant { path, .. } => {
-                // Discriminant is the variant index from the enum; the
-                // scrutinee is an i32-like enum typedef. We compare against
-                // the same integer the Variant expr would emit. Recover from
-                // path by using the arm body's sibling... we don't have discr
-                // on Pat. Encode comparison via a generated enum constant
-                // sting_Enum_Variant.
+            Pat::Wild { .. } => acc = emit_expr_in(&arm.body, env),
+            Pat::Variant {
+                path,
+                form,
+                binds,
+            } => {
                 let cname = c_ident(&path.segments);
-                acc = format!("(({}) == ({}) ? ({}) : ({acc}))", s, cname, body);
+                let vname = path.segments.last().unwrap();
+                let mut arm_env = env.clone();
+                match form {
+                    PatForm::Unit => {}
+                    PatForm::Tuple => {
+                        for (i, b) in binds.iter().enumerate() {
+                            if b.name != "_" {
+                                arm_env.insert(
+                                    b.name.clone(),
+                                    format!("({s}).u.p_{vname}.f_{i}"),
+                                );
+                            }
+                        }
+                    }
+                    PatForm::Struct => {
+                        for b in binds {
+                            if b.name != "_" {
+                                let field = b.field.as_ref().expect("struct bind field");
+                                arm_env.insert(
+                                    b.name.clone(),
+                                    format!("({s}).u.p_{vname}.{}", c_field(field)),
+                                );
+                            }
+                        }
+                    }
+                }
+                let body = emit_expr_in(&arm.body, &arm_env);
+                acc = format!("(({}).tag == ({}) ? ({}) : ({acc}))", s, cname, body);
             }
         }
     }

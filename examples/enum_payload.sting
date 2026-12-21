@@ -1,0 +1,18 @@
+enum Msg {
+    Num(i32),
+    Pair { x: i32 },
+}
+
+fn main() -> i32 {
+    let a: Msg = Msg::Num(3);
+    let b: Msg = Msg::Pair { x: 8 };
+    let n: i32 = match a {
+        Msg::Num(x) => x,
+        Msg::Pair { x } => x,
+    };
+    let m: i32 = match b {
+        Msg::Num(x) => x,
+        Msg::Pair { x } => x,
+    };
+    return n + m;
+}

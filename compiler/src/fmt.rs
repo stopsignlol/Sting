@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::ast::{
-    BinOp, EnumDef, Expr, ExprKind, Function, ImplDef, Item, MatchArm, ModDef, Pat, Program, Stmt,
-    StructDef, TraitDef, TypeKind, TypeRef,
+    BinOp, EnumDef, Expr, ExprKind, Function, ImplDef, Item, MatchArm, ModDef, Pat, PatForm,
+    Program, Stmt, StructDef, TraitDef, TypeKind, TypeRef, VariantPayload,
 };
 use crate::diag::CompileError;
 use crate::lex;
@@ -220,6 +220,31 @@ impl Formatter {
         for v in &e.variants {
             self.pad();
             self.write(&v.name);
+            match &v.payload {
+                VariantPayload::Unit => {}
+                VariantPayload::Tuple(types) => {
+                    self.write("(");
+                    for (i, t) in types.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.ty(t);
+                    }
+                    self.write(")");
+                }
+                VariantPayload::Struct(fields) => {
+                    self.write(" { ");
+                    for (i, f) in fields.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.write(&f.name);
+                        self.write(": ");
+                        self.ty(&f.ty);
+                    }
+                    self.write(" }");
+                }
+            }
             self.write(",");
             self.newline();
         }
@@ -410,7 +435,40 @@ impl Formatter {
             self.pad();
             match &arm.pat {
                 Pat::Wild { .. } => self.write("_"),
-                Pat::Variant { path } => self.write(&path.join()),
+                Pat::Variant { path, form, binds } => {
+                    self.write(&path.join());
+                    match form {
+                        PatForm::Unit => {}
+                        PatForm::Tuple => {
+                            self.write("(");
+                            for (i, b) in binds.iter().enumerate() {
+                                if i > 0 {
+                                    self.write(", ");
+                                }
+                                self.write(&b.name);
+                            }
+                            self.write(")");
+                        }
+                        PatForm::Struct => {
+                            self.write(" { ");
+                            for (i, b) in binds.iter().enumerate() {
+                                if i > 0 {
+                                    self.write(", ");
+                                }
+                                if let Some(field) = &b.field {
+                                    if field == &b.name {
+                                        self.write(field);
+                                    } else {
+                                        self.write(field);
+                                        self.write(": ");
+                                        self.write(&b.name);
+                                    }
+                                }
+                            }
+                            self.write(" }");
+                        }
+                    }
+                }
             }
             self.write(" => ");
             self.expr(&arm.body, 0);
@@ -431,7 +489,35 @@ impl Formatter {
                 self.write("\"");
             }
             ExprKind::Name(n) => self.write(n),
-            ExprKind::Variant { path, .. } => self.write(&path.join()),
+            ExprKind::Variant {
+                path,
+                args,
+                fields,
+                ..
+            } => {
+                self.write(&path.join());
+                if !args.is_empty() {
+                    self.write("(");
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.expr(a, 0);
+                    }
+                    self.write(")");
+                } else if !fields.is_empty() {
+                    self.write(" { ");
+                    for (i, field) in fields.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.write(&field.name);
+                        self.write(": ");
+                        self.expr(&field.value, 0);
+                    }
+                    self.write(" }");
+                }
+            }
             ExprKind::UnaryNeg(inner) => {
                 self.wrap(parent, 4, |this| {
                     this.write("-");

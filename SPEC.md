@@ -20,7 +20,8 @@ type_params := "<" ident ("," ident)* ","? ">"
 fn_type_params := "<" ident (":" ident)? ("," ident (":" ident)?)* ","? ">"
 trait       := "trait" ident "{" "fn" ident "(" "self" ")" "->" type ";" "}"
 impl        := "impl" ident "for" type "{" fn "}"
-enum        := "enum" ident "{" ident ("," ident)* ","? "}"
+enum        := "enum" ident "{" enum_variant ("," enum_variant)* ","? "}"
+enum_variant := ident | ident "(" type ("," type)* ","? ")" | ident "{" fields "}"
 mod         := "mod" ident "{" item* "}" | "mod" ident ";"
 params      := param ("," param)*
 param       := ident ":" type | "self"
@@ -44,7 +45,8 @@ call        := path turbofish? "(" args? ")"
 struct_lit  := path turbofish? "{" ident ":" expr,* "}"
 turbofish   := "::" type_args
 match       := "match" expr "{" (pat "=>" expr ","?)+ "}"
-pat         := path | "_"
+pat         := path | path "(" ident ("," ident)* ","? ")" | path "{" pat_field ("," pat_field)* ","? "}" | "_"
+pat_field   := ident | ident ":" ident
 path        := ident ("::" ident)*
 ```
 
@@ -77,9 +79,16 @@ path        := ident ("::" ident)*
   `r.field` when `r` is `&T` or `&mut T`. Field assignment is `p.x = expr;`
   on a `let mut` struct, or `r.x = expr;` when `r` is `&mut T`. Assignment
   through an immutable binding is a Sting error.
-- Enums are unit variants only (`Color::Green`). `match` is exhaustive unless
-  an arm is `_`. Arm bodies are expressions. A non-exhaustive `match`
-  diagnostic points at the `match` expression, not at the enum definition.
+- Enums may be unit variants (`Color::Green`) or carry a payload. A variant
+  may carry one or more `i32` or named-struct fields in tuple form
+  (`A(i32)`, `Dot(Point)`) or struct form (`B { x: i32 }`). Construction is
+  `E::A(1)` or `E::B { x: 1 }`. `match` binds the payload
+  (`E::A(x)`, `E::B { x }`, `E::B { x: n }`) and may return it. `_` in a
+  payload slot discards that field. A non-exhaustive `match` is a compile
+  error pointing at the `match` expression. Matching the wrong payload
+  shape (unit vs tuple vs struct, wrong arity, missing or unknown field)
+  is a compile error with no exe. Unit enums still work. Payload types
+  other than `i32` and named structs are rejected.
 - `[T; N]` is a fixed array, `N > 0`. `[T]` is a slice (pointer + length). An
   array may be passed where a slice of the same element type is expected.
   Indexing is `a[i]` with an `i32` index. Constant indexes on arrays
@@ -174,10 +183,12 @@ path        := ident ("::" ident)*
 This is **not** the final Sting memory model. D3 remains open. The checker can
 change when D3 is decided.
 
-- **Copy:** `i32`, `str`, unit enums, and `&T`. `&mut T` is not Copy.
-- **Move:** structs, arrays, slices, and `&mut T`. Using a moved binding, moving
-  it again, or reading a moved field is a Sting error with `file:line:col`.
-  It must not reach `cl.exe`.
+- **Copy:** `i32`, `str`, unit enums, enums whose payloads are all Copy
+  (`i32`), and `&T`. `&mut T` is not Copy. Enums with a struct payload are
+  not Copy.
+- **Move:** structs, arrays, slices, `&mut T`, and enums with a non-Copy
+  payload. Using a moved binding, moving it again, or reading a moved field
+  is a Sting error with `file:line:col`. It must not reach `cl.exe`.
 - **`&T`:** shared references to locals and parameters. Field read through `&T`
   is allowed for Copy fields. `*r` is allowed when `T` is Copy.
 - **`&mut T`:** mutable references to locals and parameters, enough to assign a
@@ -200,7 +211,10 @@ change when D3 is decided.
 
 - lifetimes syntax, `ref`
 - Generic traits, multiple methods per trait/impl, trait objects, `dyn`
-- Enum / struct payloads, tuples, `..` update syntax
+- Nested / literal / `ref` / `mut` / `@` patterns, `..` rest, `if let`
+- Tuple types as a language type (`(i32, i32)` outside a variant)
+- Enum, `str`, array, slice, reference, or generic (`Wrapper<i32>`) payloads
+- `..` struct-update syntax
 - Extra method arguments (only `self` is allowed)
 - Other types (`i64`, `bool`, raw pointers)
 - Character literals, string escapes, hex/binary/float literals

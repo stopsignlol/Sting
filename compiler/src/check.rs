@@ -2,8 +2,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    BinOp, Expr, ExprKind, Function, ImplDef, Item, MatchArm, MonoFn, Pat, Path, Program, Stmt,
-    StructDef, TraitDef, Ty, TypeKind, TypeRef,
+    BinOp, Expr, ExprKind, Function, ImplDef, Item, MatchArm, MonoFn, Pat, PatForm, Path, Program,
+    Stmt, StructDef, TraitDef, Ty, TypeKind, TypeRef, VariantPayload,
 };
 use crate::diag::CompileError;
 use crate::span::Span;
@@ -48,8 +48,23 @@ struct StructInfo {
     field_kinds: Vec<(String, TypeKind, Span)>,
 }
 
+#[derive(Clone)]
+enum PayloadKind {
+    Unit,
+    Tuple(Vec<Ty>),
+    Struct(Vec<(String, Ty)>),
+}
+
+#[derive(Clone)]
+struct VariantInfo {
+    name: String,
+    discr: i32,
+    payload: PayloadKind,
+}
+
 struct EnumInfo {
-    variants: Vec<(String, i32, Span)>,
+    variants: Vec<VariantInfo>,
+    copy: bool,
 }
 
 struct Tables {
@@ -231,7 +246,7 @@ fn type_contains_struct(
         Ty::Array { elem, .. } | Ty::Slice { elem } => {
             type_contains_struct(elem, target, tables, walking)
         }
-        Ty::I32 | Ty::Enum(_) | Ty::Ref { .. } | Ty::Str => false,
+        Ty::I32 | Ty::Enum { .. } | Ty::Ref { .. } | Ty::Str => false,
     }
 }
 
@@ -239,7 +254,7 @@ fn ty_contains_ref(ty: &Ty) -> bool {
     match ty {
         Ty::Ref { .. } => true,
         Ty::Array { elem, .. } | Ty::Slice { elem } => ty_contains_ref(elem),
-        Ty::Struct(_) | Ty::Enum(_) | Ty::I32 | Ty::Inst { .. } | Ty::Str => false,
+        Ty::Struct(_) | Ty::Enum { .. } | Ty::I32 | Ty::Inst { .. } | Ty::Str => false,
     }
 }
 
@@ -420,11 +435,18 @@ fn register_names(
                             format!("duplicate variant `{}`", v.name),
                         ));
                     }
-                    variants.push((v.name.clone(), i as i32, v.span));
+                    variants.push(VariantInfo {
+                        name: v.name.clone(),
+                        discr: i as i32,
+                        payload: PayloadKind::Unit,
+                    });
                 }
                 tables.enums.insert(
                     k,
-                    EnumInfo { variants },
+                    EnumInfo {
+                        variants,
+                        copy: true,
+                    },
                 );
             }
             Item::Mod(m) => {
@@ -592,7 +614,7 @@ fn fill_signatures(
                 slot.field_kinds = field_kinds;
                 slot.type_params = s.type_params.clone();
             }
-            Item::Enum(_) => {}
+            Item::Enum(e) => fill_enum_payloads(file, src, e, prefix, tables)?,
             Item::Mod(m) => {
                 let mut qual = prefix.to_vec();
                 qual.push(m.name.clone());
@@ -750,7 +772,8 @@ fn resolve_trait(
 fn ty_path_seg(ty: &Ty) -> String {
     match ty {
         Ty::I32 => "i32".into(),
-        Ty::Struct(p) | Ty::Enum(p) => p.join("_"),
+        Ty::Struct(p) => p.join("_"),
+        Ty::Enum { path, .. } => path.join("_"),
         Ty::Inst { path, args } => {
             let mut s = path.join("_");
             for a in args {
@@ -862,8 +885,11 @@ fn resolve_type(
                     ));
                 }
                 Ok(Ty::Struct(qual))
-            } else if tables.enums.contains_key(&k) {
-                Ok(Ty::Enum(qual))
+            } else if let Some(info) = tables.enums.get(&k) {
+                Ok(Ty::Enum {
+                    path: qual,
+                    copy: info.copy,
+                })
             } else {
                 Err(CompileError::at(
                     file,
@@ -1143,7 +1169,15 @@ fn subst_expr(expr: &mut crate::ast::Expr, map: &HashMap<String, TypeKind>) {
                 subst_expr(&mut a.body, map);
             }
         }
-        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Variant { .. } => {}
+        ExprKind::Variant { args, fields, .. } => {
+            for a in args {
+                subst_expr(a, map);
+            }
+            for f in fields {
+                subst_expr(&mut f.value, map);
+            }
+        }
+        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Name(_) => {}
     }
 }
 
@@ -1151,8 +1185,12 @@ fn ty_to_kind(ty: &Ty) -> TypeKind {
     match ty {
         Ty::I32 => TypeKind::I32,
         Ty::Str => TypeKind::Str,
-        Ty::Struct(p) | Ty::Enum(p) => TypeKind::Named(Path {
+        Ty::Struct(p) => TypeKind::Named(Path {
             segments: p.clone(),
+            span: Span::point(0),
+        }),
+        Ty::Enum { path, .. } => TypeKind::Named(Path {
+            segments: path.clone(),
             span: Span::point(0),
         }),
         Ty::Inst { path, args } => TypeKind::App {
@@ -1264,7 +1302,7 @@ fn check_items(
         match item {
             Item::Fn(f) => check_fn(file, src, f, prefix, tables)?,
             Item::Struct(s) => fill_struct_types(file, src, s, prefix, tables)?,
-            Item::Enum(_) => {}
+            Item::Enum(e) => fill_enum_types(file, src, e, prefix, tables)?,
             Item::Trait(_) => {}
             Item::Impl(imp) => check_impl(file, src, imp, prefix, tables)?,
             Item::Mod(m) => {
@@ -1313,6 +1351,118 @@ fn fill_struct_types(
     }
     for f in &mut s.fields {
         f.ty.resolved = Some(resolve_type(file, src, prefix, &f.ty.kind, f.ty.span, tables)?);
+    }
+    Ok(())
+}
+
+fn payload_type_ok(ty: &Ty) -> bool {
+    matches!(ty, Ty::I32 | Ty::Struct(_))
+}
+
+fn check_payload_type(
+    file: &str,
+    src: &str,
+    ty: &Ty,
+    span: Span,
+) -> Result<(), CompileError> {
+    if payload_type_ok(ty) {
+        Ok(())
+    } else {
+        Err(CompileError::at(
+            file,
+            src,
+            span,
+            format!(
+                "enum variant payload must be `i32` or a named struct, found `{}`",
+                ty.display()
+            ),
+        ))
+    }
+}
+
+fn fill_enum_payloads(
+    file: &str,
+    src: &str,
+    e: &crate::ast::EnumDef,
+    prefix: &[String],
+    tables: &mut Tables,
+) -> Result<(), CompileError> {
+    let mut qual = prefix.to_vec();
+    qual.push(e.name.clone());
+    let k = key(&qual);
+    let mut variants = Vec::new();
+    let mut copy = true;
+    for (i, v) in e.variants.iter().enumerate() {
+        let payload = match &v.payload {
+            VariantPayload::Unit => PayloadKind::Unit,
+            VariantPayload::Tuple(types) => {
+                let mut tys = Vec::new();
+                for t in types {
+                    let ty = resolve_type(file, src, prefix, &t.kind, t.span, tables)?;
+                    check_payload_type(file, src, &ty, t.span)?;
+                    if !ty.is_copy() {
+                        copy = false;
+                    }
+                    tys.push(ty);
+                }
+                PayloadKind::Tuple(tys)
+            }
+            VariantPayload::Struct(fields) => {
+                let mut out = Vec::new();
+                let mut seen = HashSet::new();
+                for f in fields {
+                    if !seen.insert(f.name.clone()) {
+                        return Err(CompileError::at(
+                            file,
+                            src,
+                            f.name_span,
+                            format!("duplicate payload field `{}`", f.name),
+                        ));
+                    }
+                    let ty = resolve_type(file, src, prefix, &f.ty.kind, f.ty.span, tables)?;
+                    check_payload_type(file, src, &ty, f.ty.span)?;
+                    if !ty.is_copy() {
+                        copy = false;
+                    }
+                    out.push((f.name.clone(), ty));
+                }
+                PayloadKind::Struct(out)
+            }
+        };
+        variants.push(VariantInfo {
+            name: v.name.clone(),
+            discr: i as i32,
+            payload,
+        });
+    }
+    let slot = tables.enums.get_mut(&k).unwrap();
+    slot.variants = variants;
+    slot.copy = copy;
+    Ok(())
+}
+
+fn fill_enum_types(
+    file: &str,
+    src: &str,
+    e: &mut crate::ast::EnumDef,
+    prefix: &[String],
+    tables: &Tables,
+) -> Result<(), CompileError> {
+    for v in &mut e.variants {
+        match &mut v.payload {
+            VariantPayload::Unit => {}
+            VariantPayload::Tuple(types) => {
+                for t in types {
+                    t.resolved = Some(resolve_type(file, src, prefix, &t.kind, t.span, tables)?);
+                }
+            }
+            VariantPayload::Struct(fields) => {
+                for f in fields {
+                    f.ty.resolved =
+                        Some(resolve_type(file, src, prefix, &f.ty.kind, f.ty.span, tables)?);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1999,6 +2149,18 @@ impl<'a> Cx<'a> {
             expr.ty = Some(Ty::I32);
             return Ok(ExprInfo::of(Ty::I32));
         }
+        if let Some(info) = self.check_variant_ctor_if_any(expr)? {
+            expr.ty = Some(info.ty.clone());
+            if let Some(want) = expected {
+                if !assignable(want, &info.ty) {
+                    return Err(self.error(
+                        expr.span,
+                        format!("expected `{}`, found `{}`", want.display(), info.ty.display()),
+                    ));
+                }
+            }
+            return Ok(info);
+        }
         let info = match &mut expr.kind {
             ExprKind::Int(_) => ExprInfo::of(Ty::I32),
             ExprKind::Str(_) => ExprInfo::of(Ty::Str),
@@ -2033,15 +2195,52 @@ impl<'a> Cx<'a> {
                     ref_from: if is_ref { Some(id) } else { None },
                 }
             }
-            ExprKind::Variant { path, discr } => {
-                let (enum_ty, d) = resolve_variant(
+            ExprKind::Variant {
+                path,
+                discr,
+                args,
+                fields,
+            } => {
+                let (enum_ty, info) = lookup_variant(
                     self.file,
                     self.src,
                     self.prefix,
                     path,
                     self.tables,
                 )?;
-                *discr = Some(d);
+                if !args.is_empty() || !fields.is_empty() {
+                    return Err(self.error(
+                        expr.span,
+                        format!(
+                            "variant `{}` payload was not rewritten by the checker",
+                            path.join()
+                        ),
+                    ));
+                }
+                match &info.payload {
+                    PayloadKind::Unit => {}
+                    PayloadKind::Tuple(tys) => {
+                        return Err(self.error(
+                            expr.span,
+                            format!(
+                                "variant `{}` requires a tuple payload of {} field(s)",
+                                path.join(),
+                                tys.len()
+                            ),
+                        ));
+                    }
+                    PayloadKind::Struct(fs) => {
+                        return Err(self.error(
+                            expr.span,
+                            format!(
+                                "variant `{}` requires a struct payload with {} field(s)",
+                                path.join(),
+                                fs.len()
+                            ),
+                        ));
+                    }
+                }
+                *discr = Some(info.discr);
                 ExprInfo::of(enum_ty)
             }
             ExprKind::UnaryNeg(inner) => {
@@ -2700,6 +2899,335 @@ impl<'a> Cx<'a> {
         Ok(info)
     }
 
+    fn check_variant_ctor_if_any(
+        &mut self,
+        expr: &mut Expr,
+    ) -> Result<Option<ExprInfo>, CompileError> {
+        enum CtorForm {
+            Tuple,
+            Struct,
+        }
+        let (form, path, has_targs) = match &expr.kind {
+            ExprKind::Call { path, type_args, .. } => {
+                (CtorForm::Tuple, path.clone(), !type_args.is_empty())
+            }
+            ExprKind::StructLit { path, type_args, .. } => {
+                (CtorForm::Struct, path.clone(), !type_args.is_empty())
+            }
+            _ => return Ok(None),
+        };
+        if has_targs {
+            if try_lookup_variant(self.file, self.src, self.prefix, &path, self.tables)?.is_some() {
+                return Err(self.error(
+                    path.span,
+                    "type arguments are not allowed on enum variants",
+                ));
+            }
+            return Ok(None);
+        }
+        let Some((enum_ty, info)) =
+            try_lookup_variant(self.file, self.src, self.prefix, &path, self.tables)?
+        else {
+            return Ok(None);
+        };
+        match form {
+            CtorForm::Tuple => self.check_tuple_variant_ctor(expr, enum_ty, info).map(Some),
+            CtorForm::Struct => self.check_struct_variant_ctor(expr, enum_ty, info).map(Some),
+        }
+    }
+
+    fn check_tuple_variant_ctor(
+        &mut self,
+        expr: &mut Expr,
+        enum_ty: Ty,
+        info: VariantInfo,
+    ) -> Result<ExprInfo, CompileError> {
+        let (path, mut args) = match &mut expr.kind {
+            ExprKind::Call { path, args, .. } => (path.clone(), std::mem::take(args)),
+            _ => unreachable!("tuple ctor from Call"),
+        };
+        let tys = match &info.payload {
+            PayloadKind::Tuple(tys) => tys.clone(),
+            PayloadKind::Unit => {
+                return Err(self.error(
+                    expr.span,
+                    format!(
+                        "variant `{}` has no payload; matching the wrong payload shape",
+                        path.join()
+                    ),
+                ));
+            }
+            PayloadKind::Struct(_) => {
+                return Err(self.error(
+                    expr.span,
+                    format!(
+                        "variant `{}` has a struct payload; use `{} {{ field: expr }}`",
+                        path.join(),
+                        path.join()
+                    ),
+                ));
+            }
+        };
+        if args.len() != tys.len() {
+            return Err(self.error(
+                expr.span,
+                format!(
+                    "variant `{}` takes {} field(s), but {} were given",
+                    path.join(),
+                    tys.len(),
+                    args.len()
+                ),
+            ));
+        }
+        for (arg, want) in args.iter_mut().zip(tys.iter()) {
+            let got = self.check_expr(arg, Some(want), Access::Value)?;
+            if !assignable(want, &got.ty) {
+                return Err(self.error(
+                    arg.span,
+                    format!("expected `{}`, found `{}`", want.display(), got.ty.display()),
+                ));
+            }
+        }
+        expr.kind = ExprKind::Variant {
+            path,
+            discr: Some(info.discr),
+            args,
+            fields: Vec::new(),
+        };
+        Ok(ExprInfo::of(enum_ty))
+    }
+
+    fn check_struct_variant_ctor(
+        &mut self,
+        expr: &mut Expr,
+        enum_ty: Ty,
+        info: VariantInfo,
+    ) -> Result<ExprInfo, CompileError> {
+        let (path, mut fields) = match &mut expr.kind {
+            ExprKind::StructLit { path, fields, .. } => (path.clone(), std::mem::take(fields)),
+            _ => unreachable!("struct ctor from StructLit"),
+        };
+        let expected = match &info.payload {
+            PayloadKind::Struct(fs) => fs.clone(),
+            PayloadKind::Unit => {
+                return Err(self.error(
+                    expr.span,
+                    format!(
+                        "variant `{}` has no payload; matching the wrong payload shape",
+                        path.join()
+                    ),
+                ));
+            }
+            PayloadKind::Tuple(_) => {
+                return Err(self.error(
+                    expr.span,
+                    format!(
+                        "variant `{}` has a tuple payload; use `{}(expr)`",
+                        path.join(),
+                        path.join()
+                    ),
+                ));
+            }
+        };
+        let mut seen = HashSet::new();
+        for f in &fields {
+            if !seen.insert(f.name.clone()) {
+                return Err(self.error(
+                    f.name_span,
+                    format!("duplicate field `{}` in variant `{}`", f.name, path.join()),
+                ));
+            }
+            if !expected.iter().any(|(n, _)| n == &f.name) {
+                return Err(self.error(
+                    f.name_span,
+                    format!("no field `{}` on variant `{}`", f.name, path.join()),
+                ));
+            }
+        }
+        for (name, want) in &expected {
+            let Some(f) = fields.iter_mut().find(|f| &f.name == name) else {
+                return Err(self.error(
+                    expr.span,
+                    format!("missing field `{name}` on variant `{}`", path.join()),
+                ));
+            };
+            let got = self.check_expr(&mut f.value, Some(want), Access::Value)?;
+            if !assignable(want, &got.ty) {
+                return Err(self.error(
+                    f.value.span,
+                    format!("expected `{}`, found `{}`", want.display(), got.ty.display()),
+                ));
+            }
+        }
+        expr.kind = ExprKind::Variant {
+            path,
+            discr: Some(info.discr),
+            args: Vec::new(),
+            fields,
+        };
+        Ok(ExprInfo::of(enum_ty))
+    }
+
+    fn check_pat_shape(
+        &self,
+        path: &Path,
+        form: PatForm,
+        binds: &[crate::ast::PatBind],
+        payload: &PayloadKind,
+    ) -> Result<(), CompileError> {
+        match (form, payload) {
+            (PatForm::Unit, PayloadKind::Unit) => Ok(()),
+            (PatForm::Tuple, PayloadKind::Tuple(tys)) => {
+                if binds.len() != tys.len() {
+                    return Err(self.error(
+                        path.span,
+                        format!(
+                            "pattern `{}` binds {} field(s), but variant has {}",
+                            path.join(),
+                            binds.len(),
+                            tys.len()
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            (PatForm::Struct, PayloadKind::Struct(fs)) => {
+                let mut seen = HashSet::new();
+                for b in binds {
+                    let Some(field) = &b.field else {
+                        return Err(self.error(b.span, "struct pattern field is missing a name"));
+                    };
+                    if !seen.insert(field.clone()) {
+                        return Err(self.error(
+                            b.span,
+                            format!("duplicate field `{field}` in pattern `{}`", path.join()),
+                        ));
+                    }
+                    if !fs.iter().any(|(n, _)| n == field) {
+                        return Err(self.error(
+                            b.span,
+                            format!("no field `{field}` on variant `{}`", path.join()),
+                        ));
+                    }
+                }
+                for (name, _) in fs {
+                    if !binds.iter().any(|b| b.field.as_ref() == Some(name)) {
+                        return Err(self.error(
+                            path.span,
+                            format!("missing field `{name}` in pattern `{}`", path.join()),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            (PatForm::Unit, PayloadKind::Tuple(tys)) => Err(self.error(
+                path.span,
+                format!(
+                    "variant `{}` has a tuple payload of {} field(s); matching the wrong payload shape",
+                    path.join(),
+                    tys.len()
+                ),
+            )),
+            (PatForm::Unit, PayloadKind::Struct(_)) => Err(self.error(
+                path.span,
+                format!(
+                    "variant `{}` has a struct payload; matching the wrong payload shape",
+                    path.join()
+                ),
+            )),
+            (PatForm::Tuple, PayloadKind::Unit) => Err(self.error(
+                path.span,
+                format!(
+                    "variant `{}` has no payload; matching the wrong payload shape",
+                    path.join()
+                ),
+            )),
+            (PatForm::Tuple, PayloadKind::Struct(_)) => Err(self.error(
+                path.span,
+                format!(
+                    "variant `{}` has a struct payload; matching the wrong payload shape",
+                    path.join()
+                ),
+            )),
+            (PatForm::Struct, PayloadKind::Unit) => Err(self.error(
+                path.span,
+                format!(
+                    "variant `{}` has no payload; matching the wrong payload shape",
+                    path.join()
+                ),
+            )),
+            (PatForm::Struct, PayloadKind::Tuple(_)) => Err(self.error(
+                path.span,
+                format!(
+                    "variant `{}` has a tuple payload; matching the wrong payload shape",
+                    path.join()
+                ),
+            )),
+        }
+    }
+
+    fn bind_pat_payload(
+        &mut self,
+        payload: &PayloadKind,
+        binds: &[crate::ast::PatBind],
+    ) -> Result<(), CompileError> {
+        let mut names = HashSet::new();
+        match payload {
+            PayloadKind::Unit => Ok(()),
+            PayloadKind::Tuple(tys) => {
+                for (b, ty) in binds.iter().zip(tys.iter()) {
+                    self.insert_pat_bind(&b.name, b.span, ty, &mut names)?;
+                }
+                Ok(())
+            }
+            PayloadKind::Struct(fs) => {
+                for b in binds {
+                    let field = b.field.as_ref().expect("struct bind field");
+                    let ty = fs
+                        .iter()
+                        .find(|(n, _)| n == field)
+                        .map(|(_, t)| t)
+                        .expect("checked field");
+                    self.insert_pat_bind(&b.name, b.span, ty, &mut names)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn insert_pat_bind(
+        &mut self,
+        name: &str,
+        span: Span,
+        ty: &Ty,
+        names: &mut HashSet<String>,
+    ) -> Result<(), CompileError> {
+        if name == "_" {
+            return Ok(());
+        }
+        if !names.insert(name.to_string()) {
+            return Err(self.error(span, format!("duplicate pattern binding `{name}`")));
+        }
+        if self.scopes.last().unwrap().contains_key(name) {
+            return Err(self.error(span, format!("duplicate pattern binding `{name}`")));
+        }
+        let id = self.alloc_id();
+        let depth = self.depth();
+        self.scopes.last_mut().unwrap().insert(
+            name.to_string(),
+            Var {
+                id,
+                mutable: false,
+                ty: ty.clone(),
+                moved: false,
+                moved_fields: HashSet::new(),
+                scope_depth: depth,
+                ref_lifetime: None,
+            },
+        );
+        Ok(())
+    }
+
     fn check_match(
         &mut self,
         match_span: Span,
@@ -2709,7 +3237,7 @@ impl<'a> Cx<'a> {
     ) -> Result<Ty, CompileError> {
         let st = self.check_expr(scrutinee, None, Access::Value)?;
         let enum_qual = match &st.ty {
-            Ty::Enum(q) => q.clone(),
+            Ty::Enum { path, .. } => path.clone(),
             other => {
                 return Err(self.error(
                     scrutinee.span,
@@ -2721,20 +3249,21 @@ impl<'a> Cx<'a> {
         if arms.is_empty() {
             return Err(self.error(match_span, "`match` needs at least one arm"));
         }
-        let variants: Vec<String> = info.variants.iter().map(|(v, _, _)| v.clone()).collect();
+        let variants: Vec<String> = info.variants.iter().map(|v| v.name.clone()).collect();
         let mut covered: HashSet<String> = HashSet::new();
         let mut has_wild = false;
         let mut arm_ty: Option<Ty> = expected.cloned();
         for arm in arms.iter_mut() {
-            match &arm.pat {
+            let payload = match &arm.pat {
                 Pat::Wild { span } => {
                     if has_wild {
                         return Err(self.error(*span, "unreachable `_` pattern"));
                     }
                     has_wild = true;
+                    None
                 }
-                Pat::Variant { path } => {
-                    let (ty, _) = resolve_variant(
+                Pat::Variant { path, form, binds } => {
+                    let (ty, vinfo) = lookup_variant(
                         self.file,
                         self.src,
                         self.prefix,
@@ -2758,9 +3287,16 @@ impl<'a> Cx<'a> {
                             format!("unreachable pattern `{}`", path.join()),
                         ));
                     }
+                    self.check_pat_shape(path, *form, binds, &vinfo.payload)?;
+                    Some((vinfo.payload, binds.clone()))
                 }
+            };
+            self.push_scope();
+            if let Some((payload, binds)) = payload {
+                self.bind_pat_payload(&payload, &binds)?;
             }
             let bt = self.check_expr(&mut arm.body, arm_ty.as_ref(), Access::Value)?;
+            self.pop_scope();
             match &arm_ty {
                 None => arm_ty = Some(bt.ty),
                 Some(want) if assignable(want, &bt.ty) => {}
@@ -2896,13 +3432,69 @@ fn resolve_fn<'a>(
     ))
 }
 
-fn resolve_variant(
+fn lookup_enum_qual(prefix: &[String], enum_path: &Path, tables: &Tables) -> Option<Vec<String>> {
+    let k = enum_path.join();
+    if enum_path.segments.len() == 1 {
+        let mut local = prefix.to_vec();
+        local.push(enum_path.segments[0].clone());
+        if tables.enums.contains_key(&key(&local)) {
+            return Some(local);
+        }
+        if tables.enums.contains_key(&k) {
+            return Some(enum_path.segments.clone());
+        }
+        return None;
+    }
+    if tables.enums.contains_key(&k) {
+        Some(enum_path.segments.clone())
+    } else {
+        None
+    }
+}
+
+fn try_lookup_variant(
     file: &str,
     src: &str,
     prefix: &[String],
     path: &Path,
     tables: &Tables,
-) -> Result<(Ty, i32), CompileError> {
+) -> Result<Option<(Ty, VariantInfo)>, CompileError> {
+    if path.segments.len() < 2 {
+        return Ok(None);
+    }
+    let enum_path = Path {
+        segments: path.segments[..path.segments.len() - 1].to_vec(),
+        span: path.span,
+    };
+    let Some(qual) = lookup_enum_qual(prefix, &enum_path, tables) else {
+        return Ok(None);
+    };
+    let info = tables.enums.get(&key(&qual)).unwrap();
+    let vname = path.segments.last().unwrap();
+    match info.variants.iter().find(|v| v.name == *vname) {
+        Some(v) => Ok(Some((
+            Ty::Enum {
+                path: qual,
+                copy: info.copy,
+            },
+            v.clone(),
+        ))),
+        None => Err(CompileError::at(
+            file,
+            src,
+            path.span,
+            format!("no variant `{vname}` on enum `{}`", qual.join("::")),
+        )),
+    }
+}
+
+fn lookup_variant(
+    file: &str,
+    src: &str,
+    prefix: &[String],
+    path: &Path,
+    tables: &Tables,
+) -> Result<(Ty, VariantInfo), CompileError> {
     if path.segments.len() < 2 {
         return Err(CompileError::at(
             file,
@@ -2914,35 +3506,21 @@ fn resolve_variant(
             ),
         ));
     }
-    let enum_path = Path {
-        segments: path.segments[..path.segments.len() - 1].to_vec(),
-        span: path.span,
-    };
-    let qual = resolve_named_type(file, src, prefix, &enum_path, tables)?;
-    let k = key(&qual);
-    let info = tables.enums.get(&k).ok_or_else(|| {
-        CompileError::at(
-            file,
-            src,
-            path.span,
-            format!("`{}` is not an enum", enum_path.join()),
-        )
-    })?;
-    let vname = path.segments.last().unwrap();
-    let discr = info
-        .variants
-        .iter()
-        .find(|(n, _, _)| n == vname)
-        .map(|(_, d, _)| *d)
-        .ok_or_else(|| {
-            CompileError::at(
+    match try_lookup_variant(file, src, prefix, path, tables)? {
+        Some(found) => Ok(found),
+        None => {
+            let enum_path = Path {
+                segments: path.segments[..path.segments.len() - 1].to_vec(),
+                span: path.span,
+            };
+            Err(CompileError::at(
                 file,
                 src,
                 path.span,
-                format!("no variant `{vname}` on enum `{}`", qual.join("::")),
-            )
-        })?;
-    Ok((Ty::Enum(qual), discr))
+                format!("`{}` is not an enum", enum_path.join()),
+            ))
+        }
+    }
 }
 
 enum Fold {
@@ -3186,6 +3764,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("non-exhaustive"));
+    }
+
+    #[test]
+    fn accepts_payload_match() {
+        check_src(
+            "enum E { A(i32) } fn main() -> i32 { return match E::A(7) { E::A(x) => x, }; }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_wrong_payload_shape() {
+        let err = check_src(
+            "enum E { A(i32), B { x: i32 } } fn main() -> i32 { return match E::A(1) { E::A { x } => x, E::B { x } => x, }; }",
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("wrong payload shape"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
