@@ -12,15 +12,17 @@ exit code is `main`'s return value.
 ```
 program     := item*
 item        := "pub"? (fn | extern_fn | struct | enum | mod)
-fn          := "fn" ident "(" params? ")" "->" type "{" stmt* "}"
+fn          := "fn" ident type_params? "(" params? ")" "->" type "{" stmt* "}"
 extern_fn   := "extern" "\"C\"" "fn" ident "(" params? ")" "->" type ";"
-struct      := "struct" ident "{" fields "}"
+struct      := "struct" ident type_params? "{" fields "}"
+type_params := "<" ident ("," ident)* ","? ">"
 enum        := "enum" ident "{" ident ("," ident)* ","? "}"
 mod         := "mod" ident "{" item* "}" | "mod" ident ";"
 params      := param ("," param)*
 param       := ident ":" type
 fields      := ident ":" type ("," ident ":" type)* ","?
-type        := "i32" | "&" type | path | "[" type ";" int "]" | "[" type "]"
+type        := "i32" | "&" type | path type_args? | "[" type ";" int "]" | "[" type "]"
+type_args   := "<" type ("," type)* ","? ">"
 stmt        := let | assign | return | if | while | expr ";"
 let         := "let" "mut"? ident ":" type "=" expr ";"
 assign      := ident "=" expr ";"
@@ -34,8 +36,9 @@ mul         := unary (("*" | "/") unary)*
 unary       := "-" unary | "&" unary | "*" unary | postfix
 postfix     := primary ("." ident | "[" expr "]")*
 primary     := int | path call_or_struct_or_var | "(" expr ")" | "[" expr,* "]" | match
-call        := path "(" args? ")"
-struct_lit  := path "{" ident ":" expr,* "}"
+call        := path turbofish? "(" args? ")"
+struct_lit  := path turbofish? "{" ident ":" expr,* "}"
+turbofish   := "::" type_args
 match       := "match" expr "{" (pat "=>" expr ","?)+ "}"
 pat         := path | "_"
 path        := ident ("::" ident)*
@@ -75,6 +78,14 @@ path        := ident ("::" ident)*
   real Sting file (`pub extern "C" fn putchar` / `abs`) loaded with `mod std;`
   from the same directory. String literals exist only as the ABI token `"C"`;
   they are not a general string type.
+- **Generics (provisional; D6 is open):** `fn id<T>(x: T) -> T` and
+  `struct Wrapper<T> { value: T }` are real. Calls and generic struct literals
+  require a turbofish (`id::<i32>(x)`, `Wrapper::<i32> { value: x }`). Missing
+  or wrong type arguments are Sting errors with `file:line:col`. Instantiation
+  is **monomorphization** in this slice. That is not the final Sting generics
+  model (dictionary passing vs monomorphization is not decided). `trait`,
+  `impl`, and `comptime` are rejected. Generic `extern "C"` and generic `main`
+  are rejected.
 
 ## Ownership (M6 foundation; D3 is open)
 
@@ -97,7 +108,7 @@ change when D3 is decided.
 ## Unsupported (hard error, never ignored)
 
 - `&mut`, lifetimes syntax, `ref`, `self`
-- Generics: `Type<T>`, `impl`, `trait`
+- `impl`, `trait`, `comptime` (not implemented; rejected, never ignored)
 - Enum / struct payloads, tuples, methods, `..` update syntax
 - Other types (`i64`, `bool`, `str`, raw pointers)
 - String and character literals (except the ABI token `"C"`), hex/binary/float literals
@@ -137,8 +148,8 @@ A later compile of the same root to the same `-o` path reuses the exe (skips
 lex, check, codegen, and `cl.exe`) when those fields still match. A source
 byte change, a missing sidecar/exe, a different root path, or a compiler-id
 change compiles from scratch. This is **not** function-level incremental
-compilation. Changing the compiler without bumping `CARGO_PKG_VERSION` can
-reuse a stale exe.
+compilation. The compiler id includes a fingerprint of the **running compiler
+binary** (`current_exe` bytes), not only `CARGO_PKG_VERSION`.
 
 ## Semantics that are still open
 

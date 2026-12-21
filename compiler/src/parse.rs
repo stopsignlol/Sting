@@ -110,6 +110,8 @@ impl<'a> Parser<'a> {
         Ok(Program {
             items,
             loaded_mods: std::mem::take(&mut self.loaded_mods),
+            mono_fns: Vec::new(),
+            mono_structs: Vec::new(),
         })
     }
 
@@ -165,6 +167,7 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self, vis_pub: bool) -> Result<Function, CompileError> {
         let start = self.expect(TokenKind::Fn, "`fn`")?;
         let (name, name_span) = self.expect_ident()?;
+        let type_params = self.parse_opt_type_params()?;
         self.expect(TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
         if !matches!(self.peek_kind(), TokenKind::RParen) {
@@ -191,6 +194,7 @@ impl<'a> Parser<'a> {
             extern_c: false,
             name,
             name_span,
+            type_params,
             params,
             ret,
             body,
@@ -223,6 +227,12 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::Fn, "`fn` after `extern \"C\"`")?;
         let (name, name_span) = self.expect_ident()?;
+        if matches!(self.peek_kind(), TokenKind::Lt) {
+            return Err(self.error(
+                self.peek().span,
+                "extern \"C\" functions cannot be generic in this compiler slice",
+            ));
+        }
         self.expect(TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
         if !matches!(self.peek_kind(), TokenKind::RParen) {
@@ -253,6 +263,7 @@ impl<'a> Parser<'a> {
             extern_c: true,
             name,
             name_span,
+            type_params: Vec::new(),
             params,
             ret,
             body: Vec::new(),
@@ -275,6 +286,7 @@ impl<'a> Parser<'a> {
     fn parse_struct(&mut self, vis_pub: bool) -> Result<StructDef, CompileError> {
         let start = self.expect(TokenKind::Struct, "`struct`")?;
         let (name, name_span) = self.expect_ident()?;
+        let type_params = self.parse_opt_type_params()?;
         self.expect(TokenKind::LBrace, "`{`")?;
         let mut fields = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
@@ -298,6 +310,7 @@ impl<'a> Parser<'a> {
             vis_pub,
             name,
             name_span,
+            type_params,
             fields,
             span: Span::new(start.start as usize, end.end as usize),
         })
@@ -474,10 +487,16 @@ impl<'a> Parser<'a> {
 
         let path = self.parse_path()?;
         if matches!(self.peek_kind(), TokenKind::Lt) {
-            return Err(self.error(
-                self.peek().span,
-                "unsupported syntax: generics are not in this compiler slice",
-            ));
+            let (args, gspan) = self.parse_generic_args()?;
+            let span = Span::new(path.span.start as usize, gspan.end as usize);
+            return Ok(TypeRef {
+                kind: TypeKind::App {
+                    path,
+                    args: args.into_iter().map(|a| a.kind).collect(),
+                },
+                span,
+                resolved: None,
+            });
         }
         let span = path.span;
         let kind = if path.segments.len() == 1 && path.segments[0] == "i32" {
@@ -497,6 +516,9 @@ impl<'a> Parser<'a> {
         let mut segments = vec![first];
         let mut end = start;
         while matches!(self.peek_kind(), TokenKind::ColonColon) {
+            if matches!(self.lookahead(1), TokenKind::Lt) {
+                break;
+            }
             self.bump();
             let (seg, span) = self.expect_ident()?;
             end = span;
@@ -506,6 +528,66 @@ impl<'a> Parser<'a> {
             segments,
             span: Span::new(start.start as usize, end.end as usize),
         })
+    }
+
+    fn parse_opt_type_params(&mut self) -> Result<Vec<String>, CompileError> {
+        if !matches!(self.peek_kind(), TokenKind::Lt) {
+            return Ok(Vec::new());
+        }
+        self.bump();
+        let mut params = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::Gt) {
+            return Err(self.error(self.peek().span, "expected type parameter name"));
+        }
+        loop {
+            let (name, span) = self.expect_ident()?;
+            if params.iter().any(|p| p == &name) {
+                return Err(self.error(span, format!("duplicate type parameter `{name}`")));
+            }
+            params.push(name);
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                if matches!(self.peek_kind(), TokenKind::Gt) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.expect(TokenKind::Gt, "`>` after type parameters")?;
+        Ok(params)
+    }
+
+    fn parse_generic_args(&mut self) -> Result<(Vec<TypeRef>, Span), CompileError> {
+        let start = self.expect(TokenKind::Lt, "`<`")?;
+        let mut args = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::Gt) {
+            return Err(self.error(self.peek().span, "expected type argument"));
+        }
+        loop {
+            args.push(self.parse_type()?);
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                if matches!(self.peek_kind(), TokenKind::Gt) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        let end = self.expect(TokenKind::Gt, "`>` after type arguments")?;
+        Ok((args, Span::new(start.start as usize, end.end as usize)))
+    }
+
+    fn parse_opt_turbofish(&mut self) -> Result<Vec<TypeRef>, CompileError> {
+        if matches!(self.peek_kind(), TokenKind::ColonColon)
+            && matches!(self.lookahead(1), TokenKind::Lt)
+        {
+            self.bump();
+            let (args, _) = self.parse_generic_args()?;
+            return Ok(args);
+        }
+        Ok(Vec::new())
     }
 
     fn parse_stmts_until_rbrace(&mut self) -> Result<Vec<Stmt>, CompileError> {
@@ -795,6 +877,7 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => self.parse_array_lit(),
             TokenKind::Ident(_) => {
                 let path = self.parse_path()?;
+                let type_args = self.parse_opt_turbofish()?;
                 if matches!(self.peek_kind(), TokenKind::LParen) {
                     self.bump();
                     let mut args = Vec::new();
@@ -820,11 +903,18 @@ impl<'a> Parser<'a> {
                             qual: None,
                             param_tys: None,
                             extern_c: false,
+                            type_args,
+                            inst_tys: None,
                         },
                         span,
                     ))
                 } else if self.looks_like_struct_lit() {
-                    self.parse_struct_lit(path)
+                    self.parse_struct_lit(path, type_args)
+                } else if !type_args.is_empty() {
+                    Err(self.error(
+                        path.span,
+                        "turbofish type arguments are only allowed on calls and struct literals",
+                    ))
                 } else if path.segments.len() == 1 {
                     let span = path.span;
                     Ok(Expr::new(ExprKind::Name(path.segments[0].clone()), span))
@@ -853,7 +943,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_struct_lit(&mut self, path: AstPath) -> Result<Expr, CompileError> {
+    fn parse_struct_lit(
+        &mut self,
+        path: AstPath,
+        type_args: Vec<TypeRef>,
+    ) -> Result<Expr, CompileError> {
         self.expect(TokenKind::LBrace, "`{`")?;
         let mut fields = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
@@ -879,6 +973,8 @@ impl<'a> Parser<'a> {
                 path,
                 fields,
                 qual: None,
+                type_args,
+                inst_tys: None,
             },
             span,
         ))

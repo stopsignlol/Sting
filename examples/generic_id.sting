@@ -1,0 +1,18 @@
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+struct Point {
+    x: i32,
+}
+
+struct Wrapper<T> {
+    value: T,
+}
+
+fn main() -> i32 {
+    let a: i32 = id::<i32>(7);
+    let p: Point = id::<Point>(Point { x: 3 });
+    let w: Wrapper<i32> = Wrapper::<i32> { value: a };
+    return w.value + p.x;
+}

@@ -4,10 +4,27 @@ use std::path::{Path, PathBuf};
 use crate::diag::{io_error, json_string, CompileError};
 
 /// Cache format. Whole-program source fingerprint, not function-level.
-pub const FORMAT: &str = "whole-source-v1";
+/// v2 includes a fingerprint of the running compiler binary.
+pub const FORMAT: &str = "whole-source-v2";
 
 fn compiler_id() -> String {
-    format!("{}:{FORMAT}", env!("CARGO_PKG_VERSION"))
+    use std::sync::OnceLock;
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let ver = env!("CARGO_PKG_VERSION");
+        let fp = std::env::current_exe()
+            .ok()
+            .and_then(|p| file_fingerprint(&p).ok())
+            .unwrap_or_else(|| "unknown".into());
+        format!("{ver}:{FORMAT}:{fp}")
+    })
+    .clone()
+}
+
+/// Fingerprint of the process that is compiling (sting.exe, or the test
+/// binary that links the compiler lib). Changes when that binary's bytes change.
+pub fn compiler_identity() -> String {
+    compiler_id()
 }
 
 fn sidecar_path(out_exe: &Path) -> PathBuf {
@@ -184,5 +201,14 @@ mod tests {
         let h2 = file_fingerprint(&a).unwrap();
         assert_ne!(h1, h2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiler_id_includes_running_binary() {
+        let id = compiler_id();
+        let exe = std::env::current_exe().unwrap();
+        let fp = file_fingerprint(&exe).unwrap();
+        assert!(id.contains(&fp), "compiler id {id} must include exe fp {fp}");
+        assert!(id.contains(FORMAT), "{id}");
     }
 }

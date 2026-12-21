@@ -1,7 +1,9 @@
-﻿use std::collections::{HashMap, HashSet};
+﻿use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    Expr, ExprKind, Function, Item, MatchArm, Pat, Path, Program, Stmt, StructDef, Ty, TypeKind,
+    Expr, ExprKind, Function, Item, MatchArm, MonoFn, Pat, Path, Program, Stmt, StructDef, Ty,
+    TypeKind, TypeRef,
 };
 use crate::diag::CompileError;
 use crate::span::Span;
@@ -13,12 +15,16 @@ struct FnSig {
     ret: Ty,
     span: Span,
     extern_c: bool,
+    type_params: Vec<String>,
+    template: Option<Function>,
 }
 
 struct StructInfo {
     qual: Vec<String>,
     vis_pub: bool,
     fields: Vec<(String, Ty, Span)>,
+    type_params: Vec<String>,
+    field_kinds: Vec<(String, TypeKind, Span)>,
 }
 
 struct EnumInfo {
@@ -31,6 +37,9 @@ struct Tables {
     enums: HashMap<String, EnumInfo>,
     mods: HashSet<String>,
     extern_c_names: HashMap<String, Span>,
+    mono_fns: RefCell<Vec<MonoFn>>,
+    seen_mono: RefCell<HashSet<String>>,
+    mono_structs: RefCell<Vec<(Ty, Vec<(String, Ty)>)>>,
 }
 
 #[derive(Clone)]
@@ -102,6 +111,9 @@ pub fn check(file: &str, src: &str, program: &mut Program) -> Result<(), Compile
         enums: HashMap::new(),
         mods: HashSet::new(),
         extern_c_names: HashMap::new(),
+        mono_fns: RefCell::new(Vec::new()),
+        seen_mono: RefCell::new(HashSet::new()),
+        mono_structs: RefCell::new(Vec::new()),
     };
     register_names(file, src, &program.items, &[], &mut tables)?;
     fill_signatures(file, src, &program.items, &[], &mut tables)?;
@@ -137,6 +149,8 @@ pub fn check(file: &str, src: &str, program: &mut Program) -> Result<(), Compile
 
     check_struct_cycles(file, src, &tables)?;
     check_items(file, src, &mut program.items, &[], &tables)?;
+    program.mono_fns = tables.mono_fns.into_inner();
+    program.mono_structs = tables.mono_structs.into_inner();
     Ok(())
 }
 
@@ -166,6 +180,10 @@ fn type_contains_struct(
     walking: &mut HashSet<String>,
 ) -> bool {
     match ty {
+        Ty::Inst { path, args } if path == target => true,
+        Ty::Inst { args, .. } => args
+            .iter()
+            .any(|a| type_contains_struct(a, target, tables, walking)),
         Ty::Struct(q) if q == target => true,
         Ty::Struct(q) => {
             let k = key(q);
@@ -191,7 +209,7 @@ fn ty_contains_ref(ty: &Ty) -> bool {
     match ty {
         Ty::Ref { .. } => true,
         Ty::Array { elem, .. } | Ty::Slice { elem } => ty_contains_ref(elem),
-        Ty::Struct(_) | Ty::Enum(_) | Ty::I32 => false,
+        Ty::Struct(_) | Ty::Enum(_) | Ty::I32 | Ty::Inst { .. } => false,
     }
 }
 
@@ -266,6 +284,8 @@ fn register_names(
                         span: f.name_span,
                         qual,
                         extern_c: f.extern_c,
+                        type_params: f.type_params.clone(),
+                        template: None,
                     },
                 );
             }
@@ -288,6 +308,8 @@ fn register_names(
                         vis_pub: s.vis_pub || prefix.is_empty(),
                         fields: Vec::new(),
                         qual,
+                        type_params: s.type_params.clone(),
+                        field_kinds: Vec::new(),
                     },
                 );
             }
@@ -348,7 +370,6 @@ fn fill_signatures(
                 let mut qual = prefix.to_vec();
                 qual.push(f.name.clone());
                 let k = key(&qual);
-                let mut params = Vec::new();
                 let mut seen = HashSet::new();
                 for p in &f.params {
                     if !seen.insert(p.name.clone()) {
@@ -359,6 +380,24 @@ fn fill_signatures(
                             format!("duplicate parameter `{}`", p.name),
                         ));
                     }
+                }
+                if prefix.is_empty() && f.name == "main" && !f.type_params.is_empty() {
+                    return Err(CompileError::at(
+                        file,
+                        src,
+                        f.name_span,
+                        "`main` cannot be generic",
+                    ));
+                }
+                if !f.type_params.is_empty() {
+                    let slot = tables.fns.get_mut(&k).unwrap();
+                    slot.type_params = f.type_params.clone();
+                    slot.template = Some(f.clone());
+                    slot.params = vec![Ty::I32; f.params.len()];
+                    continue;
+                }
+                let mut params = Vec::new();
+                for p in &f.params {
                     params.push(resolve_type(file, src, prefix, &p.ty.kind, p.ty.span, tables)?);
                 }
                 let ret = resolve_type(file, src, prefix, &f.ret.kind, f.ret.span, tables)?;
@@ -421,6 +460,7 @@ fn fill_signatures(
                 let k = key(&qual);
                 let mut fields = Vec::new();
                 let mut seen = HashSet::new();
+                let mut field_kinds = Vec::new();
                 for f in &s.fields {
                     if !seen.insert(f.name.clone()) {
                         return Err(CompileError::at(
@@ -429,6 +469,10 @@ fn fill_signatures(
                             f.name_span,
                             format!("duplicate field `{}`", f.name),
                         ));
+                    }
+                    field_kinds.push((f.name.clone(), f.ty.kind.clone(), f.name_span));
+                    if !s.type_params.is_empty() {
+                        continue;
                     }
                     let ty = resolve_type(file, src, prefix, &f.ty.kind, f.ty.span, tables)?;
                     if ty_contains_ref(&ty) {
@@ -441,7 +485,10 @@ fn fill_signatures(
                     }
                     fields.push((f.name.clone(), ty, f.name_span));
                 }
-                tables.structs.get_mut(&k).unwrap().fields = fields;
+                let slot = tables.structs.get_mut(&k).unwrap();
+                slot.fields = fields;
+                slot.field_kinds = field_kinds;
+                slot.type_params = s.type_params.clone();
             }
             Item::Enum(_) => {}
             Item::Mod(m) => {
@@ -513,7 +560,20 @@ fn resolve_type(
         TypeKind::Named(path) => {
             let qual = resolve_named_type(file, src, prefix, path, tables)?;
             let k = key(&qual);
-            if tables.structs.contains_key(&k) {
+            if let Some(info) = tables.structs.get(&k) {
+                if !info.type_params.is_empty() {
+                    return Err(CompileError::at(
+                        file,
+                        src,
+                        path.span,
+                        format!(
+                            "missing type argument for `{}`; expected `{}<{}>`",
+                            path.join(),
+                            path.join(),
+                            info.type_params.join(", ")
+                        ),
+                    ));
+                }
                 Ok(Ty::Struct(qual))
             } else if tables.enums.contains_key(&k) {
                 Ok(Ty::Enum(qual))
@@ -525,6 +585,72 @@ fn resolve_type(
                     format!("unknown type `{}`", path.join()),
                 ))
             }
+        }
+        TypeKind::App { path, args } => {
+            if path.segments.len() == 1 && path.segments[0] == "i32" {
+                return Err(CompileError::at(
+                    file,
+                    src,
+                    path.span,
+                    "type `i32` takes 0 type argument(s)",
+                ));
+            }
+            let qual = match resolve_named_type(file, src, prefix, path, tables) {
+                Ok(q) => q,
+                Err(_) => {
+                    return Err(CompileError::at(
+                        file,
+                        src,
+                        path.span,
+                        format!("unknown type `{}`", path.join()),
+                    ));
+                }
+            };
+            let k = key(&qual);
+            let info = tables.structs.get(&k).ok_or_else(|| {
+                CompileError::at(
+                    file,
+                    src,
+                    path.span,
+                    format!("`{}` is not a generic struct", path.join()),
+                )
+            })?;
+            if info.type_params.is_empty() {
+                return Err(CompileError::at(
+                    file,
+                    src,
+                    path.span,
+                    format!(
+                        "type `{}` takes 0 type argument(s), but {} were given",
+                        path.join(),
+                        args.len()
+                    ),
+                ));
+            }
+            if args.len() != info.type_params.len() {
+                return Err(CompileError::at(
+                    file,
+                    src,
+                    path.span,
+                    format!(
+                        "type `{}` takes {} type argument(s), but {} were given",
+                        path.join(),
+                        info.type_params.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            let mut inst_args = Vec::new();
+            for a in args {
+                inst_args.push(resolve_type(file, src, prefix, a, span, tables)?);
+            }
+            let ty = Ty::Inst {
+                path: qual,
+                args: inst_args.clone(),
+            };
+            let fields = inst_fields(file, src, prefix, tables.structs.get(&k).unwrap(), &inst_args, tables)?;
+            record_mono_struct(tables, &ty, &fields);
+            Ok(ty)
         }
     }
 }
@@ -568,6 +694,235 @@ fn resolve_named_type(
     ))
 }
 
+fn subst_kind(kind: &TypeKind, map: &HashMap<String, TypeKind>) -> TypeKind {
+    match kind {
+        TypeKind::Named(p) if p.segments.len() == 1 => {
+            if let Some(repl) = map.get(&p.segments[0]) {
+                return repl.clone();
+            }
+            TypeKind::Named(p.clone())
+        }
+        TypeKind::Named(p) => TypeKind::Named(p.clone()),
+        TypeKind::App { path, args } => TypeKind::App {
+            path: path.clone(),
+            args: args.iter().map(|a| subst_kind(a, map)).collect(),
+        },
+        TypeKind::Ref { inner } => TypeKind::Ref {
+            inner: Box::new(subst_kind(inner, map)),
+        },
+        TypeKind::Array { elem, len } => TypeKind::Array {
+            elem: Box::new(subst_kind(elem, map)),
+            len: *len,
+        },
+        TypeKind::Slice { elem } => TypeKind::Slice {
+            elem: Box::new(subst_kind(elem, map)),
+        },
+        TypeKind::I32 => TypeKind::I32,
+    }
+}
+
+fn subst_typeref(ty: &mut TypeRef, map: &HashMap<String, TypeKind>) {
+    ty.kind = subst_kind(&ty.kind, map);
+    ty.resolved = None;
+}
+
+fn subst_function(f: &mut Function, map: &HashMap<String, TypeKind>) {
+    for p in &mut f.params {
+        subst_typeref(&mut p.ty, map);
+    }
+    subst_typeref(&mut f.ret, map);
+    subst_stmts(&mut f.body, map);
+}
+
+fn subst_stmts(stmts: &mut [Stmt], map: &HashMap<String, TypeKind>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { ty, value, .. } => {
+                subst_typeref(ty, map);
+                subst_expr(value, map);
+            }
+            Stmt::Assign { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+                subst_expr(value, map);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                subst_expr(cond, map);
+                subst_stmts(then_body, map);
+                if let Some(e) = else_body {
+                    subst_stmts(e, map);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                subst_expr(cond, map);
+                subst_stmts(body, map);
+            }
+            Stmt::Match { scrutinee, arms, .. } => {
+                subst_expr(scrutinee, map);
+                for a in arms {
+                    subst_expr(&mut a.body, map);
+                }
+            }
+        }
+    }
+}
+
+fn subst_expr(expr: &mut crate::ast::Expr, map: &HashMap<String, TypeKind>) {
+    match &mut expr.kind {
+        ExprKind::UnaryNeg(inner)
+        | ExprKind::Borrow { inner }
+        | ExprKind::Deref { inner } => subst_expr(inner, map),
+        ExprKind::Binary { left, right, .. } => {
+            subst_expr(left, map);
+            subst_expr(right, map);
+        }
+        ExprKind::Call {
+            args, type_args, ..
+        } => {
+            for a in args {
+                subst_expr(a, map);
+            }
+            for t in type_args {
+                subst_typeref(t, map);
+            }
+        }
+        ExprKind::Field { base, .. } => subst_expr(base, map),
+        ExprKind::Index { base, index } => {
+            subst_expr(base, map);
+            subst_expr(index, map);
+        }
+        ExprKind::StructLit {
+            fields, type_args, ..
+        } => {
+            for f in fields {
+                subst_expr(&mut f.value, map);
+            }
+            for t in type_args {
+                subst_typeref(t, map);
+            }
+        }
+        ExprKind::ArrayLit { elems } => {
+            for e in elems {
+                subst_expr(e, map);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            subst_expr(scrutinee, map);
+            for a in arms {
+                subst_expr(&mut a.body, map);
+            }
+        }
+        ExprKind::Int(_) | ExprKind::Name(_) | ExprKind::Variant { .. } => {}
+    }
+}
+
+fn ty_to_kind(ty: &Ty) -> TypeKind {
+    match ty {
+        Ty::I32 => TypeKind::I32,
+        Ty::Struct(p) | Ty::Enum(p) => TypeKind::Named(Path {
+            segments: p.clone(),
+            span: Span::point(0),
+        }),
+        Ty::Inst { path, args } => TypeKind::App {
+            path: Path {
+                segments: path.clone(),
+                span: Span::point(0),
+            },
+            args: args.iter().map(ty_to_kind).collect(),
+        },
+        Ty::Array { elem, len } => TypeKind::Array {
+            elem: Box::new(ty_to_kind(elem)),
+            len: *len,
+        },
+        Ty::Slice { elem } => TypeKind::Slice {
+            elem: Box::new(ty_to_kind(elem)),
+        },
+        Ty::Ref { inner } => TypeKind::Ref {
+            inner: Box::new(ty_to_kind(inner)),
+        },
+    }
+}
+
+fn record_mono_struct(tables: &Tables, ty: &Ty, fields: &[(String, Ty, Span)]) {
+    if !matches!(ty, Ty::Inst { .. }) {
+        return;
+    }
+    if tables
+        .mono_structs
+        .borrow()
+        .iter()
+        .any(|(t, _)| t == ty)
+    {
+        return;
+    }
+    tables.mono_structs.borrow_mut().push((
+        ty.clone(),
+        fields.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect(),
+    ));
+}
+
+fn inst_fields(
+    file: &str,
+    src: &str,
+    prefix: &[String],
+    info: &StructInfo,
+    args: &[Ty],
+    tables: &Tables,
+) -> Result<Vec<(String, Ty, Span)>, CompileError> {
+    if info.type_params.is_empty() {
+        return Ok(info.fields.clone());
+    }
+    let mut map = HashMap::new();
+    for (p, a) in info.type_params.iter().zip(args.iter()) {
+        map.insert(p.clone(), ty_to_kind(a));
+    }
+    let mut out = Vec::new();
+    for (name, kind, span) in &info.field_kinds {
+        let k = subst_kind(kind, &map);
+        let ty = resolve_type(file, src, prefix, &k, *span, tables)?;
+        out.push((name.clone(), ty, *span));
+    }
+    Ok(out)
+}
+
+fn instantiate_fn(
+    file: &str,
+    src: &str,
+    prefix: &[String],
+    sig: &FnSig,
+    inst: &[Ty],
+    tables: &Tables,
+) -> Result<(), CompileError> {
+    let key = format!(
+        "{}<{}>",
+        sig.qual.join("::"),
+        inst.iter().map(Ty::display).collect::<Vec<_>>().join(",")
+    );
+    if !tables.seen_mono.borrow_mut().insert(key) {
+        return Ok(());
+    }
+    let mut f = sig
+        .template
+        .clone()
+        .expect("generic function has a template");
+    let mut map = HashMap::new();
+    for (p, a) in sig.type_params.iter().zip(inst.iter()) {
+        map.insert(p.clone(), ty_to_kind(a));
+    }
+    subst_function(&mut f, &map);
+    f.type_params.clear();
+    check_fn(file, src, &mut f, prefix, tables)?;
+    tables.mono_fns.borrow_mut().push(MonoFn {
+        path: sig.qual.clone(),
+        inst: inst.to_vec(),
+        func: f,
+    });
+    Ok(())
+}
+
 fn check_items(
     file: &str,
     src: &str,
@@ -597,6 +952,9 @@ fn fill_struct_types(
     prefix: &[String],
     tables: &Tables,
 ) -> Result<(), CompileError> {
+    if !s.type_params.is_empty() {
+        return Ok(());
+    }
     for f in &mut s.fields {
         f.ty.resolved = Some(resolve_type(file, src, prefix, &f.ty.kind, f.ty.span, tables)?);
     }
@@ -610,6 +968,9 @@ fn check_fn(
     prefix: &[String],
     tables: &Tables,
 ) -> Result<(), CompileError> {
+    if !f.type_params.is_empty() {
+        return Ok(());
+    }
     f.ret.resolved = Some(resolve_type(file, src, prefix, &f.ret.kind, f.ret.span, tables)?);
     if f.extern_c {
         for p in &mut f.params {
@@ -1182,6 +1543,8 @@ impl<'a> Cx<'a> {
                 qual,
                 param_tys,
                 extern_c,
+                type_args,
+                inst_tys,
             } => {
                 let sig = resolve_fn(self.file, self.src, self.prefix, path, self.tables)?;
                 if !sig.vis_pub && !visible_here(self.prefix, &sig.qual) {
@@ -1190,19 +1553,106 @@ impl<'a> Cx<'a> {
                         format!("function `{}` is private", path.join()),
                     ));
                 }
-                if sig.params.len() != args.len() {
+                let nparams = if let Some(t) = &sig.template {
+                    t.params.len()
+                } else {
+                    sig.params.len()
+                };
+                if nparams != args.len() {
                     return Err(self.error(
                         expr.span,
                         format!(
                             "function `{}` takes {} argument(s), but {} were given",
                             path.join(),
-                            sig.params.len(),
+                            nparams,
                             args.len()
                         ),
                     ));
                 }
-                let params = sig.params.clone();
-                let ret = sig.ret.clone();
+                let (params, ret, inst) = if !sig.type_params.is_empty() {
+                    if type_args.is_empty() {
+                        return Err(self.error(
+                            path.span,
+                            format!(
+                                "missing type argument for `{}`; expected `{}::<{}>`",
+                                path.join(),
+                                path.join(),
+                                sig.type_params.join(", ")
+                            ),
+                        ));
+                    }
+                    if type_args.len() != sig.type_params.len() {
+                        return Err(self.error(
+                            path.span,
+                            format!(
+                                "function `{}` takes {} type argument(s), but {} were given",
+                                path.join(),
+                                sig.type_params.len(),
+                                type_args.len()
+                            ),
+                        ));
+                    }
+                    let mut inst = Vec::new();
+                    for ta in type_args.iter_mut() {
+                        let ty = resolve_type(
+                            self.file,
+                            self.src,
+                            self.prefix,
+                            &ta.kind,
+                            ta.span,
+                            self.tables,
+                        )?;
+                        ta.resolved = Some(ty.clone());
+                        inst.push(ty);
+                    }
+                    let mut map = HashMap::new();
+                    for (p, a) in sig.type_params.iter().zip(inst.iter()) {
+                        map.insert(p.clone(), ty_to_kind(a));
+                    }
+                    let tmpl = sig.template.as_ref().unwrap();
+                    let mut params = Vec::new();
+                    for p in &tmpl.params {
+                        let k = subst_kind(&p.ty.kind, &map);
+                        params.push(resolve_type(
+                            self.file,
+                            self.src,
+                            self.prefix,
+                            &k,
+                            p.ty.span,
+                            self.tables,
+                        )?);
+                    }
+                    let rk = subst_kind(&tmpl.ret.kind, &map);
+                    let ret = resolve_type(
+                        self.file,
+                        self.src,
+                        self.prefix,
+                        &rk,
+                        tmpl.ret.span,
+                        self.tables,
+                    )?;
+                    instantiate_fn(
+                        self.file,
+                        self.src,
+                        self.prefix,
+                        sig,
+                        &inst,
+                        self.tables,
+                    )?;
+                    (params, ret, Some(inst))
+                } else {
+                    if !type_args.is_empty() {
+                        return Err(self.error(
+                            path.span,
+                            format!(
+                                "function `{}` takes 0 type argument(s), but {} were given",
+                                path.join(),
+                                type_args.len()
+                            ),
+                        ));
+                    }
+                    (sig.params.clone(), sig.ret.clone(), None)
+                };
                 let q = sig.qual.clone();
                 let is_extern = sig.extern_c;
                 self.temp_level += 1;
@@ -1225,6 +1675,7 @@ impl<'a> Cx<'a> {
                 *qual = Some(q);
                 *param_tys = Some(params);
                 *extern_c = is_extern;
+                *inst_tys = inst;
                 ExprInfo::of(ret)
             }
             ExprKind::Field {
@@ -1240,9 +1691,21 @@ impl<'a> Cx<'a> {
                     bt = *inner;
                 }
                 match &bt {
-                    Ty::Struct(qual) => {
+                    Ty::Struct(qual) | Ty::Inst { path: qual, .. } => {
                         let info = self.tables.structs.get(&key(qual)).unwrap();
-                        let field_ty = match info.fields.iter().find(|(n, _, _)| n == field) {
+                        let inst_args: Vec<Ty> = match &bt {
+                            Ty::Inst { args, .. } => args.clone(),
+                            _ => Vec::new(),
+                        };
+                        let fields = inst_fields(
+                            self.file,
+                            self.src,
+                            self.prefix,
+                            info,
+                            &inst_args,
+                            self.tables,
+                        )?;
+                        let field_ty = match fields.iter().find(|(n, _, _)| n == field) {
                             Some((_, ty, _)) => ty.clone(),
                             None => {
                                 return Err(self.error(
@@ -1325,7 +1788,13 @@ impl<'a> Cx<'a> {
                 }
                 ExprInfo::of(elem)
             }
-            ExprKind::StructLit { path, fields, qual } => {
+            ExprKind::StructLit {
+                path,
+                fields,
+                qual,
+                type_args,
+                inst_tys,
+            } => {
                 let resolved = resolve_named_type(
                     self.file,
                     self.src,
@@ -1343,10 +1812,68 @@ impl<'a> Cx<'a> {
                         format!("struct `{}` is private", path.join()),
                     ));
                 }
+                let inst = if !info.type_params.is_empty() {
+                    if type_args.is_empty() {
+                        return Err(self.error(
+                            path.span,
+                            format!(
+                                "missing type argument for `{}`; expected `{}::<{}>`",
+                                path.join(),
+                                path.join(),
+                                info.type_params.join(", ")
+                            ),
+                        ));
+                    }
+                    if type_args.len() != info.type_params.len() {
+                        return Err(self.error(
+                            path.span,
+                            format!(
+                                "type `{}` takes {} type argument(s), but {} were given",
+                                path.join(),
+                                info.type_params.len(),
+                                type_args.len()
+                            ),
+                        ));
+                    }
+                    let mut inst = Vec::new();
+                    for ta in type_args.iter_mut() {
+                        let ty = resolve_type(
+                            self.file,
+                            self.src,
+                            self.prefix,
+                            &ta.kind,
+                            ta.span,
+                            self.tables,
+                        )?;
+                        ta.resolved = Some(ty.clone());
+                        inst.push(ty);
+                    }
+                    inst
+                } else {
+                    if !type_args.is_empty() {
+                        return Err(self.error(
+                            path.span,
+                            format!(
+                                "type `{}` takes 0 type argument(s), but {} were given",
+                                path.join(),
+                                type_args.len()
+                            ),
+                        ));
+                    }
+                    Vec::new()
+                };
+                let resolved_fields = inst_fields(
+                    self.file,
+                    self.src,
+                    self.prefix,
+                    info,
+                    &inst,
+                    self.tables,
+                )?;
                 let field_tys: Vec<(String, Ty)> =
-                    info.fields.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect();
+                    resolved_fields.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect();
                 let required: Vec<(String, Span)> =
-                    info.fields.iter().map(|(n, _, s)| (n.clone(), *s)).collect();
+                    resolved_fields.iter().map(|(n, _, s)| (n.clone(), *s)).collect();
                 let mut seen = HashSet::new();
                 for f in fields.iter_mut() {
                     if !seen.insert(f.name.clone()) {
@@ -1386,7 +1913,17 @@ impl<'a> Cx<'a> {
                     }
                 }
                 *qual = Some(resolved.clone());
-                ExprInfo::of(Ty::Struct(resolved))
+                *inst_tys = if inst.is_empty() { None } else { Some(inst.clone()) };
+                if inst.is_empty() {
+                    ExprInfo::of(Ty::Struct(resolved))
+                } else {
+                    let ty = Ty::Inst {
+                        path: resolved,
+                        args: inst,
+                    };
+                    record_mono_struct(self.tables, &ty, &resolved_fields);
+                    ExprInfo::of(ty)
+                }
             }
             ExprKind::ArrayLit { elems } => {
                 let (elem_ty, len) = match expected {
@@ -1778,6 +2315,20 @@ mod tests {
     fn accepts_extern_c_i32() {
         check_src("extern \"C\" fn putchar(c: i32) -> i32; fn main() -> i32 { return putchar(65); }")
             .unwrap();
+    }
+
+    #[test]
+    fn accepts_generic_id_i32() {
+        check_src("fn id<T>(x: T) -> T { return x; } fn main() -> i32 { return id::<i32>(7); }")
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_type_argument() {
+        let err = check_src("fn id<T>(x: T) -> T { return x; } fn main() -> i32 { return id(7); }")
+            .unwrap_err();
+        assert!(err.message.contains("missing type argument"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
     }
 
     #[test]

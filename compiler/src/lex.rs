@@ -107,8 +107,8 @@ impl TokenKind {
 }
 
 const UNSUPPORTED: &[&str] = &[
-    "as", "async", "await", "bool", "box", "break", "const", "continue", "crate", "dyn",
-    "false", "for", "i64", "impl", "in", "loop", "macro", "move", "ref", "self",
+    "as", "async", "await", "bool", "box", "break", "const", "comptime", "continue", "crate",
+    "dyn", "false", "for", "i64", "impl", "in", "loop", "macro", "move", "ref", "self",
     "Self", "static", "str", "super", "trait", "true", "try", "type", "typeof", "u32", "u64",
     "union", "unsafe", "use", "usize", "where", "yield",
 ];

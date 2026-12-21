@@ -5,6 +5,18 @@ pub struct Program {
     pub items: Vec<Item>,
     /// Files loaded by `mod name;`, not including the crate root.
     pub loaded_mods: Vec<std::path::PathBuf>,
+    /// Monomorphized generic functions. Provisional (D6 is open).
+    pub mono_fns: Vec<MonoFn>,
+    /// Instantiated generic structs: (Wrapper<i32>, fields).
+    pub mono_structs: Vec<(Ty, Vec<(String, Ty)>)>,
+}
+
+/// One instantiation of a generic `fn`. Not the final Sting generics ABI.
+#[derive(Debug, Clone)]
+pub struct MonoFn {
+    pub path: Vec<String>,
+    pub inst: Vec<Ty>,
+    pub func: Function,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +34,7 @@ pub struct Function {
     pub extern_c: bool,
     pub name: String,
     pub name_span: Span,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret: TypeRef,
     pub body: Vec<Stmt>,
@@ -33,6 +46,7 @@ pub struct StructDef {
     pub vis_pub: bool,
     pub name: String,
     pub name_span: Span,
+    pub type_params: Vec<String>,
     pub fields: Vec<StructField>,
     pub span: Span,
 }
@@ -88,6 +102,8 @@ pub struct TypeRef {
 pub enum TypeKind {
     I32,
     Named(Path),
+    /// `Wrapper<i32>`. Args are required when the type is generic.
+    App { path: Path, args: Vec<TypeKind> },
     Array { elem: Box<TypeKind>, len: i32 },
     Slice { elem: Box<TypeKind> },
     /// Shared reference `&T`. `&mut T` is parsed and rejected.
@@ -104,6 +120,8 @@ pub enum Ty {
     Slice { elem: Box<Ty> },
     /// Shared reference. Lifetime is tracked by the checker, not this type.
     Ref { inner: Box<Ty> },
+    /// Generic struct instantiation `Wrapper<i32>`. Provisional (D6 is open).
+    Inst { path: Vec<String>, args: Vec<Ty> },
 }
 
 impl Ty {
@@ -114,13 +132,21 @@ impl Ty {
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.display()),
             Ty::Slice { elem } => format!("[{}]", elem.display()),
             Ty::Ref { inner } => format!("&{}", inner.display()),
+            Ty::Inst { path, args } => {
+                let a = args
+                    .iter()
+                    .map(Ty::display)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}<{a}>", path.join("::"))
+            }
         }
     }
 
     pub fn is_copy(&self) -> bool {
         match self {
             Ty::I32 | Ty::Enum(_) | Ty::Ref { .. } => true,
-            Ty::Struct(_) | Ty::Array { .. } | Ty::Slice { .. } => false,
+            Ty::Struct(_) | Ty::Array { .. } | Ty::Slice { .. } | Ty::Inst { .. } => false,
         }
     }
 }
@@ -240,6 +266,10 @@ pub enum ExprKind {
         param_tys: Option<Vec<Ty>>,
         /// Callee is `extern "C"`; codegen uses the unprefixed C name.
         extern_c: bool,
+        /// Turbofish type arguments, e.g. `id::<i32>`.
+        type_args: Vec<TypeRef>,
+        /// Resolved instantiation types, filled by the checker.
+        inst_tys: Option<Vec<Ty>>,
     },
     Field {
         base: Box<Expr>,
@@ -254,6 +284,8 @@ pub enum ExprKind {
         path: Path,
         fields: Vec<FieldInit>,
         qual: Option<Vec<String>>,
+        type_args: Vec<TypeRef>,
+        inst_tys: Option<Vec<Ty>>,
     },
     ArrayLit {
         elems: Vec<Expr>,

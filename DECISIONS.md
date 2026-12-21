@@ -52,3 +52,21 @@ does not freeze aliasing rules, and does not claim a final safety proof.
 ## Diagnostics
 
 Stop at the first error. Print to stderr. Exit 1. Do not call `cl.exe`.
+
+## Generics (M9 foundation; D6 still open)
+
+**Choice for this slice:** Rust-like type parameters on `fn` and `struct`,
+explicit turbofish at use sites, and **monomorphization** (one C function /
+struct per instantiation).
+
+**This is not D6.** Dictionary passing vs monomorphization vs a mixed model is
+still an open PLAN.md hypothesis. The checker and C names for instantiations
+are allowed to change when D6 is decided. Traits, `impl`, and `comptime` are
+not implemented; the compiler rejects that syntax.
+
+## Incremental compiler identity
+
+**Choice:** the `.sting-inc` sidecar records a fingerprint of the running
+compiler executable (`std::env::current_exe` bytes) plus `CARGO_PKG_VERSION`
+and cache format. A rebuilt `sting.exe` (or test binary that links the
+compiler) must not reuse a previous artifact.

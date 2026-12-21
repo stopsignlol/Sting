@@ -1,5 +1,6 @@
 use crate::ast::{
-    BinOp, Expr, ExprKind, Function, Item, MatchArm, Pat, Program, Stmt, StructDef, Ty, TypeRef,
+    BinOp, Expr, ExprKind, Function, Item, MatchArm, MonoFn, Pat, Program, Stmt, StructDef, Ty,
+    TypeRef,
 };
 
 /// Lower a checked program to C11. The result is an intermediate, not the
@@ -14,17 +15,33 @@ pub fn emit_c(program: &Program) -> String {
     let mut arrays = Vec::new();
     let mut slices = Vec::new();
     collect_ty_defs(&program.items, &mut arrays, &mut slices);
+    for mf in &program.mono_fns {
+        collect_fn_tys(&mf.func, &mut arrays, &mut slices);
+        for t in &mf.inst {
+            push_ty(t, &mut arrays, &mut slices);
+        }
+    }
     for ty in &slices {
         emit_slice_typedef(&mut o, ty);
     }
     for ty in &arrays {
         emit_array_typedef(&mut o, ty);
     }
+    for (ty, fields) in &program.mono_structs {
+        emit_inst_struct(&mut o, ty, fields);
+    }
     o.push('\n');
 
     emit_prototypes(&mut o, &program.items, &[]);
+    for mf in &program.mono_fns {
+        o.push_str(&mono_prototype(mf));
+        o.push('\n');
+    }
     o.push('\n');
     emit_functions(&mut o, &program.items, &[]);
+    for mf in &program.mono_fns {
+        emit_mono_fn(&mut o, mf);
+    }
     o
 }
 
@@ -68,6 +85,7 @@ fn c_ty(ty: &Ty) -> String {
         Ty::Array { elem, len } => format!("sting_a_{}_{len}", ty_tag(elem)),
         Ty::Slice { elem } => format!("sting_s_{}", ty_tag(elem)),
         Ty::Ref { inner } => format!("{} const*", c_ty(inner)),
+        Ty::Inst { path, args } => mono_c_name(path, args),
     }
 }
 
@@ -78,7 +96,23 @@ fn ty_tag(ty: &Ty) -> String {
         Ty::Array { elem, len } => format!("a_{}_{len}", ty_tag(elem)),
         Ty::Slice { elem } => format!("s_{}", ty_tag(elem)),
         Ty::Ref { inner } => format!("r_{}", ty_tag(inner)),
+        Ty::Inst { path, args } => {
+            let mut s = path.join("_");
+            for a in args {
+                s.push('_');
+                s.push_str(&ty_tag(a));
+            }
+            s
+        }
     }
+}
+
+fn mono_c_name(path: &[String], inst: &[Ty]) -> String {
+    let mut parts = path.to_vec();
+    for t in inst {
+        parts.push(ty_tag(t));
+    }
+    c_ident(&parts)
 }
 
 fn resolved(ty: &TypeRef) -> &Ty {
@@ -126,6 +160,9 @@ fn emit_struct_typedefs(o: &mut String, items: &[Item], prefix: &[String]) {
 }
 
 fn emit_struct(o: &mut String, s: &StructDef, prefix: &[String]) {
+    if !s.type_params.is_empty() {
+        return;
+    }
     let mut qual = prefix.to_vec();
     qual.push(s.name.clone());
     let name = c_ident(&qual);
@@ -164,11 +201,10 @@ fn collect_ty_defs(items: &[Item], arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
     for item in items {
         match item {
             Item::Fn(f) => {
-                push_ty(resolved(&f.ret), arrays, slices);
-                for p in &f.params {
-                    push_ty(resolved(&p.ty), arrays, slices);
+                if !f.type_params.is_empty() {
+                    continue;
                 }
-                walk_stmts(&f.body, arrays, slices);
+                collect_fn_tys(f, arrays, slices);
             }
             Item::Struct(s) => {
                 for f in &s.fields {
@@ -278,14 +314,77 @@ fn push_ty(ty: &Ty, arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
             }
         }
         Ty::Ref { inner } => push_ty(inner, arrays, slices),
+        Ty::Inst { args, .. } => {
+            for a in args {
+                push_ty(a, arrays, slices);
+            }
+        }
         _ => {}
     }
+}
+
+fn collect_fn_tys(f: &Function, arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
+    if let Some(t) = &f.ret.resolved {
+        push_ty(t, arrays, slices);
+    }
+    for p in &f.params {
+        if let Some(t) = &p.ty.resolved {
+            push_ty(t, arrays, slices);
+        }
+    }
+    walk_stmts(&f.body, arrays, slices);
+}
+
+fn emit_inst_struct(o: &mut String, ty: &Ty, fields: &[(String, Ty)]) {
+    let name = c_ty(ty);
+    o.push_str(&format!("typedef struct {name} {{\n"));
+    for (fname, fty) in fields {
+        o.push_str(&format!("    {} {};\n", c_ty(fty), c_field(fname)));
+    }
+    o.push_str(&format!("}} {name};\n\n"));
+}
+
+fn mono_prototype(mf: &MonoFn) -> String {
+    let cname = mono_c_name(&mf.path, &mf.inst);
+    let ret = format!("static {}", c_ty(resolved(&mf.func.ret)));
+    let params = if mf.func.params.is_empty() {
+        "void".to_string()
+    } else {
+        mf.func
+            .params
+            .iter()
+            .map(|p| format!("{} {}", c_ty(resolved(&p.ty)), c_var(&p.name)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("{ret} {cname}({params});")
+}
+
+fn emit_mono_fn(o: &mut String, mf: &MonoFn) {
+    let cname = mono_c_name(&mf.path, &mf.inst);
+    let ret = format!("static {}", c_ty(resolved(&mf.func.ret)));
+    let params = if mf.func.params.is_empty() {
+        "void".to_string()
+    } else {
+        mf.func
+            .params
+            .iter()
+            .map(|p| format!("{} {}", c_ty(resolved(&p.ty)), c_var(&p.name)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    o.push_str(&format!("{ret} {cname}({params}) {{\n"));
+    emit_stmts(o, &mf.func.body, 1);
+    o.push_str("}\n\n");
 }
 
 fn emit_prototypes(o: &mut String, items: &[Item], prefix: &[String]) {
     for item in items {
         match item {
             Item::Fn(f) => {
+                if !f.type_params.is_empty() {
+                    continue;
+                }
                 o.push_str(&prototype(f, prefix));
                 o.push('\n');
             }
@@ -342,7 +441,7 @@ fn emit_functions(o: &mut String, items: &[Item], prefix: &[String]) {
 }
 
 fn emit_function(o: &mut String, f: &Function, prefix: &[String]) {
-    if f.extern_c {
+    if f.extern_c || !f.type_params.is_empty() {
         return;
     }
     let qual = qual_fn(prefix, &f.name);
@@ -464,6 +563,7 @@ fn emit_expr(expr: &Expr) -> String {
             qual,
             param_tys,
             extern_c,
+            inst_tys,
             ..
         } => {
             let q = qual.as_ref().expect("callee filled by checker");
@@ -476,7 +576,11 @@ fn emit_expr(expr: &Expr) -> String {
                     .join(", "),
                 None => args.iter().map(emit_expr).collect::<Vec<_>>().join(", "),
             };
-            format!("{}({list})", c_call_name(q, *extern_c))
+            let name = match inst_tys {
+                Some(inst) if !inst.is_empty() => mono_c_name(q, inst),
+                _ => c_call_name(q, *extern_c),
+            };
+            format!("{name}({list})")
         }
         ExprKind::Field { base, field, .. } => {
             if matches!(base.ty, Some(Ty::Ref { .. })) {
@@ -495,13 +599,19 @@ fn emit_expr(expr: &Expr) -> String {
             _ => format!("({})[{}]", emit_expr(base), emit_expr(index)),
         },
         ExprKind::StructLit { fields, qual, .. } => {
-            let q = qual.as_ref().expect("struct path filled by checker");
+            let name = match &expr.ty {
+                Some(ty) => c_ty(ty),
+                None => {
+                    let q = qual.as_ref().expect("struct path filled by checker");
+                    c_ident(q)
+                }
+            };
             let inits = fields
                 .iter()
                 .map(|f| format!(".{} = {}", c_field(&f.name), emit_expr(&f.value)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("({}){{ {inits} }}", c_ident(q))
+            format!("({name}){{ {inits} }}")
         }
         ExprKind::ArrayLit { elems } => {
             let ty = expr.ty.as_ref().expect("array type filled by checker");

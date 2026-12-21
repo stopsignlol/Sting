@@ -117,6 +117,37 @@ fn incremental_reuses_unchanged_source() {
 }
 
 #[test]
+fn incremental_misses_when_compiler_identity_changes() {
+    let dir = tmp("inc-compiler");
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("main.sting");
+    let exe = dir.join("main.exe");
+    fs::write(&src, "fn main() -> i32 {\n    return 42;\n}\n").unwrap();
+    assert_eq!(compile_file(&src, &exe).unwrap(), CompileStatus::Built);
+    assert_eq!(compile_file(&src, &exe).unwrap(), CompileStatus::Reused);
+    let mut side = exe.as_os_str().to_os_string();
+    side.push(".sting-inc");
+    let side = PathBuf::from(side);
+    let text = fs::read_to_string(&side).unwrap();
+    assert!(
+        text.contains(&sting::inc::compiler_identity()),
+        "sidecar must record running compiler fingerprint:\n{text}"
+    );
+    let tampered = text.replace(
+        &sting::inc::compiler_identity(),
+        "tampered-compiler-identity",
+    );
+    assert_ne!(text, tampered, "must be able to change the compiler id");
+    fs::write(&side, tampered).unwrap();
+    assert_eq!(
+        compile_file(&src, &exe).unwrap(),
+        CompileStatus::Built,
+        "a different compiler binary identity must not reuse the exe"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn incremental_rebuilds_when_source_changes() {
     let dir = tmp("inc-miss");
     fs::create_dir_all(&dir).unwrap();

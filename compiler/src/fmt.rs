@@ -94,6 +94,11 @@ impl Formatter {
         }
         self.write("fn ");
         self.write(&f.name);
+        if !f.type_params.is_empty() {
+            self.write("<");
+            self.write(&f.type_params.join(", "));
+            self.write(">");
+        }
         self.write("(");
         for (i, p) in f.params.iter().enumerate() {
             if i > 0 {
@@ -126,6 +131,11 @@ impl Formatter {
         self.vis(s.vis_pub);
         self.write("struct ");
         self.write(&s.name);
+        if !s.type_params.is_empty() {
+            self.write("<");
+            self.write(&s.type_params.join(", "));
+            self.write(">");
+        }
         self.write(" {");
         self.newline();
         self.indent += 1;
@@ -192,6 +202,17 @@ impl Formatter {
         match kind {
             TypeKind::I32 => self.write("i32"),
             TypeKind::Named(p) => self.write(&p.join()),
+            TypeKind::App { path, args } => {
+                self.write(&path.join());
+                self.write("<");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.type_kind(a);
+                }
+                self.write(">");
+            }
             TypeKind::Array { elem, len } => {
                 self.write("[");
                 self.type_kind(elem);
@@ -371,8 +392,23 @@ impl Formatter {
                     this.expr(right, prec + 1);
                 });
             }
-            ExprKind::Call { path, args, .. } => {
+            ExprKind::Call {
+                path,
+                args,
+                type_args,
+                ..
+            } => {
                 self.write(&path.join());
+                if !type_args.is_empty() {
+                    self.write("::<");
+                    for (i, t) in type_args.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.ty(t);
+                    }
+                    self.write(">");
+                }
                 self.write("(");
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -393,8 +429,23 @@ impl Formatter {
                 self.expr(index, 0);
                 self.write("]");
             }
-            ExprKind::StructLit { path, fields, .. } => {
+            ExprKind::StructLit {
+                path,
+                fields,
+                type_args,
+                ..
+            } => {
                 self.write(&path.join());
+                if !type_args.is_empty() {
+                    self.write("::<");
+                    for (i, t) in type_args.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.ty(t);
+                    }
+                    self.write(">");
+                }
                 self.write(" { ");
                 for (i, field) in fields.iter().enumerate() {
                     if i > 0 {
