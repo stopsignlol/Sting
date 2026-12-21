@@ -2,6 +2,8 @@ pub mod ast;
 pub mod check;
 pub mod codegen;
 pub mod diag;
+pub mod fmt;
+pub mod inc;
 pub mod lex;
 pub mod link;
 pub mod parse;
@@ -12,16 +14,27 @@ use std::path::Path;
 
 use diag::CompileError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileStatus {
+    Built,
+    Reused,
+}
+
 /// Full pipeline: source -> tokens -> AST -> check -> C -> cl.exe -> exe.
-pub fn compile_file(src_path: &Path, out_exe: &Path) -> Result<(), CompileError> {
+/// Reuses `out_exe` when the whole-source fingerprint in the sidecar still matches.
+pub fn compile_file(src_path: &Path, out_exe: &Path) -> Result<CompileStatus, CompileError> {
+    if inc::try_reuse(src_path, out_exe)? {
+        return Ok(CompileStatus::Reused);
+    }
     let src = fs::read_to_string(src_path).map_err(|e| diag::io_error(src_path, e))?;
     let file = src_path.display().to_string();
     let dir = src_path.parent();
-    compile_source_in(&file, &src, out_exe, dir)
+    compile_source_in(&file, &src, out_exe, dir, Some(src_path))?;
+    Ok(CompileStatus::Built)
 }
 
 pub fn compile_source(file: &str, src: &str, out_exe: &Path) -> Result<(), CompileError> {
-    compile_source_in(file, src, out_exe, None)
+    compile_source_in(file, src, out_exe, None, None)
 }
 
 pub fn compile_source_in(
@@ -29,10 +42,17 @@ pub fn compile_source_in(
     src: &str,
     out_exe: &Path,
     dir: Option<&Path>,
+    root: Option<&Path>,
 ) -> Result<(), CompileError> {
     let program = check_source_in(file, src, dir)?;
     let c = codegen::emit_c(&program);
-    link::compile_c_to_exe(&c, out_exe)
+    link::compile_c_to_exe(&c, out_exe)?;
+    if let Some(root) = root {
+        let mut files = vec![root.to_path_buf()];
+        files.extend(program.loaded_mods.iter().cloned());
+        inc::store(root, out_exe, &files)?;
+    }
+    Ok(())
 }
 
 /// Lex, parse, and type-check. Does not invoke cl.exe.

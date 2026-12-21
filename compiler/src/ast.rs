@@ -3,6 +3,8 @@ use crate::span::Span;
 #[derive(Debug, Clone)]
 pub struct Program {
     pub items: Vec<Item>,
+    /// Files loaded by `mod name;`, not including the crate root.
+    pub loaded_mods: Vec<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +66,8 @@ pub struct ModDef {
     pub name_span: Span,
     pub items: Vec<Item>,
     pub span: Span,
+    /// `Some` when this came from `mod name;` (keep it as a file module in fmt).
+    pub file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]

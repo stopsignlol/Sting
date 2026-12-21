@@ -63,6 +63,47 @@ impl CompileError {
     pub fn emit(&self) {
         let _ = writeln!(io::stderr(), "{}", self.render().trim_end());
     }
+
+    /// One JSON object: file, line, column, severity, message.
+    pub fn render_json(&self) -> String {
+        let (line, column) = match (self.span, self.src.as_deref()) {
+            (Some(span), Some(src)) => line_col(src, span.start as usize),
+            _ => (0, 0),
+        };
+        let file = if self.file.is_empty() {
+            "<input>"
+        } else {
+            &self.file
+        };
+        format!(
+            "{{\"file\":{},\"line\":{},\"column\":{},\"severity\":\"error\",\"message\":{}}}",
+            json_string(file),
+            line,
+            column,
+            json_string(&self.message)
+        )
+    }
+
+    pub fn emit_json(&self) {
+        let _ = writeln!(io::stderr(), "{}", self.render_json());
+    }
+}
+
+pub fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 impl fmt::Display for CompileError {
@@ -75,4 +116,20 @@ impl std::error::Error for CompileError {}
 
 pub fn io_error(path: &Path, err: io::Error) -> CompileError {
     CompileError::message(format!("{}: {err}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn json_includes_line_column_severity() {
+        let src = "fn main() -> i32 { return x; }\n";
+        let err = crate::check_source("t.sting", src).unwrap_err();
+        let j = err.render_json();
+        assert!(j.contains("\"file\":\"t.sting\""), "{j}");
+        assert!(j.contains("\"line\":1"), "{j}");
+        assert!(j.contains("\"column\":"), "{j}");
+        assert!(j.contains("\"severity\":\"error\""), "{j}");
+        assert!(j.contains("\"message\":"), "{j}");
+        assert!(!j.contains("\n"), "one object per diagnostic, got {j}");
+    }
 }

@@ -1,6 +1,6 @@
 # Roadmap
 
-Compiler-slice milestones. M0–M7 passed. Later rows are not a commitment to
+Compiler-slice milestones. M0–M8 passed. Later rows are not a commitment to
 implement next without the owner.
 
 | ID | Deliverable | Status |
@@ -13,7 +13,7 @@ implement next without the owner.
 | M5 | Type checking, semantic analysis, error handling | **passed** |
 | M6 | Ownership and borrowing (foundation; D3 still open) | **passed** |
 | M7 | `extern "C"` FFI and a tiny CRT `std` module | **passed** |
-| M8 | Memory model (blocked on D3) | not started |
+| M8 | JSON diagnostics, `sting fmt`, whole-source incremental | **passed** |
 | M9 | Generics (blocked on D6) | not started |
 | M10 | `std.core` / `std.sys` | not started |
 | M11 | Contracts (`requires` / `ensures`) | not started |

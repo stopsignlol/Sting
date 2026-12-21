@@ -30,4 +30,11 @@
   `putchar(10)` goes through the CRT in text mode, so Windows writes CRLF.
 - There is no `std` search path and no `std.net` / crypto / packet / sandbox.
   `examples/std.sting` is an ordinary module file.
+- `sting fmt` is AST-based: comments and original layout are dropped. It does
+  not type-check; a type-incorrect program that still parses will be rewritten.
+- Incremental compile is whole-source (crate root + `mod name;` files +
+  compiler version). It is not function-level. Bump `CARGO_PKG_VERSION` (or
+  delete `*.sting-inc`) after compiler-code changes, or a stale exe can be reused.
+- PLAN.md's M8 is the memory model and is still blocked on D3. This slice's M8
+  is diagnostics / fmt / incremental only.
 - The C backend is intermediate and reversible. Cranelift is not in this crate.

@@ -25,6 +25,7 @@ pub fn parse_in(
         pos: 0,
         dir: dir.map(|d| d.to_path_buf()),
         loading: Vec::new(),
+        loaded_mods: Vec::new(),
     };
     p.parse_program()
 }
@@ -36,6 +37,7 @@ struct Parser<'a> {
     pos: usize,
     dir: Option<PathBuf>,
     loading: Vec<PathBuf>,
+    loaded_mods: Vec<PathBuf>,
 }
 
 impl<'a> Parser<'a> {
@@ -105,7 +107,10 @@ impl<'a> Parser<'a> {
 
     fn parse_program(&mut self) -> Result<Program, CompileError> {
         let items = self.parse_items_until_eof()?;
-        Ok(Program { items })
+        Ok(Program {
+            items,
+            loaded_mods: std::mem::take(&mut self.loaded_mods),
+        })
     }
 
     fn parse_items_until_eof(&mut self) -> Result<Vec<Item>, CompileError> {
@@ -337,13 +342,14 @@ impl<'a> Parser<'a> {
         let (name, name_span) = self.expect_ident()?;
         if matches!(self.peek_kind(), TokenKind::Semi) {
             self.bump();
-            let items = self.load_mod_file(&name, name_span)?;
+            let (items, path) = self.load_mod_file(&name, name_span)?;
             Ok(ModDef {
                 vis_pub,
                 name,
                 name_span,
                 items,
                 span: Span::new(start.start as usize, name_span.end as usize),
+                file: Some(path),
             })
         } else {
             self.expect(TokenKind::LBrace, "`{` after module name")?;
@@ -355,11 +361,16 @@ impl<'a> Parser<'a> {
                 name_span,
                 items,
                 span: Span::new(start.start as usize, end.end as usize),
+                file: None,
             })
         }
     }
 
-    fn load_mod_file(&mut self, name: &str, span: Span) -> Result<Vec<Item>, CompileError> {
+    fn load_mod_file(
+        &mut self,
+        name: &str,
+        span: Span,
+    ) -> Result<(Vec<Item>, PathBuf), CompileError> {
         let Some(dir) = self.dir.clone() else {
             return Err(self.error(
                 span,
@@ -383,19 +394,21 @@ impl<'a> Parser<'a> {
         })?;
         let tokens = lex::tokenize(&src).map_err(|e| lex::retarget(e, &path.display().to_string(), &src))?;
         let file = path.display().to_string();
+        self.loaded_mods.push(path.clone());
+        let mut loading = self.loading.clone();
+        loading.push(path.clone());
         let mut child = Parser {
             file: &file,
             src: &src,
             tokens: &tokens,
             pos: 0,
             dir: Some(dir),
-            loading: {
-                let mut v = self.loading.clone();
-                v.push(path);
-                v
-            },
+            loading,
+            loaded_mods: Vec::new(),
         };
-        child.parse_items_until_eof()
+        let items = child.parse_items_until_eof()?;
+        self.loaded_mods.extend(child.loaded_mods);
+        Ok((items, path))
     }
 
     fn parse_type(&mut self) -> Result<TypeRef, CompileError> {

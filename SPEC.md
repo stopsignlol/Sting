@@ -114,6 +114,32 @@ The lexer, parser, and checker reject invalid programs with `error:` plus
 `file:line:col`. The compiler does not emit an exe. Type errors and ownership
 errors are Sting diagnostics, not MSVC C2440.
 
+`--error-format=json` prints one JSON object per diagnostic on stderr:
+`file`, `line`, `column`, `severity`, `message`. Human form remains the default.
+
+`sting fmt <file>` rewrites a program that parses to a canonical layout
+(4-space indent, spaces around binary operators, braces on the same style as
+the examples). Formatting twice is identical. A program that does not parse is
+not rewritten; `fmt` exits 1 with a diagnostic. Comments are not in the AST and
+are dropped. `mod name;` stays a file module; it is not inlined.
+
+## Incremental compile
+
+A successful compile writes `<output.exe>.sting-inc` next to the exe. The
+sidecar records:
+
+- cache format `whole-source-v1`
+- compiler id (`CARGO_PKG_VERSION` plus that format string)
+- crate-root path
+- FNV-1a of the **bytes** of the crate root and every file loaded by `mod name;`
+
+A later compile of the same root to the same `-o` path reuses the exe (skips
+lex, check, codegen, and `cl.exe`) when those fields still match. A source
+byte change, a missing sidecar/exe, a different root path, or a compiler-id
+change compiles from scratch. This is **not** function-level incremental
+compilation. Changing the compiler without bumping `CARGO_PKG_VERSION` can
+reuse a stale exe.
+
 ## Semantics that are still open
 
 Division is C11 `int32_t` division (toward zero). Signed overflow in generated C
