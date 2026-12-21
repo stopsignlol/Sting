@@ -29,10 +29,15 @@
   blocks. Field assignment (`p.x = 1`) is not implemented (parse treats `p` as
   an expression then expects `;`).
 - D3 (memory model) is open. M6 is a foundation and can change.
-- `extern "C"` is i32-only. No string type, no struct FFI, no other ABIs.
-  `putchar(10)` goes through the CRT in text mode, so Windows writes CRLF.
-- There is no `std` search path and no `std.net` / crypto / packet / sandbox.
-  `examples/std.sting` is an ordinary module file.
+- `extern "C"` is i32-only. No general string type, no struct FFI, no other
+  ABIs. `putchar(10)` goes through the CRT in text mode, so Windows writes
+  CRLF. String literals exist only as `Ty::Str` arguments to builtins; the
+  `str` keyword is still rejected.
+- There is no `std` search path and no `std.net` / HTTP / TLS / crypto /
+  packet / sandbox. `examples/std.sting` is an ordinary module file. M12
+  `tcp_ask` talks only to 127.0.0.1. `file_byte` is one-byte local fread.
+  `thread_val` is one join-thread; D4 automatic parallelism is open. `spawn`
+  is a diagnostic, not a language feature.
 - `sting fmt` is AST-based: comments and original layout are dropped. It does
   not type-check; a type-incorrect program that still parses will be rewritten.
 - Incremental compile is whole-source-v2 (crate root + `mod name;` files + a

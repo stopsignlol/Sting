@@ -25,7 +25,7 @@ pub enum TokenKind {
     Ensures,
     Ident(String),
     Int(i32),
-    /// ABI string, currently only `"C"` is accepted by the parser.
+    /// String literal. ABI `"C"` and builtin path/payload arguments.
     Str(String),
     /// Reserved word that is not in this compiler slice.
     Unsupported(String),
@@ -123,6 +123,7 @@ impl TokenKind {
 const UNSUPPORTED: &[&str] = &[
     "as", "async", "await", "bool", "box", "break", "const", "continue", "crate",
     "dyn", "false", "i64", "in", "loop", "macro", "move", "ref",
+    "spawn",
     "Self", "static", "str", "super", "true", "try", "type", "typeof", "u32", "u64",
     "union", "unsafe", "use", "usize", "where", "yield",
 ];

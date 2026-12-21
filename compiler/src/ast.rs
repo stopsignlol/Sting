@@ -160,6 +160,9 @@ pub enum Ty {
     Ref { inner: Box<Ty> },
     /// Generic struct instantiation `Wrapper<i32>`. Provisional (D6 is open).
     Inst { path: Vec<String>, args: Vec<Ty> },
+    /// Narrow string-literal type. Only produced by `"..."` expressions;
+    /// there is no user-written `str` type (that keyword is still rejected).
+    Str,
 }
 
 impl Ty {
@@ -178,12 +181,13 @@ impl Ty {
                     .join(", ");
                 format!("{}<{a}>", path.join("::"))
             }
+            Ty::Str => "str".into(),
         }
     }
 
     pub fn is_copy(&self) -> bool {
         match self {
-            Ty::I32 | Ty::Enum(_) | Ty::Ref { .. } => true,
+            Ty::I32 | Ty::Enum(_) | Ty::Ref { .. } | Ty::Str => true,
             Ty::Struct(_) | Ty::Array { .. } | Ty::Slice { .. } | Ty::Inst { .. } => false,
         }
     }
@@ -283,6 +287,8 @@ pub struct FieldInit {
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     Int(i32),
+    /// String literal. Type is `Ty::Str`; used as arguments to builtins.
+    Str(String),
     Name(String),
     /// `Color::Green` (resolved discriminant filled by checker).
     Variant {

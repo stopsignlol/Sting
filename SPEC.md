@@ -39,7 +39,7 @@ add         := mul (("+" | "-") mul)*
 mul         := unary (("*" | "/") unary)*
 unary       := "-" unary | "&" unary | "*" unary | postfix
 postfix     := primary ("." ident ("(" args? ")")? | "[" expr "]")*
-primary     := int | "self" | "comptime" "(" expr ")" | path call_or_struct_or_var | "(" expr ")" | "[" expr,* "]" | match
+primary     := int | string | "self" | "comptime" "(" expr ")" | path call_or_struct_or_var | "(" expr ")" | "[" expr,* "]" | match
 call        := path turbofish? "(" args? ")"
 struct_lit  := path turbofish? "{" ident ":" expr,* "}"
 turbofish   := "::" type_args
@@ -77,11 +77,29 @@ path        := ident ("::" ident)*
 - `extern "C" fn name(params) -> type;` declares a C function. Only ABI `"C"` is
   accepted. Parameters and the return type must be `i32`. There is no body. The
   C linker name is the unprefixed identifier (`putchar`, not `sting_putchar`).
-  `cl.exe` links the Windows CRT by default; no extra libraries are passed.
+  `cl.exe` is invoked with `ws2_32.lib` so the localhost TCP helper can link.
 - There is no compiler-injected `std` search path. `examples/std.sting` is a
   real Sting file (`pub extern "C" fn putchar` / `abs`) loaded with `mod std;`
-  from the same directory. String literals exist only as the ABI token `"C"`;
-  they are not a general string type.
+  from the same directory.
+- **String literals (narrow):** `"..."` is an expression of type `str` (a
+  pointer to static bytes). Escapes are still rejected. The type name `str` is
+  still an unsupported keyword, so a literal cannot be stored in a `let` (lets
+  require a written type). Literals are arguments to the builtins below. This
+  is not a string type, concatenation, or UTF-8 API.
+- **M12 builtins (crate-root, always in scope):**
+  - `file_byte(path, index) -> i32` — open `path` (`str`) as a local file,
+    return the byte at `index` (`i32`) as `i32` (0–255). A missing file, a
+    failed open, or an out-of-range index prints `error: cannot open file` or
+    `error: file index out of range` to stderr and `exit(1)`. The compiler
+    does not embed an example filename.
+  - `tcp_ask(port, msg) -> i32` — TCP connect to **127.0.0.1:`port` only**
+    (the host is not an argument), send the bytes of `msg`, read one response
+    byte, return it as `i32`. Connection failure prints
+    `error: connection refused` and `exit(1)`. There is no host allowlist,
+    public-internet client, TLS, HTTP, proxy, or scanner.
+  - `thread_val(n) -> i32` — spawn one OS thread that returns `n`, join it,
+    return `n`. This is not D4 automatic parallelism. `spawn` is a rejected
+    keyword.
 - **Generics (provisional; D6 is open):** `fn id<T>(x: T) -> T` and
   `struct Wrapper<T> { value: T }` are real. Calls and generic struct literals
   require a turbofish (`id::<i32>(x)`, `Wrapper::<i32> { value: x }`). Missing
@@ -138,8 +156,9 @@ change when D3 is decided.
 - Generic traits, multiple methods per trait/impl, trait objects, `dyn`
 - Enum / struct payloads, tuples, `..` update syntax
 - Extra method arguments (only `self` is allowed)
-- Other types (`i64`, `bool`, `str`, raw pointers)
-- String and character literals (except the ABI token `"C"`), hex/binary/float literals
+- Other types (`i64`, `bool`, user-written `str`, raw pointers)
+- Character literals, string escapes, hex/binary/float literals
+- `spawn`, `async`, `await` (concurrency besides `thread_val` is not in this slice)
 - Other ABIs (`extern "Rust"`), extern functions with bodies, extern non-`i32` types
 - `for` loops (the `for` token is only used in `impl Trait for Type`), `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`
 - Logical `!` / `&&` / `||` (including in contracts)

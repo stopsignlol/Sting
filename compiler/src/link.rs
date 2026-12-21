@@ -27,7 +27,7 @@ struct Msvc {
 /// process**. `vcvars64.bat` is not run on the compile path when the Visual
 /// Studio / Windows SDK layout can be found on disk. Each compile invokes
 /// `cl.exe` directly:
-/// `cl.exe /nologo /std:c11 /TC /Fe<exe> /Fo<obj> <c>`
+/// `cl.exe /nologo /std:c11 /TC /Fe<exe> /Fo<obj> <c> /link ws2_32.lib`
 pub fn compile_c_to_exe(c_src: &str, out_exe: &Path) -> Result<(), CompileError> {
     let msvc = msvc()?;
     let out_exe = absolute(out_exe)?;
@@ -54,6 +54,8 @@ pub fn compile_c_to_exe(c_src: &str, out_exe: &Path) -> Result<(), CompileError>
         .arg(format!("/Fe{}", out_exe.display()))
         .arg(format!("/Fo{}", obj_path.display()))
         .arg(&c_path)
+        .arg("/link")
+        .arg("ws2_32.lib")
         .env("INCLUDE", &msvc.include)
         .env("LIB", &msvc.lib)
         .env("LIBPATH", &msvc.lib)

@@ -1188,10 +1188,11 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RParen, "`)`")?;
                 Ok(expr)
             }
-            TokenKind::Str(_) => Err(self.error(
-                tok.span,
-                "string literals are not in this compiler slice (except `extern \"C\"`)",
-            )),
+            TokenKind::Str(s) => {
+                let s = s.clone();
+                self.bump();
+                Ok(Expr::new(ExprKind::Str(s), tok.span))
+            }
             _ => Err(self.error(
                 tok.span,
                 format!("expected expression, found {}", tok.kind.describe()),

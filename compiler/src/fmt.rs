@@ -421,6 +421,11 @@ impl Formatter {
     fn expr(&mut self, expr: &Expr, parent: u8) {
         match &expr.kind {
             ExprKind::Int(n) => self.write(&n.to_string()),
+            ExprKind::Str(s) => {
+                self.write("\"");
+                self.write(s);
+                self.write("\"");
+            }
             ExprKind::Name(n) => self.write(n),
             ExprKind::Variant { path, .. } => self.write(&path.join()),
             ExprKind::UnaryNeg(inner) => {

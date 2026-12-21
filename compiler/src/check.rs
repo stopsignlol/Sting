@@ -142,6 +142,7 @@ pub fn check(file: &str, src: &str, program: &mut Program) -> Result<(), Compile
         impls: Vec::new(),
         impl_methods: RefCell::new(Vec::new()),
     };
+    register_builtins(&mut tables);
     register_names(file, src, &program.items, &[], &mut tables)?;
     fill_signatures(file, src, &program.items, &[], &mut tables)?;
 
@@ -229,7 +230,7 @@ fn type_contains_struct(
         Ty::Array { elem, .. } | Ty::Slice { elem } => {
             type_contains_struct(elem, target, tables, walking)
         }
-        Ty::I32 | Ty::Enum(_) | Ty::Ref { .. } => false,
+        Ty::I32 | Ty::Enum(_) | Ty::Ref { .. } | Ty::Str => false,
     }
 }
 
@@ -237,7 +238,7 @@ fn ty_contains_ref(ty: &Ty) -> bool {
     match ty {
         Ty::Ref { .. } => true,
         Ty::Array { elem, .. } | Ty::Slice { elem } => ty_contains_ref(elem),
-        Ty::Struct(_) | Ty::Enum(_) | Ty::I32 | Ty::Inst { .. } => false,
+        Ty::Struct(_) | Ty::Enum(_) | Ty::I32 | Ty::Inst { .. } | Ty::Str => false,
     }
 }
 
@@ -266,6 +267,43 @@ fn claim_name(
         ));
     }
     Ok(())
+}
+
+fn register_builtins(tables: &mut Tables) {
+    let span = Span::point(0);
+    let builtins: [(&str, Vec<Ty>, Vec<String>); 3] = [
+        (
+            "file_byte",
+            vec![Ty::Str, Ty::I32],
+            vec!["path".into(), "index".into()],
+        ),
+        (
+            "tcp_ask",
+            vec![Ty::I32, Ty::Str],
+            vec!["port".into(), "msg".into()],
+        ),
+        ("thread_val", vec![Ty::I32], vec!["n".into()]),
+    ];
+    for (name, params, param_names) in builtins {
+        tables.fns.insert(
+            name.to_string(),
+            FnSig {
+                qual: vec![name.to_string()],
+                vis_pub: true,
+                params,
+                ret: Ty::I32,
+                span,
+                extern_c: true,
+                type_params: Vec::new(),
+                bounds: Vec::new(),
+                template: None,
+                param_names,
+                requires: None,
+                ensures: None,
+                const_body: None,
+            },
+        );
+    }
 }
 
 fn register_names(
@@ -713,6 +751,7 @@ fn ty_path_seg(ty: &Ty) -> String {
         Ty::Array { elem, len } => format!("a_{}_{len}", ty_path_seg(elem)),
         Ty::Slice { elem } => format!("s_{}", ty_path_seg(elem)),
         Ty::Ref { inner } => format!("r_{}", ty_path_seg(inner)),
+        Ty::Str => "str".into(),
     }
 }
 
@@ -1079,7 +1118,7 @@ fn subst_expr(expr: &mut crate::ast::Expr, map: &HashMap<String, TypeKind>) {
                 subst_expr(&mut a.body, map);
             }
         }
-        ExprKind::Int(_) | ExprKind::Name(_) | ExprKind::Variant { .. } => {}
+        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Variant { .. } => {}
     }
 }
 
@@ -1107,6 +1146,10 @@ fn ty_to_kind(ty: &Ty) -> TypeKind {
         Ty::Ref { inner } => TypeKind::Ref {
             inner: Box::new(ty_to_kind(inner)),
         },
+        Ty::Str => TypeKind::Named(Path {
+            segments: vec!["str".into()],
+            span: Span::point(0),
+        }),
     }
 }
 
@@ -1782,6 +1825,7 @@ impl<'a> Cx<'a> {
         }
         let info = match &mut expr.kind {
             ExprKind::Int(_) => ExprInfo::of(Ty::I32),
+            ExprKind::Str(_) => ExprInfo::of(Ty::Str),
             ExprKind::Name(name) => {
                 let var = self.lookup(name).ok_or_else(|| {
                     self.error(expr.span, format!("undefined variable `{name}`"))
@@ -2988,6 +3032,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("ensures"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn builtins_typecheck() {
+        check_src("fn main() -> i32 { return file_byte(\"x\", 0); }").unwrap();
+        check_src("fn main() -> i32 { return tcp_ask(1, \"hi\"); }").unwrap();
+        check_src("fn main() -> i32 { return thread_val(9); }").unwrap();
+    }
+
+    #[test]
+    fn string_literal_is_not_i32() {
+        let err = check_src("fn main() -> i32 { return \"x\"; }").unwrap_err();
+        assert!(err.message.contains("str"), "{}", err.message);
         assert!(err.render().contains("t.sting:"));
     }
 }
