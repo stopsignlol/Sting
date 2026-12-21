@@ -210,6 +210,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::Arrow, "`->`")?;
         let ret = self.parse_type()?;
+        let (requires, ensures) = self.parse_contracts()?;
         self.expect(TokenKind::LBrace, "`{`")?;
         let body = self.parse_stmts_until_rbrace()?;
         let end = self.expect(TokenKind::RBrace, "`}`")?;
@@ -222,9 +223,42 @@ impl<'a> Parser<'a> {
             bounds,
             params,
             ret,
+            requires,
+            ensures,
             body,
             span: Span::new(start.start as usize, end.end as usize),
         })
+    }
+
+    fn parse_contracts(&mut self) -> Result<(Option<Expr>, Option<Expr>), CompileError> {
+        let mut requires = None;
+        let mut ensures = None;
+        loop {
+            match self.peek_kind() {
+                TokenKind::Requires => {
+                    if requires.is_some() {
+                        return Err(self.error(
+                            self.peek().span,
+                            "this compiler slice allows one `requires` clause per function",
+                        ));
+                    }
+                    self.bump();
+                    requires = Some(self.parse_expr()?);
+                }
+                TokenKind::Ensures => {
+                    if ensures.is_some() {
+                        return Err(self.error(
+                            self.peek().span,
+                            "this compiler slice allows one `ensures` clause per function",
+                        ));
+                    }
+                    self.bump();
+                    ensures = Some(self.parse_expr()?);
+                }
+                _ => break,
+            }
+        }
+        Ok((requires, ensures))
     }
 
     fn parse_trait(&mut self, vis_pub: bool) -> Result<TraitDef, CompileError> {
@@ -371,6 +405,12 @@ impl<'a> Parser<'a> {
                 "`self` is not allowed on `extern \"C\"` functions",
             ));
         }
+        if matches!(self.peek_kind(), TokenKind::Requires | TokenKind::Ensures) {
+            return Err(self.error(
+                self.peek().span,
+                "contracts are not allowed on `extern \"C\"` functions",
+            ));
+        }
         if matches!(self.peek_kind(), TokenKind::LBrace) {
             return Err(self.error(
                 self.peek().span,
@@ -387,6 +427,8 @@ impl<'a> Parser<'a> {
             bounds: Vec::new(),
             params,
             ret,
+            requires: None,
+            ensures: None,
             body: Vec::new(),
             span: Span::new(start.start as usize, end.end as usize),
         })

@@ -21,6 +21,8 @@ pub enum TokenKind {
     For,
     SelfValue,
     Comptime,
+    Requires,
+    Ensures,
     Ident(String),
     Int(i32),
     /// ABI string, currently only `"C"` is accepted by the parser.
@@ -82,6 +84,8 @@ impl TokenKind {
             TokenKind::For => "`for`".into(),
             TokenKind::SelfValue => "`self`".into(),
             TokenKind::Comptime => "`comptime`".into(),
+            TokenKind::Requires => "`requires`".into(),
+            TokenKind::Ensures => "`ensures`".into(),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
             TokenKind::Int(n) => format!("integer `{n}`"),
             TokenKind::Str(s) => format!("string `{s}`"),
@@ -389,6 +393,8 @@ impl<'a> Lexer<'a> {
             "for" => TokenKind::For,
             "self" => TokenKind::SelfValue,
             "comptime" => TokenKind::Comptime,
+            "requires" => TokenKind::Requires,
+            "ensures" => TokenKind::Ensures,
             other if UNSUPPORTED.contains(&other) => TokenKind::Unsupported(other.to_string()),
             other => TokenKind::Ident(other.to_string()),
         };

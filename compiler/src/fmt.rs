@@ -129,6 +129,14 @@ impl Formatter {
             self.write(";");
             return;
         }
+        if let Some(req) = &f.requires {
+            self.write(" requires ");
+            self.expr(req, 0);
+        }
+        if let Some(ens) = &f.ensures {
+            self.write(" ensures ");
+            self.expr(ens, 0);
+        }
         self.write(" {");
         self.newline();
         self.indent += 1;

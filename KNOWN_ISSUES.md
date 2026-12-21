@@ -45,4 +45,9 @@
   real, not keyword rejections.
 - PLAN.md's M8 is the memory model and is still blocked on D3. This slice's M8
   is diagnostics / fmt / incremental only.
+- M11 contracts are a constant-folder plus runtime `exit(1)`. They are not a
+  prover: no SMT, no dependent types, no quantifiers, no `old()`, no loop
+  invariants. `&&` / `||` / `!` are still missing, so compound contracts are
+  not expressible. Compile-time `ensures` only folds a function whose body is
+  a single `return` of a const-evaluable expression.
 - The C backend is intermediate and reversible. Cranelift is not in this crate.

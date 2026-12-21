@@ -4,14 +4,12 @@ Date: 2026-12-21. Host: Windows 10, rustc 1.98.1, MSVC 14.44.35207.
 
 ## Passed
 
-- **M0–M8.** Unchanged; independently verified.
-- **Cache fix.** Incremental compiler id is `CARGO_PKG_VERSION` +
-  `whole-source-v2` + FNV-1a of `current_exe` bytes. Tampering the sidecar
-  compiler field forces a rebuild.
-- **M9.** Provisional generics (`fn id<T>`, `struct Wrapper<T>`, turbofish,
-  monomorphization). One `trait` with one method, one `impl` for one type, call
-  through a `T: Trait` bound. `comptime(expr)` folded to an `i32` used as a
-  runtime constant. D6 still open; this is not the final generics model.
+- **M0–M9.** Unchanged; independently verified.
+- **M10 vcvars.** Independently remeasured: cold compile of `return_42` fell
+  from 3389.157 ms to 298.282 ms. Overhead removal, not a language speedup.
+- **M11.** Function contracts: one `requires` and one `ensures` per function.
+  Constant calls are checked at compile time. Other calls keep a runtime
+  abort (`exit(1)` + stderr). Not a prover.
 
 ## Commands
 
@@ -19,27 +17,29 @@ Date: 2026-12-21. Host: Windows 10, rustc 1.98.1, MSVC 14.44.35207.
 cd compiler
 $env:CARGO_BUILD_JOBS = "1"
 cargo test --jobs 1
-cargo run --jobs 1 -- ..\examples\generic_id.sting -o ..\generic_id.exe
-..\generic_id.exe
-cargo run --jobs 1 -- ..\examples\trait_answer.sting -o ..\trait_answer.exe
-..\trait_answer.exe
-cargo run --jobs 1 -- ..\examples\comptime_int.sting -o ..\comptime_int.exe
-..\comptime_int.exe
+cargo run --jobs 1 -- ..\examples\contract_abs.sting -o ..\contract_abs.exe
+..\contract_abs.exe
+cargo run --jobs 1 -- ..\examples\contract_runtime_fail.sting -o ..\contract_runtime_fail.exe
+..\contract_runtime_fail.exe
 ```
 
-Result: **43** lib, **6** M2, **6** M3, **10** M4, **7** M5, **6** M6, **5** M7,
-**7** M8, **8** M9. Total **98**, all passed.
+Result: **47** lib, **6** M2, **6** M3, **10** M4, **7** M5, **6** M6, **5** M7,
+**7** M8, **8** M9, **4** M11. Total **106**, all passed.
 
 | Example | Exit |
 |---|---|
+| `contract_abs.sting` | **7** (`abs(7)` with `requires` / `ensures`) |
+| `contract_runtime_fail.sting` | **1** (`abs(load())`, stderr `contract violation: requires`) |
 | `generic_id.sting` | **10** |
-| `trait_answer.sting` | **11** (`through::<Point>(Point { x: 11 }).get`) |
-| `comptime_int.sting` | **14** (`comptime(2 + 3 * 4)`) |
+| `trait_answer.sting` | **11** |
+| `comptime_int.sting` | **14** |
 
-A trait method call on a type with no impl is a Sting error (`no method`).
-A `comptime` expression that is not a compile-time integer is a Sting error.
+`compiler/tests/fail/contract_const.sting` (`abs(0 - 1)`) is a Sting error,
+no exe.
 
 ## Not done
 
 Type inference, where-clauses, generic methods, multiple methods per trait,
-trait objects, contracts, std.net, backend swap. D3 and D6 are open.
+trait objects, SMT / dependent types, std.net, backend swap. D3 and D6 are
+open. The contract checker does not prove arbitrary postconditions; it folds
+constant calls and otherwise checks at run time.

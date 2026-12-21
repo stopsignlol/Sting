@@ -18,6 +18,10 @@ struct FnSig {
     type_params: Vec<String>,
     bounds: Vec<Option<String>>,
     template: Option<Function>,
+    param_names: Vec<String>,
+    requires: Option<Expr>,
+    ensures: Option<Expr>,
+    const_body: Option<Expr>,
 }
 
 struct TraitInfo {
@@ -312,6 +316,10 @@ fn register_names(
                         type_params: f.type_params.clone(),
                         bounds: f.bounds.clone(),
                         template: None,
+                        param_names: Vec::new(),
+                        requires: None,
+                        ensures: None,
+                        const_body: None,
                     },
                 );
             }
@@ -437,6 +445,7 @@ fn fill_signatures(
                     slot.bounds = f.bounds.clone();
                     slot.template = Some(f.clone());
                     slot.params = vec![Ty::I32; f.params.len()];
+                    fill_contract_slots(slot, f);
                     continue;
                 }
                 let mut params = Vec::new();
@@ -496,6 +505,7 @@ fn fill_signatures(
                 let slot = tables.fns.get_mut(&k).unwrap();
                 slot.params = params;
                 slot.ret = ret;
+                fill_contract_slots(slot, f);
             }
             Item::Struct(s) => {
                 let mut qual = prefix.to_vec();
@@ -962,7 +972,23 @@ fn subst_function(f: &mut Function, map: &HashMap<String, TypeKind>) {
         subst_typeref(&mut p.ty, map);
     }
     subst_typeref(&mut f.ret, map);
+    if let Some(e) = &mut f.requires {
+        subst_expr(e, map);
+    }
+    if let Some(e) = &mut f.ensures {
+        subst_expr(e, map);
+    }
     subst_stmts(&mut f.body, map);
+}
+
+fn fill_contract_slots(slot: &mut FnSig, f: &Function) {
+    slot.param_names = f.params.iter().map(|p| p.name.clone()).collect();
+    slot.requires = f.requires.clone();
+    slot.ensures = f.ensures.clone();
+    slot.const_body = match f.body.as_slice() {
+        [Stmt::Return { value, .. }] => Some(value.clone()),
+        _ => None,
+    };
 }
 
 fn subst_stmts(stmts: &mut [Stmt], map: &HashMap<String, TypeKind>) {
@@ -1277,6 +1303,52 @@ fn check_fn(
         );
     }
     let ret = f.ret.resolved.clone().unwrap();
+    if let Some(req) = &mut f.requires {
+        let info = cx.check_expr(req, Some(&Ty::I32), Access::Read)?;
+        if info.ty != Ty::I32 {
+            return Err(cx.error(
+                req.span,
+                format!(
+                    "`requires` must be an `i32` condition, found `{}`",
+                    info.ty.display()
+                ),
+            ));
+        }
+    }
+    if let Some(ens) = &mut f.ensures {
+        if f.params.iter().any(|p| p.name == "result") {
+            return Err(CompileError::at(
+                file,
+                src,
+                ens.span,
+                "`result` in `ensures` is the return value; a parameter cannot be named `result`",
+            ));
+        }
+        let id = cx.alloc_id();
+        cx.scopes[0].insert(
+            "result".into(),
+            Var {
+                id,
+                mutable: false,
+                ty: ret.clone(),
+                moved: false,
+                moved_fields: HashSet::new(),
+                scope_depth: 0,
+                ref_lifetime: None,
+            },
+        );
+        let info = cx.check_expr(ens, Some(&Ty::I32), Access::Read)?;
+        cx.scopes[0].remove("result");
+        if info.ty != Ty::I32 {
+            return Err(cx.error(
+                ens.span,
+                format!(
+                    "`ensures` must be an `i32` condition, found `{}`",
+                    info.ty.display()
+                ),
+            ));
+        }
+    }
     cx.check_stmts(&mut f.body, &ret)?;
     Ok(())
 }
@@ -1942,6 +2014,11 @@ impl<'a> Cx<'a> {
                 };
                 let q = sig.qual.clone();
                 let is_extern = sig.extern_c;
+                let check_const_contracts = !sig.extern_c && sig.type_params.is_empty();
+                let param_names = sig.param_names.clone();
+                let requires = sig.requires.clone();
+                let ensures = sig.ensures.clone();
+                let const_body = sig.const_body.clone();
                 self.temp_level += 1;
                 for (arg, want) in args.iter_mut().zip(params.iter()) {
                     let got = self.check_expr(arg, Some(want), Access::Value)?;
@@ -1959,6 +2036,18 @@ impl<'a> Cx<'a> {
                 }
                 self.temp_level -= 1;
                 self.drop_temps_to(self.temp_level);
+                if check_const_contracts {
+                    check_constant_contracts(
+                        self.file,
+                        self.src,
+                        path.span,
+                        &param_names,
+                        args,
+                        requires.as_ref(),
+                        ensures.as_ref(),
+                        const_body.as_ref(),
+                    )?;
+                }
                 *qual = Some(q);
                 *param_tys = Some(params);
                 *extern_c = is_extern;
@@ -2505,11 +2594,38 @@ fn resolve_variant(
 }
 
 fn eval_const_i32(file: &str, src: &str, expr: &Expr) -> Result<i32, CompileError> {
+    eval_const_i32_env(file, src, expr, &HashMap::new(), false)
+}
+
+fn eval_contract(
+    file: &str,
+    src: &str,
+    expr: &Expr,
+    env: &HashMap<String, i32>,
+) -> Result<i32, CompileError> {
+    eval_const_i32_env(file, src, expr, env, true)
+}
+
+fn eval_const_i32_env(
+    file: &str,
+    src: &str,
+    expr: &Expr,
+    env: &HashMap<String, i32>,
+    allow_cmp: bool,
+) -> Result<i32, CompileError> {
     match &expr.kind {
         ExprKind::Int(n) => Ok(*n),
-        ExprKind::Comptime { inner } => eval_const_i32(file, src, inner),
+        ExprKind::Name(name) => env.get(name).copied().ok_or_else(|| {
+            CompileError::at(
+                file,
+                src,
+                expr.span,
+                "comptime expression is not a compile-time integer",
+            )
+        }),
+        ExprKind::Comptime { inner } => eval_const_i32_env(file, src, inner, env, allow_cmp),
         ExprKind::UnaryNeg(inner) => {
-            let v = eval_const_i32(file, src, inner)?;
+            let v = eval_const_i32_env(file, src, inner, env, allow_cmp)?;
             v.checked_neg().ok_or_else(|| {
                 CompileError::at(
                     file,
@@ -2520,8 +2636,8 @@ fn eval_const_i32(file: &str, src: &str, expr: &Expr) -> Result<i32, CompileErro
             })
         }
         ExprKind::Binary { op, left, right } => {
-            let l = eval_const_i32(file, src, left)?;
-            let r = eval_const_i32(file, src, right)?;
+            let l = eval_const_i32_env(file, src, left, env, allow_cmp)?;
+            let r = eval_const_i32_env(file, src, right, env, allow_cmp)?;
             let overflow = "comptime arithmetic overflowed `i32`";
             match op {
                 BinOp::Add => l.checked_add(r).ok_or_else(|| {
@@ -2548,12 +2664,24 @@ fn eval_const_i32(file: &str, src: &str, expr: &Expr) -> Result<i32, CompileErro
                     }
                 }
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    Err(CompileError::at(
-                        file,
-                        src,
-                        expr.span,
-                        "comparison operators are not compile-time integers in this compiler slice",
-                    ))
+                    if !allow_cmp {
+                        return Err(CompileError::at(
+                            file,
+                            src,
+                            expr.span,
+                            "comparison operators are not compile-time integers in this compiler slice",
+                        ));
+                    }
+                    let b = match op {
+                        BinOp::Eq => l == r,
+                        BinOp::Ne => l != r,
+                        BinOp::Lt => l < r,
+                        BinOp::Le => l <= r,
+                        BinOp::Gt => l > r,
+                        BinOp::Ge => l >= r,
+                        _ => unreachable!(),
+                    };
+                    Ok(if b { 1 } else { 0 })
                 }
             }
         }
@@ -2564,6 +2692,61 @@ fn eval_const_i32(file: &str, src: &str, expr: &Expr) -> Result<i32, CompileErro
             "comptime expression is not a compile-time integer",
         )),
     }
+}
+
+fn check_constant_contracts(
+    file: &str,
+    src: &str,
+    call_span: Span,
+    param_names: &[String],
+    args: &[Expr],
+    requires: Option<&Expr>,
+    ensures: Option<&Expr>,
+    const_body: Option<&Expr>,
+) -> Result<(), CompileError> {
+    if param_names.len() != args.len() {
+        return Ok(());
+    }
+    let mut env = HashMap::new();
+    for (name, arg) in param_names.iter().zip(args.iter()) {
+        match eval_const_i32(file, src, arg) {
+            Ok(n) => {
+                env.insert(name.clone(), n);
+            }
+            Err(_) => return Ok(()),
+        }
+    }
+    if let Some(req) = requires {
+        match eval_contract(file, src, req, &env) {
+            Ok(0) => {
+                return Err(CompileError::at(
+                    file,
+                    src,
+                    call_span,
+                    "contract violation: `requires` does not hold for this constant call",
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    if let (Some(ens), Some(body)) = (ensures, const_body) {
+        if let Ok(result) = eval_contract(file, src, body, &env) {
+            env.insert("result".into(), result);
+            match eval_contract(file, src, ens, &env) {
+                Ok(0) => {
+                    return Err(CompileError::at(
+                        file,
+                        src,
+                        call_span,
+                        "contract violation: `ensures` does not hold for this constant call",
+                    ));
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2777,6 +2960,34 @@ mod tests {
             "{}",
             err.message
         );
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn constant_requires_ok() {
+        check_src(
+            "fn abs(x: i32) -> i32 requires x >= 0 ensures result >= 0 { return x; } fn main() -> i32 { return abs(7); }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn constant_requires_violation() {
+        let err = check_src(
+            "fn abs(x: i32) -> i32 requires x >= 0 { return x; } fn main() -> i32 { return abs(0 - 1); }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("requires"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn constant_ensures_violation() {
+        let err = check_src(
+            "fn bad(x: i32) -> i32 ensures result > x { return x; } fn main() -> i32 { return bad(1); }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("ensures"), "{}", err.message);
         assert!(err.render().contains("t.sting:"));
     }
 }

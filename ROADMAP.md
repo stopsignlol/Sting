@@ -1,8 +1,9 @@
 # Roadmap
 
-Compiler-slice milestones. M0–M9 passed. M9 is a **provisional** generics /
-one-trait / comptime-integer slice (D6 still open). Later rows are not a
-commitment to implement next without the owner.
+Compiler-slice milestones. M0–M11 passed. M9 is a **provisional** generics /
+one-trait / comptime-integer slice (D6 still open). M11 is a minimal contract
+checker, not a prover. Later rows are not a commitment to implement next
+without the owner.
 
 | ID | Deliverable | Status |
 |---|---|---|
@@ -17,7 +18,7 @@ commitment to implement next without the owner.
 | M8 | JSON diagnostics, `sting fmt`, whole-source incremental | **passed** |
 | M9 | Provisional generics (`fn id<T>`, `struct Wrapper<T>`), one trait+impl, comptime `i32` | **passed** (D6 open) |
 | M10 | `std.core` / `std.sys` | not started |
-| M11 | Contracts (`requires` / `ensures`) | not started |
+| M11 | Contracts (`requires` / `ensures`); compile-time constants + runtime abort | **passed** |
 | M12 | Replace or keep the C backend after D11 (Cranelift vs C, PLAN.md §12) | not started |
 
 Do not expand traits/comptime, and do not implement std.net, proof, or a larger

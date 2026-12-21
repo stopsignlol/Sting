@@ -12,7 +12,8 @@ exit code is `main`'s return value.
 ```
 program     := item*
 item        := "pub"? (fn | extern_fn | struct | enum | mod | trait | impl)
-fn          := "fn" ident fn_type_params? "(" params? ")" "->" type "{" stmt* "}"
+fn          := "fn" ident fn_type_params? "(" params? ")" "->" type contract* "{" stmt* "}"
+contract    := "requires" expr | "ensures" expr
 extern_fn   := "extern" "\"C\"" "fn" ident "(" params? ")" "->" type ";"
 struct      := "struct" ident type_params? "{" fields "}"
 type_params := "<" ident ("," ident)* ","? ">"
@@ -96,6 +97,22 @@ path        := ident ("::" ident)*
   (`+`, `-`, `*`, `/`, unary `-`, nested `comptime`, integer literals). If the
   expression cannot be evaluated at compile time, it is a Sting error. The
   folded value is a runtime constant (printed or returned).
+- **Contracts (M11; not a prover):** a function may have one `requires expr`
+  and one `ensures expr` after the return type and before `{`. Both
+  expressions are `i32` conditions (`0` fails, nonzero holds). Placement is
+  Rust-like: `fn abs(x: i32) -> i32 requires x >= 0 ensures result >= 0 { ... }`.
+  In `ensures`, `result` is the return value. A parameter cannot be named
+  `result` if the function has `ensures`. `extern "C"` functions cannot have
+  contracts.
+  A call whose arguments are compile-time `i32` constants is checked at
+  compile time: a failed `requires` (or a failed `ensures` when the body is a
+  single `return` that also folds) is a Sting error with `file:line:col` and
+  no exe. A call that cannot be decided at compile time still emits a runtime
+  check in the callee; a violation prints `error: contract violation:
+  requires|ensures` to stderr and `exit(1)`. This is not SMT, dependent types,
+  or a proof of functional correctness. It does not prove that a runtime
+  path is safe until that path runs. Logical `&&` / `||` / `!` are still
+  unsupported, so compound contracts are written with comparisons only.
 
 ## Ownership (M6 foundation; D3 is open)
 
@@ -125,7 +142,7 @@ change when D3 is decided.
 - String and character literals (except the ABI token `"C"`), hex/binary/float literals
 - Other ABIs (`extern "Rust"`), extern functions with bodies, extern non-`i32` types
 - `for` loops (the `for` token is only used in `impl Trait for Type`), `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`
-- Logical `!` / `&&` / `||`
+- Logical `!` / `&&` / `||` (including in contracts)
 - Implicit returns, omitted types, omitted semicolons
 - Returning a slice (would dangle); slice parameters are allowed. A function
   whose return type is `[T]` is a checker error with `file:line:col`. It must

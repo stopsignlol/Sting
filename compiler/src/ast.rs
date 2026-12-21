@@ -43,6 +43,10 @@ pub struct Function {
     pub bounds: Vec<Option<String>>,
     pub params: Vec<Param>,
     pub ret: TypeRef,
+    /// `requires expr` — i32, nonzero means hold. Optional.
+    pub requires: Option<Expr>,
+    /// `ensures expr` — i32; `result` is the return value. Optional.
+    pub ensures: Option<Expr>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
