@@ -93,9 +93,9 @@ fn cranelift_let_mul_exits_49() {
 }
 
 #[test]
-fn cranelift_rejects_struct_with_diagnostic_and_no_exe() {
-    let src = repo_root().join("examples/struct_point.sting");
-    let out = tmp_name("exe", "struct_clif").with_extension("exe");
+fn cranelift_rejects_enum_with_diagnostic_and_no_exe() {
+    let src = repo_root().join("examples/enum_match.sting");
+    let out = tmp_name("exe", "enum_clif").with_extension("exe");
     let output = compile_backend(&src, &out, "cranelift");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -107,8 +107,8 @@ fn cranelift_rejects_struct_with_diagnostic_and_no_exe() {
         "expected cranelift diagnostic, got: {stderr}"
     );
     assert!(
-        stderr.contains("struct"),
-        "expected struct in diagnostic, got: {stderr}"
+        stderr.contains("enum"),
+        "expected enum in diagnostic, got: {stderr}"
     );
     assert!(!out.exists(), "must not write an exe for unsupported cranelift");
 }
