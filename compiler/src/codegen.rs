@@ -400,13 +400,10 @@ static int32_t file_byte(char const *path, int32_t index) {
     return (int32_t)c;
 }
 
-static int32_t tcp_ask(char const *host, int32_t port, char const *msg) {
+static SOCKET sting_tcp_connect(char const *host, int32_t port) {
     WSADATA wsa;
     SOCKET s;
     struct sockaddr_in addr;
-    char buf[1];
-    int n;
-    int r;
     if (!host || host[0] == '\0') {
         fprintf(stderr, "error: missing tcp host\n");
         exit(1);
@@ -439,23 +436,98 @@ static int32_t tcp_ask(char const *host, int32_t port, char const *msg) {
         WSACleanup();
         exit(1);
     }
+    return s;
+}
+
+static void sting_tcp_close(SOCKET s) {
+    closesocket(s);
+    WSACleanup();
+}
+
+static int32_t tcp_ask(char const *host, int32_t port, char const *msg) {
+    SOCKET s;
+    char buf[1];
+    int n;
+    int r;
+    s = sting_tcp_connect(host, port);
     n = (int)strlen(msg);
     if (n > 0 && send(s, msg, n, 0) != n) {
         fprintf(stderr, "error: tcp send failed\n");
-        closesocket(s);
-        WSACleanup();
+        sting_tcp_close(s);
         exit(1);
     }
     r = recv(s, buf, 1, 0);
     if (r <= 0) {
         fprintf(stderr, "error: tcp recv failed\n");
-        closesocket(s);
-        WSACleanup();
+        sting_tcp_close(s);
         exit(1);
     }
-    closesocket(s);
-    WSACleanup();
+    sting_tcp_close(s);
     return (int32_t)(unsigned char)buf[0];
+}
+
+static int32_t http_get(char const *host, int32_t port, char const *path) {
+    SOCKET s;
+    char req[512];
+    char resp[512];
+    int nreq;
+    int got;
+    int r;
+    int status;
+    if (!path || path[0] == '\0') {
+        path = "/";
+    }
+    if (path[0] != '/' || strchr(path, '\r') != NULL || strchr(path, '\n') != NULL) {
+        fprintf(stderr, "error: invalid http path\n");
+        exit(1);
+    }
+    nreq = snprintf(
+        req,
+        sizeof(req),
+        "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+        path,
+        host,
+        port
+    );
+    if (nreq < 0 || nreq >= (int)sizeof(req)) {
+        fprintf(stderr, "error: http request too long\n");
+        exit(1);
+    }
+    s = sting_tcp_connect(host, port);
+    if (send(s, req, nreq, 0) != nreq) {
+        fprintf(stderr, "error: tcp send failed\n");
+        sting_tcp_close(s);
+        exit(1);
+    }
+    got = 0;
+    while (got < (int)sizeof(resp) - 1) {
+        r = recv(s, resp + got, (int)sizeof(resp) - 1 - got, 0);
+        if (r <= 0) {
+            break;
+        }
+        got += r;
+        resp[got] = '\0';
+        if (strstr(resp, "\r\n") != NULL) {
+            break;
+        }
+    }
+    sting_tcp_close(s);
+    if (got < 12) {
+        fprintf(stderr, "error: not an HTTP response\n");
+        exit(1);
+    }
+    resp[got] = '\0';
+    if (strncmp(resp, "HTTP/1.", 7) != 0
+        || resp[7] < '0' || resp[7] > '9'
+        || resp[8] != ' '
+        || resp[9] < '0' || resp[9] > '9'
+        || resp[10] < '0' || resp[10] > '9'
+        || resp[11] < '0' || resp[11] > '9') {
+        fprintf(stderr, "error: not an HTTP response\n");
+        exit(1);
+    }
+    status = (resp[9] - '0') * 100 + (resp[10] - '0') * 10 + (resp[11] - '0');
+    return (int32_t)status;
 }
 
 static DWORD WINAPI sting_thread_proc(LPVOID p) {
@@ -900,6 +972,8 @@ mod tests {
         assert!(c.contains("fopen"), "{c}");
         assert!(c.contains("file_byte("), "{c}");
         assert!(c.contains("tcp_ask("), "{c}");
+        assert!(c.contains("http_get("), "{c}");
+        assert!(c.contains("GET %s HTTP/1.1"), "{c}");
         assert!(c.contains("thread_val("), "{c}");
         assert!(c.contains("inet_pton"), "{c}");
         assert!(!c.contains("0x7F000001"), "{c}");

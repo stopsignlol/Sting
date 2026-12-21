@@ -99,8 +99,17 @@ path        := ident ("::" ident)*
     `error: missing tcp host` and `exit(1)`. A string that is not an IPv4
     address prints `error: invalid tcp host` and `exit(1)` (no DNS lookup).
     Connection failure prints `error: connection refused` and `exit(1)`.
-    There is no host allowlist, public-internet client, TLS, HTTP, proxy,
-    scanner, or DNS resolver.
+    There is no host allowlist, public-internet client, TLS, proxy, scanner,
+    or DNS resolver.
+  - `http_get(host, port, path) -> i32` — HTTP/1.1 GET on the same TCP connect
+    path as `tcp_ask`. `host` is dotted IPv4, `path` is an origin-form path
+    starting with `/` (empty path means `/`). Sends
+    `GET path HTTP/1.1` plus `Host` and `Connection: close`. Returns the
+    numeric status code from the status line (`HTTP/1.x NNN`). A response
+    that is not HTTP/1.x, a short/garbage reply, or a connect/send failure
+    is a runtime error (`error: not an HTTP response` or
+    `error: connection refused`) and `exit(1)` — never a fake 200. No TLS,
+    HTTP/2, cookies, redirects, response-body API, or browser.
   - `thread_val(n) -> i32` — spawn one OS thread that returns `n`, join it,
     return `n`. This is not D4 automatic parallelism. `spawn` is a rejected
     keyword.

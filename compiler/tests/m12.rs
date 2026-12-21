@@ -1,5 +1,5 @@
-//! M12 slice: local file read, localhost TCP, join-thread i32.
-//! Not HTTP, not std.net, not D4 automatic parallelism.
+//! M12 slice: local file read, localhost TCP, HTTP/1.1 GET status, join-thread.
+//! Not TLS, HTTP/2, std.net, or D4 automatic parallelism.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -294,6 +294,147 @@ fn spawn_keyword_is_rejected() {
 fn string_as_i32_is_sting_error() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fail/string_as_i32.sting");
     assert_sting_error(&src, "string_as_i32", "str");
+}
+
+fn serve_once() -> (TcpListener, i32) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+    let addr = listener.local_addr().unwrap();
+    assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    (listener, addr.port() as i32)
+}
+
+fn accept_and_write(listener: TcpListener, reply: &'static [u8]) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        listener
+            .set_nonblocking(false)
+            .expect("blocking accept");
+        let (mut stream, peer) = listener.accept().expect("accept");
+        assert!(
+            peer.ip().is_loopback(),
+            "peer was {}, not loopback",
+            peer.ip()
+        );
+        let mut buf = [0u8; 1024];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        assert!(n > 0, "expected request bytes");
+        stream.write_all(reply).expect("write reply");
+    })
+}
+
+#[test]
+fn http_get_local_200() {
+    let (listener, port) = serve_once();
+    let src = write_src(
+        "http_200",
+        &format!("fn main() -> i32 {{ return http_get(\"127.0.0.1\", {port}, \"/\"); }}\n"),
+    );
+    let out = tmp_name("exe", "http_200").with_extension("exe");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on http_get 200:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let handle = accept_and_write(
+        listener,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let run = Command::new(&out).output().expect("run http");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+    handle.join().expect("listener thread");
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(code, 200, "http_get stderr:\n{stderr}");
+}
+
+#[test]
+fn http_get_local_404() {
+    let (listener, port) = serve_once();
+    let src = write_src(
+        "http_404",
+        &format!("fn main() -> i32 {{ return http_get(\"127.0.0.1\", {port}, \"/missing\"); }}\n"),
+    );
+    let out = tmp_name("exe", "http_404").with_extension("exe");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on http_get 404:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let handle = accept_and_write(
+        listener,
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let run = Command::new(&out).output().expect("run http");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+    handle.join().expect("listener thread");
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(code, 404, "http_get 404 stderr:\n{stderr}");
+}
+
+#[test]
+fn http_non_http_response_is_error() {
+    let (listener, port) = serve_once();
+    let src = write_src(
+        "http_junk",
+        &format!("fn main() -> i32 {{ return http_get(\"127.0.0.1\", {port}, \"/\"); }}\n"),
+    );
+    let out = tmp_name("exe", "http_junk").with_extension("exe");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on non-HTTP program:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let handle = accept_and_write(listener, b"hello");
+    let run = Command::new(&out).output().expect("run");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+    handle.join().expect("listener thread");
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_ne!(code, 0, "non-HTTP must not succeed; stderr:\n{stderr}");
+    assert_ne!(code, 200, "must not invent status 200; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("not an HTTP response"),
+        "expected non-HTTP message, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn http_connection_refused_is_runtime_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port() as i32;
+    drop(listener);
+    thread::sleep(Duration::from_millis(20));
+    let src = write_src(
+        "http_refused",
+        &format!("fn main() -> i32 {{ return http_get(\"127.0.0.1\", {port}, \"/\"); }}\n"),
+    );
+    let out = tmp_name("exe", "http_refused").with_extension("exe");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on http refused program:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(&out).output().expect("run");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_ne!(
+        code, 0,
+        "connection refused must not succeed; stderr:\n{stderr}"
+    );
+    assert_ne!(code, 200, "must not invent status 200; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("connection refused"),
+        "expected refused message, got:\n{stderr}"
+    );
 }
 
 #[test]

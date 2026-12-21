@@ -33,13 +33,13 @@
   ABIs. `putchar(10)` goes through the CRT in text mode, so Windows writes
   CRLF. String literals exist only as `Ty::Str` arguments to builtins; the
   `str` keyword is still rejected.
-- There is no `std` search path and no `std.net` / HTTP / TLS / crypto /
+- There is no `std` search path and no `std.net` / TLS / HTTP/2 / crypto /
   packet / sandbox. `examples/std.sting` is an ordinary module file. M12
   `tcp_ask(host, port, msg)` takes the host from the program (dotted IPv4
-  via `inet_pton`; no DNS). Tests use 127.0.0.1. `file_byte` is one-byte
-  local fread.
-  `thread_val` is one join-thread; D4 automatic parallelism is open. `spawn`
-  is a diagnostic, not a language feature.
+  via `inet_pton`; no DNS). `http_get` is HTTP/1.1 GET status only: no
+  body, cookies, redirects, or TLS. Tests use 127.0.0.1. `file_byte` is
+  one-byte local fread. `thread_val` is one join-thread; D4 automatic
+  parallelism is open. `spawn` is a diagnostic, not a language feature.
 - `sting fmt` is AST-based: comments and original layout are dropped. It does
   not type-check; a type-incorrect program that still parses will be rewritten.
 - Incremental compile is whole-source-v2 (crate root + `mod name;` files + a
