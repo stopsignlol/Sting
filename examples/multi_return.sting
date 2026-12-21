@@ -1,0 +1,10 @@
+fn pick(n: i32) -> i32 {
+    if n {
+        return 2;
+    }
+    return 8;
+}
+
+fn main() -> i32 {
+    return pick(1) + pick(0);
+}

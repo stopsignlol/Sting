@@ -1,0 +1,423 @@
+use crate::diag::CompileError;
+use crate::span::Span;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    Fn,
+    Let,
+    Mut,
+    Return,
+    If,
+    Else,
+    While,
+    Ident(String),
+    Int(i32),
+    /// Reserved word that is not in this compiler slice.
+    Unsupported(String),
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Arrow,
+    Colon,
+    Semi,
+    Comma,
+    Eq,
+    EqEq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+impl TokenKind {
+    pub fn describe(&self) -> String {
+        match self {
+            TokenKind::Fn => "`fn`".into(),
+            TokenKind::Let => "`let`".into(),
+            TokenKind::Mut => "`mut`".into(),
+            TokenKind::Return => "`return`".into(),
+            TokenKind::If => "`if`".into(),
+            TokenKind::Else => "`else`".into(),
+            TokenKind::While => "`while`".into(),
+            TokenKind::Ident(s) => format!("identifier `{s}`"),
+            TokenKind::Int(n) => format!("integer `{n}`"),
+            TokenKind::Unsupported(s) => format!("unsupported `{s}`"),
+            TokenKind::LParen => "`(`".into(),
+            TokenKind::RParen => "`)`".into(),
+            TokenKind::LBrace => "`{`".into(),
+            TokenKind::RBrace => "`}`".into(),
+            TokenKind::Arrow => "`->`".into(),
+            TokenKind::Colon => "`:`".into(),
+            TokenKind::Semi => "`;`".into(),
+            TokenKind::Comma => "`,`".into(),
+            TokenKind::Eq => "`=`".into(),
+            TokenKind::EqEq => "`==`".into(),
+            TokenKind::Ne => "`!=`".into(),
+            TokenKind::Lt => "`<`".into(),
+            TokenKind::Le => "`<=`".into(),
+            TokenKind::Gt => "`>`".into(),
+            TokenKind::Ge => "`>=`".into(),
+            TokenKind::Plus => "`+`".into(),
+            TokenKind::Minus => "`-`".into(),
+            TokenKind::Star => "`*`".into(),
+            TokenKind::Slash => "`/`".into(),
+            TokenKind::Eof => "end of file".into(),
+        }
+    }
+}
+
+const UNSUPPORTED: &[&str] = &[
+    "as", "async", "await", "bool", "box", "break", "const", "continue", "crate", "dyn",
+    "enum", "extern", "false", "for", "i64", "impl", "in", "loop", "macro", "match", "mod",
+    "move", "pub", "ref", "self", "Self", "static", "str", "struct", "super", "trait",
+    "true", "try", "type", "typeof", "u32", "u64", "union", "unsafe", "use", "usize",
+    "where", "yield",
+];
+
+struct Lexer<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn error(&self, start: usize, end: usize, message: impl Into<String>) -> CompileError {
+        CompileError::at("<input>", self.src, Span::new(start, end), message)
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn peek_at(&self, n: usize) -> Option<char> {
+        self.src[self.pos..].chars().nth(n)
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<(), CompileError> {
+        loop {
+            while let Some(c) = self.peek() {
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            match (self.peek(), self.peek_at(1)) {
+                (Some('/'), Some('/')) => {
+                    self.bump();
+                    self.bump();
+                    while let Some(c) = self.peek() {
+                        self.bump();
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                (Some('/'), Some('*')) => {
+                    let start = self.pos;
+                    self.bump();
+                    self.bump();
+                    let mut depth = 1u32;
+                    while depth > 0 {
+                        match (self.peek(), self.peek_at(1)) {
+                            (None, _) => {
+                                return Err(self.error(
+                                    start,
+                                    self.pos,
+                                    "unterminated block comment",
+                                ));
+                            }
+                            (Some('/'), Some('*')) => {
+                                self.bump();
+                                self.bump();
+                                depth += 1;
+                            }
+                            (Some('*'), Some('/')) => {
+                                self.bump();
+                                self.bump();
+                                depth -= 1;
+                            }
+                            _ => {
+                                self.bump();
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn next_token(&mut self) -> Result<Token, CompileError> {
+        self.skip_ws_and_comments()?;
+        let start = self.pos;
+        let Some(c) = self.peek() else {
+            return Ok(Token {
+                kind: TokenKind::Eof,
+                span: Span::point(start),
+            });
+        };
+
+        if c as u32 > 127 {
+            self.bump();
+            return Err(self.error(start, self.pos, "non-ASCII character; identifiers must be ASCII"));
+        }
+
+        if c.is_ascii_alphabetic() || c == '_' {
+            return self.ident_or_kw(start);
+        }
+        if c.is_ascii_digit() {
+            return self.number(start);
+        }
+
+        self.bump();
+        let kind = match c {
+            '(' => TokenKind::LParen,
+            ')' => TokenKind::RParen,
+            '{' => TokenKind::LBrace,
+            '}' => TokenKind::RBrace,
+            ':' => TokenKind::Colon,
+            ';' => TokenKind::Semi,
+            ',' => TokenKind::Comma,
+            '+' => TokenKind::Plus,
+            '*' => TokenKind::Star,
+            '/' => TokenKind::Slash,
+            '-' => {
+                if self.peek() == Some('>') {
+                    self.bump();
+                    TokenKind::Arrow
+                } else {
+                    TokenKind::Minus
+                }
+            }
+            '=' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    TokenKind::EqEq
+                } else {
+                    TokenKind::Eq
+                }
+            }
+            '!' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    TokenKind::Ne
+                } else {
+                    return Err(self.error(
+                        start,
+                        self.pos,
+                        "unsupported syntax `!`; logical not is not in this compiler slice",
+                    ));
+                }
+            }
+            '<' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    TokenKind::Le
+                } else {
+                    TokenKind::Lt
+                }
+            }
+            '>' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    TokenKind::Ge
+                } else {
+                    TokenKind::Gt
+                }
+            }
+            '"' => {
+                return Err(self.error(
+                    start,
+                    self.pos,
+                    "unsupported syntax: string literals are not in this compiler slice",
+                ));
+            }
+            '\'' => {
+                return Err(self.error(
+                    start,
+                    self.pos,
+                    "unsupported syntax: character literals are not in this compiler slice",
+                ));
+            }
+            '.' => {
+                return Err(self.error(
+                    start,
+                    self.pos,
+                    "unsupported syntax `.`; fields and methods are not in this compiler slice",
+                ));
+            }
+            '[' | ']' => {
+                return Err(self.error(
+                    start,
+                    self.pos,
+                    "unsupported syntax: slices and arrays are not in this compiler slice",
+                ));
+            }
+            '&' => {
+                return Err(self.error(
+                    start,
+                    self.pos,
+                    "unsupported syntax `&`; references are not in this compiler slice",
+                ));
+            }
+            '#' | '@' | '$' | '\\' | '?' | '~' | '|' | '^' | '%' => {
+                return Err(self.error(
+                    start,
+                    self.pos,
+                    format!("unsupported syntax `{c}`"),
+                ));
+            }
+            _ => {
+                return Err(self.error(
+                    start,
+                    self.pos,
+                    format!("unexpected character `{c}`"),
+                ));
+            }
+        };
+
+        Ok(Token {
+            kind,
+            span: Span::new(start, self.pos),
+        })
+    }
+
+    fn ident_or_kw(&mut self, start: usize) -> Result<Token, CompileError> {
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let text = &self.src[start..self.pos];
+        let kind = match text {
+            "fn" => TokenKind::Fn,
+            "let" => TokenKind::Let,
+            "mut" => TokenKind::Mut,
+            "return" => TokenKind::Return,
+            "if" => TokenKind::If,
+            "else" => TokenKind::Else,
+            "while" => TokenKind::While,
+            other if UNSUPPORTED.contains(&other) => TokenKind::Unsupported(other.to_string()),
+            other => TokenKind::Ident(other.to_string()),
+        };
+        Ok(Token {
+            kind,
+            span: Span::new(start, self.pos),
+        })
+    }
+
+    fn number(&mut self, start: usize) -> Result<Token, CompileError> {
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if let Some(c) = self.peek() {
+            if c == 'x' || c == 'X' || c == 'b' || c == 'B' || c == 'o' || c == 'O' {
+                return Err(self.error(
+                    start,
+                    self.pos + 1,
+                    "unsupported syntax: only decimal integer literals are in this compiler slice",
+                ));
+            }
+            if c.is_ascii_alphabetic() || c == '_' {
+                return Err(self.error(
+                    start,
+                    self.pos + 1,
+                    "invalid integer suffix",
+                ));
+            }
+            if c == '.' {
+                return Err(self.error(
+                    start,
+                    self.pos + 1,
+                    "unsupported syntax: floating-point literals are not in this compiler slice",
+                ));
+            }
+        }
+        let text = &self.src[start..self.pos];
+        match text.parse::<i32>() {
+            Ok(n) => Ok(Token {
+                kind: TokenKind::Int(n),
+                span: Span::new(start, self.pos),
+            }),
+            Err(_) => Err(self.error(
+                start,
+                self.pos,
+                format!("integer literal `{text}` does not fit in i32"),
+            )),
+        }
+    }
+}
+
+pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
+    let mut lexer = Lexer { src, pos: 0 };
+    let mut tokens = Vec::new();
+    loop {
+        let tok = lexer.next_token()?;
+        let done = matches!(tok.kind, TokenKind::Eof);
+        tokens.push(tok);
+        if done {
+            break;
+        }
+    }
+    Ok(tokens)
+}
+
+/// Attach the real filename to a lexer error that used `<input>`.
+pub fn retarget(err: CompileError, file: &str, src: &str) -> CompileError {
+    CompileError {
+        file: file.to_string(),
+        src: Some(src.to_string()),
+        ..err
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_line_and_nested_block_comments() {
+        let src = "fn /* nested /* inner */ ok */ main // hi\n";
+        let tokens = tokenize(src).unwrap();
+        assert!(matches!(tokens[0].kind, TokenKind::Fn));
+        assert!(matches!(tokens[1].kind, TokenKind::Ident(ref s) if s == "main"));
+    }
+
+    #[test]
+    fn rejects_unterminated_block_comment() {
+        let err = tokenize("/* oops").unwrap_err();
+        assert!(err.message.contains("unterminated"));
+    }
+
+    #[test]
+    fn lexes_arrow_and_integers() {
+        let tokens = tokenize("fn f() -> i32 { return 42; }").unwrap();
+        assert!(tokens.iter().any(|t| matches!(t.kind, TokenKind::Arrow)));
+        assert!(tokens.iter().any(|t| matches!(t.kind, TokenKind::Int(42))));
+    }
+}

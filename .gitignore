@@ -1,0 +1,17 @@
+# Compiler and experiment Cargo outputs
+compiler/target/
+**/target/
+
+# Native build leftovers (keep .sting example sources)
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.iobj
+*.ipdb
+*.exp
+*.lib
+*.idb
+
+# Intermediate C emitted by sting (not the language)
+*.sting.c

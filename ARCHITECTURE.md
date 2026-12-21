@@ -1,0 +1,23 @@
+# Architecture
+
+The seed compiler lives in `compiler/` and produces the `sting` binary. It is a
+short pipeline. There is no Cranelift, no LLVM, and no JIT in this crate.
+
+```
+.sting source
+    -> lexer     (tokens + byte spans)
+    -> parser    (AST)
+    -> checker   (i32-only names and types)
+    -> codegen   (C11 text, intermediate only)
+    -> cl.exe    (after vcvars64.bat)
+    -> .exe
+```
+
+Invalid programs stop at the first diagnostic, print `error:` plus `file:line:col`,
+exit non-zero, and do not invoke `cl.exe`.
+
+Generated C is written to a process-private temp directory and deleted after a
+successful link. It is not the language.
+
+The C backend is a reversible stand-in (PLAN.md section 12). Replacing it with
+Cranelift later should not require changing the lexer, parser, or checker.
