@@ -89,9 +89,55 @@ pub fn compile_c_to_exe(c_src: &str, out_exe: &Path) -> Result<(), CompileError>
     Ok(())
 }
 
+/// Compile a C translation unit to a COFF object with `cl.exe /c`.
+pub fn compile_c_to_obj(c_src: &str) -> Result<Vec<u8>, CompileError> {
+    let msvc = msvc()?;
+    let stamp = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("sting-cobj-{}-{}", std::process::id(), stamp));
+    fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+    let c_path = dir.join("rt.c");
+    let obj_path = dir.join("rt.obj");
+    fs::write(&c_path, c_src).map_err(|e| io_error(&c_path, e))?;
+
+    let output = Command::new(&msvc.cl)
+        .arg("/nologo")
+        .arg("/std:c11")
+        .arg("/TC")
+        .arg("/c")
+        .arg(format!("/Fo{}", obj_path.display()))
+        .arg(&c_path)
+        .env("INCLUDE", &msvc.include)
+        .env("LIB", &msvc.lib)
+        .env("LIBPATH", &msvc.lib)
+        .env("PATH", &msvc.path)
+        .output()
+        .map_err(|e| CompileError::message(format!("failed to invoke cl.exe: {e}")))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(CompileError::message(format!(
+            "cl.exe /c failed (status {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status.code()
+        )));
+    }
+    let bytes = fs::read(&obj_path).map_err(|e| io_error(&obj_path, e))?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(bytes)
+}
+
 /// Link a Cranelift-emitted COFF object with the same MSVC `link.exe` the C
 /// path uses (`cl.exe`'s directory, plus that process's LIB/PATH). No LLVM.
 pub fn link_obj_to_exe(obj_bytes: &[u8], out_exe: &Path) -> Result<(), CompileError> {
+    link_objs_to_exe(&[obj_bytes], out_exe, false)
+}
+
+pub fn link_objs_to_exe(
+    objs: &[&[u8]],
+    out_exe: &Path,
+    winsock: bool,
+) -> Result<(), CompileError> {
     let msvc = msvc()?;
     let link = msvc.cl.with_file_name("link.exe");
     if !link.is_file() {
@@ -114,18 +160,28 @@ pub fn link_obj_to_exe(obj_bytes: &[u8], out_exe: &Path) -> Result<(), CompileEr
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("out");
-    let obj_path = dir.join(format!("{stem}.obj"));
-    fs::write(&obj_path, obj_bytes).map_err(|e| io_error(&obj_path, e))?;
+    let mut obj_paths = Vec::new();
+    for (i, bytes) in objs.iter().enumerate() {
+        let obj_path = dir.join(format!("{stem}{i}.obj"));
+        fs::write(&obj_path, bytes).map_err(|e| io_error(&obj_path, e))?;
+        obj_paths.push(obj_path);
+    }
 
-    let output = Command::new(&link)
-        .arg("/nologo")
+    let mut cmd = Command::new(&link);
+    cmd.arg("/nologo")
         .arg("/SUBSYSTEM:CONSOLE")
-        .arg(format!("/OUT:{}", out_exe.display()))
-        .arg(&obj_path)
-        .arg("libcmt.lib")
+        .arg(format!("/OUT:{}", out_exe.display()));
+    for p in &obj_paths {
+        cmd.arg(p);
+    }
+    cmd.arg("libcmt.lib")
         .arg("libucrt.lib")
         .arg("libvcruntime.lib")
-        .arg("kernel32.lib")
+        .arg("kernel32.lib");
+    if winsock {
+        cmd.arg("ws2_32.lib");
+    }
+    let output = cmd
         .env("LIB", &msvc.lib)
         .env("LIBPATH", &msvc.lib)
         .env("PATH", &msvc.path)
@@ -137,11 +193,10 @@ pub fn link_obj_to_exe(obj_bytes: &[u8], out_exe: &Path) -> Result<(), CompileEr
     if !output.status.success() {
         let _ = fs::remove_dir_all(&dir);
         return Err(CompileError::message(format!(
-            "link.exe failed (status {:?})\ncommand:\n  {} /nologo /SUBSYSTEM:CONSOLE /OUT:{} {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            "link.exe failed (status {:?})\ncommand:\n  {} /nologo /SUBSYSTEM:CONSOLE /OUT:{}\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status.code(),
             link.display(),
-            out_exe.display(),
-            obj_path.display()
+            out_exe.display()
         )));
     }
 

@@ -12,7 +12,8 @@
 //!   `file_write` args), local/parameter names, unary `-`, binary `+` `-` `*`
 //!   `/`, comparisons, struct literals, field reads, enum variant construction,
 //!   `match` that binds payloads and yields `i32`, calls to those functions
-//!   (`name` or `mod::name`), and `file_byte` / `file_write`
+//!   (`name` or `mod::name`), `file_byte` / `file_write`, and `http_get` /
+//!   `http_get_byte`
 //!
 //! `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
 //! Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
@@ -98,16 +99,21 @@ pub fn compile_to_exe(
     src: &str,
     out_exe: &Path,
 ) -> Result<(), CompileError> {
-    let (fns, enums) = collect_fns(program, file, src)?;
-    let obj = emit_object(&fns, &enums).map_err(|e| CompileError::message(e))?;
-    crate::link::link_obj_to_exe(&obj, out_exe)
+    let (fns, enums, uses_http) = collect_fns(program, file, src)?;
+    let obj = emit_object(&fns, &enums, uses_http).map_err(|e| CompileError::message(e))?;
+    if uses_http {
+        let rt = crate::link::compile_c_to_obj(include_str!("http_rt.c"))?;
+        crate::link::link_objs_to_exe(&[&obj, &rt], out_exe, true)
+    } else {
+        crate::link::link_obj_to_exe(&obj, out_exe)
+    }
 }
 
 fn collect_fns<'a>(
     program: &'a Program,
     file: &str,
     src: &str,
-) -> Result<(Vec<CollectedFn<'a>>, HashMap<String, EnumLayout>), CompileError> {
+) -> Result<(Vec<CollectedFn<'a>>, HashMap<String, EnumLayout>, bool), CompileError> {
     if !program.mono_fns.is_empty() {
         let f = &program.mono_fns[0].func;
         return Err(unsupported(file, src, f.span, "generic functions"));
@@ -142,10 +148,79 @@ fn collect_fns<'a>(
         enums.insert(key, enum_layout(file, src, e, &structs)?);
     }
     let fn_names: HashSet<String> = fns.iter().map(|f| fn_key(&f.qual)).collect();
+    let mut uses_http = false;
     for f in &fns {
         check_fn(file, src, f.func, &structs, &enums, &fn_names)?;
+        if fn_uses_http(f.func) {
+            uses_http = true;
+        }
     }
-    Ok((fns, enums))
+    Ok((fns, enums, uses_http))
+}
+
+fn is_allowed_builtin(key: &str) -> bool {
+    matches!(
+        key,
+        "file_byte" | "file_write" | "http_get" | "http_get_byte"
+    )
+}
+
+fn fn_uses_http(f: &Function) -> bool {
+    stmts_use_http(&f.body)
+}
+
+fn stmts_use_http(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Let { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+            expr_uses_http(value)
+        }
+        Stmt::Assign { target, value, .. } => expr_uses_http(target) || expr_uses_http(value),
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            expr_uses_http(cond)
+                || stmts_use_http(then_body)
+                || else_body.as_ref().is_some_and(|e| stmts_use_http(e))
+        }
+        Stmt::While { cond, body, .. } => expr_uses_http(cond) || stmts_use_http(body),
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => expr_uses_http(scrutinee) || arms.iter().any(|a| expr_uses_http(&a.body)),
+    })
+}
+
+fn expr_uses_http(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { path, qual, args, .. } => {
+            let key = match qual {
+                Some(q) => fn_key(q),
+                None => path.segments.join("::"),
+            };
+            key == "http_get" || key == "http_get_byte" || args.iter().any(expr_uses_http)
+        }
+        ExprKind::UnaryNeg(inner)
+        | ExprKind::Comptime { inner, .. }
+        | ExprKind::Borrow { inner, .. }
+        | ExprKind::Deref { inner }
+        | ExprKind::Field { base: inner, .. } => expr_uses_http(inner),
+        ExprKind::Binary { left, right, .. } => expr_uses_http(left) || expr_uses_http(right),
+        ExprKind::MethodCall { base, args, .. } => {
+            expr_uses_http(base) || args.iter().any(expr_uses_http)
+        }
+        ExprKind::Index { base, index } => expr_uses_http(base) || expr_uses_http(index),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|f| expr_uses_http(&f.value)),
+        ExprKind::ArrayLit { elems } => elems.iter().any(expr_uses_http),
+        ExprKind::Variant { args, fields, .. } => {
+            args.iter().any(expr_uses_http) || fields.iter().any(|f| expr_uses_http(&f.value))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_uses_http(scrutinee) || arms.iter().any(|a| expr_uses_http(&a.body))
+        }
+        _ => false,
+    }
 }
 
 fn collect_items<'a>(
@@ -447,7 +522,7 @@ fn check_expr(
                 Some(q) => fn_key(q),
                 None => path.segments.join("::"),
             };
-            let builtin = key == "file_byte" || key == "file_write";
+            let builtin = is_allowed_builtin(&key);
             if *extern_c && !builtin {
                 return Err(unsupported(file, src, expr.span, "`extern \"C\"` calls"));
             }
@@ -591,12 +666,18 @@ struct LowerEnv<'a> {
     div0: FuncRef,
     file_byte: FuncRef,
     file_write: FuncRef,
+    http_get: Option<FuncRef>,
+    http_get_byte: Option<FuncRef>,
     funcs: &'a HashMap<String, FuncRef>,
     strings: &'a HashMap<String, GlobalValue>,
     enums: &'a HashMap<String, EnumLayout>,
 }
 
-fn emit_object(fns: &[CollectedFn], enums: &HashMap<String, EnumLayout>) -> Result<Vec<u8>, String> {
+fn emit_object(
+    fns: &[CollectedFn],
+    enums: &HashMap<String, EnumLayout>,
+    uses_http: bool,
+) -> Result<Vec<u8>, String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("is_pic", "false")
@@ -613,6 +694,11 @@ fn emit_object(fns: &[CollectedFn], enums: &HashMap<String, EnumLayout>) -> Resu
 
     let abort = define_abort_helpers(&mut module)?;
     let files = define_file_helpers(&mut module, &abort)?;
+    let http_ids = if uses_http {
+        Some(declare_http_imports(&mut module)?)
+    } else {
+        None
+    };
     let string_ids = intern_strings(&mut module, fns)?;
 
     let mut declared: Vec<(FuncId, cranelift_codegen::ir::Signature)> = Vec::new();
@@ -638,6 +724,9 @@ fn emit_object(fns: &[CollectedFn], enums: &HashMap<String, EnumLayout>) -> Resu
         let div0_ref = module.declare_func_in_func(abort.div0, &mut ctx.func);
         let file_byte_ref = module.declare_func_in_func(files.file_byte, &mut ctx.func);
         let file_write_ref = module.declare_func_in_func(files.file_write, &mut ctx.func);
+        let http_get_ref = http_ids.map(|(id, _)| module.declare_func_in_func(id, &mut ctx.func));
+        let http_get_byte_ref =
+            http_ids.map(|(_, id)| module.declare_func_in_func(id, &mut ctx.func));
         let mut funcs: HashMap<String, FuncRef> = HashMap::new();
         for (g, (gid, _)) in fns.iter().zip(declared.iter()) {
             let r = module.declare_func_in_func(*gid, &mut ctx.func);
@@ -652,6 +741,8 @@ fn emit_object(fns: &[CollectedFn], enums: &HashMap<String, EnumLayout>) -> Resu
             div0: div0_ref,
             file_byte: file_byte_ref,
             file_write: file_write_ref,
+            http_get: http_get_ref,
+            http_get_byte: http_get_byte_ref,
             funcs: &funcs,
             strings: &strings,
             enums,
@@ -933,6 +1024,22 @@ fn import_fn(
     module
         .declare_function(name, Linkage::Import, &sig)
         .map_err(|e| format!("declare {name}: {e}"))
+}
+
+fn declare_http_imports(module: &mut ObjectModule) -> Result<(FuncId, FuncId), String> {
+    let get = import_fn(
+        module,
+        "http_get",
+        &[types::I64, types::I32, types::I64],
+        Some(types::I32),
+    )?;
+    let byte = import_fn(
+        module,
+        "http_get_byte",
+        &[types::I64, types::I32, types::I64, types::I32],
+        Some(types::I32),
+    )?;
+    Ok((get, byte))
 }
 
 fn define_file_helpers(module: &mut ObjectModule, abort: &AbortIds) -> Result<FileRt, String> {
@@ -1539,6 +1646,23 @@ fn lower_rval(
                 let path = lower_str(bcx, &args[0], env);
                 let data = lower_str(bcx, &args[1], env);
                 bcx.ins().call(env.file_write, &[path, data])
+            } else if key == "http_get" {
+                let host = lower_str(bcx, &args[0], env);
+                let port = lower_i32(bcx, &args[1], vars, env);
+                let path = lower_str(bcx, &args[2], env);
+                bcx.ins().call(
+                    env.http_get.expect("http_get import"),
+                    &[host, port, path],
+                )
+            } else if key == "http_get_byte" {
+                let host = lower_str(bcx, &args[0], env);
+                let port = lower_i32(bcx, &args[1], vars, env);
+                let path = lower_str(bcx, &args[2], env);
+                let index = lower_i32(bcx, &args[3], vars, env);
+                bcx.ins().call(
+                    env.http_get_byte.expect("http_get_byte import"),
+                    &[host, port, path, index],
+                )
             } else {
                 let callee = *env.funcs.get(&key).expect("checker binds callees");
                 let argv: Vec<Value> = args
