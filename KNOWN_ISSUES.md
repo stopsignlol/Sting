@@ -48,10 +48,12 @@
   concatenation, indexing, or UTF-8 API.
 - There is no `std` search path and no `std.net` / TLS / HTTP/2 / crypto /
   packet / sandbox. `examples/std.sting` is an ordinary module file. M12
-  `tcp_ask` / `http_get` / `http_get_byte` take a host from the program:
+  `tcp_ask` / `http_get` / `http_get_byte` / `http_post` take a host from the program:
   dotted IPv4 or the system resolver (`getaddrinfo`, IPv4). Tests use
   `localhost` or `127.0.0.1`. `http_get_byte` is one body byte from that
-  same GET (no chunked). No cookies, redirects, or TLS. `file_byte` is
+  same GET (no chunked). `http_post` is one POST with `Content-Length` and
+  a `str` body; no chunked, multipart, or headers beyond Host /
+  Connection / Content-Length. No cookies, redirects, or TLS. `file_byte` is
   one-byte local fread. `file_write` creates or truncates a local file and
   writes a `str` as bytes; it does not append, mkdir, or list directories.
   Failed open or write is `exit(1)`, not silent success. `thread_val` is one join-thread; D4 automatic

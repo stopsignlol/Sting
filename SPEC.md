@@ -150,6 +150,13 @@ path        := ident ("::" ident)*
     `error: http body index out of range` and `exit(1)` — not a silent 0.
     The body is not invented. No TLS, HTTP/2, cookies, redirects, chunked
     decoding, or browser.
+  - `http_post(host, port, path, body) -> i32` — HTTP/1.1 POST on the same
+    TCP connect path as `http_get`. Sends `POST path HTTP/1.1`, `Host`,
+    `Connection: close`, and `Content-Length` equal to the byte length of
+    `body` (`str`), then the body bytes. Returns the numeric status code.
+    A non-HTTP reply or connect/send failure is a runtime error and
+    `exit(1)` — never a fake 200. No TLS, HTTP/2, cookies, redirects, or
+    chunked encoding. Tests use `127.0.0.1` only.
   - `thread_val(n) -> i32` — spawn one OS thread that returns `n`, join it,
     return `n`. This is not D4 automatic parallelism. `spawn` is a rejected
     keyword.

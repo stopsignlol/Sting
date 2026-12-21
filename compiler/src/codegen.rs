@@ -724,6 +724,8 @@ static int sting_http_exchange(
     char const *host,
     int32_t port,
     char const *path,
+    char const *method,
+    char const *body,
     char *resp,
     int cap,
     int *status_out,
@@ -740,6 +742,8 @@ static int sting_http_exchange(
     int header_len;
     int cl;
     int body_len;
+    int post;
+    unsigned blen;
     if (!path || path[0] == '\0') {
         path = "/";
     }
@@ -747,14 +751,34 @@ static int sting_http_exchange(
         fprintf(stderr, "error: invalid http path\n");
         exit(1);
     }
-    nreq = snprintf(
-        req,
-        sizeof(req),
-        "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
-        path,
-        host,
-        port
-    );
+    if (!method || method[0] == '\0') {
+        method = "GET";
+    }
+    if (!body) {
+        body = "";
+    }
+    post = strcmp(method, "POST") == 0;
+    blen = (unsigned)strlen(body);
+    if (post) {
+        nreq = snprintf(
+            req,
+            sizeof(req),
+            "POST %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nContent-Length: %u\r\n\r\n",
+            path,
+            host,
+            port,
+            blen
+        );
+    } else {
+        nreq = snprintf(
+            req,
+            sizeof(req),
+            "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+            path,
+            host,
+            port
+        );
+    }
     if (nreq < 0 || nreq >= (int)sizeof(req)) {
         fprintf(stderr, "error: http request too long\n");
         exit(1);
@@ -764,6 +788,13 @@ static int sting_http_exchange(
         fprintf(stderr, "error: tcp send failed\n");
         sting_tcp_close(s);
         exit(1);
+    }
+    if (post && blen > 0) {
+        if (send(s, body, (int)blen, 0) != (int)blen) {
+            fprintf(stderr, "error: tcp send failed\n");
+            sting_tcp_close(s);
+            exit(1);
+        }
     }
     got = 0;
     while (got < cap - 1) {
@@ -816,8 +847,19 @@ static int32_t http_get(char const *host, int32_t port, char const *path) {
     int status;
     char *body;
     int body_len;
-    sting_http_exchange(host, port, path, resp, (int)sizeof(resp), &status, &body, &body_len);
+    sting_http_exchange(host, port, path, "GET", NULL, resp, (int)sizeof(resp), &status, &body, &body_len);
     (void)body;
+    (void)body_len;
+    return (int32_t)status;
+}
+
+static int32_t http_post(char const *host, int32_t port, char const *path, char const *body) {
+    char resp[2048];
+    int status;
+    char *resp_body;
+    int body_len;
+    sting_http_exchange(host, port, path, "POST", body, resp, (int)sizeof(resp), &status, &resp_body, &body_len);
+    (void)resp_body;
     (void)body_len;
     return (int32_t)status;
 }
@@ -827,7 +869,7 @@ static int32_t http_get_byte(char const *host, int32_t port, char const *path, i
     int status;
     char *body;
     int body_len;
-    sting_http_exchange(host, port, path, resp, (int)sizeof(resp), &status, &body, &body_len);
+    sting_http_exchange(host, port, path, "GET", NULL, resp, (int)sizeof(resp), &status, &body, &body_len);
     (void)status;
     if (index < 0 || index >= body_len) {
         fprintf(stderr, "error: http body index out of range\n");
@@ -1383,7 +1425,10 @@ mod tests {
         assert!(c.contains("tcp_ask("), "{c}");
         assert!(c.contains("http_get("), "{c}");
         assert!(c.contains("http_get_byte("), "{c}");
+        assert!(c.contains("http_post("), "{c}");
         assert!(c.contains("GET %s HTTP/1.1"), "{c}");
+        assert!(c.contains("POST %s HTTP/1.1"), "{c}");
+        assert!(c.contains("Content-Length: %u"), "{c}");
         assert!(c.contains("thread_val("), "{c}");
         assert!(c.contains("inet_pton"), "{c}");
         assert!(c.contains("getaddrinfo"), "{c}");
