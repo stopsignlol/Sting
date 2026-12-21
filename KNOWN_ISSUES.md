@@ -53,7 +53,9 @@
   `localhost` or `127.0.0.1`. `http_get_byte` is one body byte from that
   same GET (no chunked). `http_post` is one POST with `Content-Length` and
   a `str` body; `http_post_byte` is one body byte from that same POST
-  (no chunked). No multipart, extra headers, cookies, redirects, or TLS. `file_byte` is
+  (no chunked). `http_get_header` / `http_post_header` add one caller-supplied
+  request header; CR/LF in the name or value is rejected (no header injection).
+  No multipart, cookies, redirects, or TLS. `file_byte` is
   one-byte local fread. `file_write` creates or truncates a local file and
   writes a `str` as bytes; it does not append, mkdir, or list directories.
   Failed open or write is `exit(1)`, not silent success. `thread_val` is one join-thread; D4 automatic

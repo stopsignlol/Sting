@@ -162,6 +162,15 @@ path        := ident ("::" ident)*
     body. Returns body[`index`] as `i32` (0–255). An index `< 0` or past the
     body prints `error: http body index out of range` and `exit(1)` — not a
     silent 0. No TLS, HTTP/2, cookies, redirects, or chunked encoding.
+  - `http_get_header(host, port, path, name, value) -> i32` — same GET as
+    `http_get`, plus one extra request header `name: value`. Name and value
+    come from the program (`str`). A name or value containing CR or LF is a
+    Sting or runtime error (`invalid http header` / rejected string escape)
+    — header injection is not allowed. Returns the numeric status code.
+    Tests use `127.0.0.1` only. No TLS, HTTP/2, cookies, or redirects.
+  - `http_post_header(host, port, path, body, name, value) -> i32` — same
+    POST as `http_post`, plus one extra request header `name: value`, with
+    the same CR/LF rejection. Returns the numeric status code.
   - `thread_val(n) -> i32` — spawn one OS thread that returns `n`, join it,
     return `n`. This is not D4 automatic parallelism. `spawn` is a rejected
     keyword.

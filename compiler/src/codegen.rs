@@ -720,12 +720,24 @@ static int sting_http_content_length(char const *h, int n) {
     return -1;
 }
 
+static void sting_http_reject_crlf(char const *s, char const *what) {
+    if (!s) {
+        return;
+    }
+    if (strchr(s, '\r') != NULL || strchr(s, '\n') != NULL) {
+        fprintf(stderr, "error: invalid http %s\n", what);
+        exit(1);
+    }
+}
+
 static int sting_http_exchange(
     char const *host,
     int32_t port,
     char const *path,
     char const *method,
     char const *body,
+    char const *hdr_name,
+    char const *hdr_value,
     char *resp,
     int cap,
     int *status_out,
@@ -733,7 +745,7 @@ static int sting_http_exchange(
     int *body_len_out
 ) {
     SOCKET s;
-    char req[512];
+    char req[1024];
     int nreq;
     int got;
     int r;
@@ -757,17 +769,54 @@ static int sting_http_exchange(
     if (!body) {
         body = "";
     }
+    if ((hdr_name && !hdr_value) || (!hdr_name && hdr_value)) {
+        fprintf(stderr, "error: invalid http header\n");
+        exit(1);
+    }
+    if (hdr_name) {
+        if (hdr_name[0] == '\0') {
+            fprintf(stderr, "error: invalid http header\n");
+            exit(1);
+        }
+        sting_http_reject_crlf(hdr_name, "header");
+        sting_http_reject_crlf(hdr_value, "header");
+    }
     post = strcmp(method, "POST") == 0;
     blen = (unsigned)strlen(body);
     if (post) {
+        if (hdr_name) {
+            nreq = snprintf(
+                req,
+                sizeof(req),
+                "POST %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nContent-Length: %u\r\n%s: %s\r\n\r\n",
+                path,
+                host,
+                port,
+                blen,
+                hdr_name,
+                hdr_value
+            );
+        } else {
+            nreq = snprintf(
+                req,
+                sizeof(req),
+                "POST %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nContent-Length: %u\r\n\r\n",
+                path,
+                host,
+                port,
+                blen
+            );
+        }
+    } else if (hdr_name) {
         nreq = snprintf(
             req,
             sizeof(req),
-            "POST %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nContent-Length: %u\r\n\r\n",
+            "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n%s: %s\r\n\r\n",
             path,
             host,
             port,
-            blen
+            hdr_name,
+            hdr_value
         );
     } else {
         nreq = snprintf(
@@ -847,7 +896,7 @@ static int32_t http_get(char const *host, int32_t port, char const *path) {
     int status;
     char *body;
     int body_len;
-    sting_http_exchange(host, port, path, "GET", NULL, resp, (int)sizeof(resp), &status, &body, &body_len);
+    sting_http_exchange(host, port, path, "GET", NULL, NULL, NULL, resp, (int)sizeof(resp), &status, &body, &body_len);
     (void)body;
     (void)body_len;
     return (int32_t)status;
@@ -858,7 +907,7 @@ static int32_t http_post(char const *host, int32_t port, char const *path, char 
     int status;
     char *resp_body;
     int body_len;
-    sting_http_exchange(host, port, path, "POST", body, resp, (int)sizeof(resp), &status, &resp_body, &body_len);
+    sting_http_exchange(host, port, path, "POST", body, NULL, NULL, resp, (int)sizeof(resp), &status, &resp_body, &body_len);
     (void)resp_body;
     (void)body_len;
     return (int32_t)status;
@@ -869,7 +918,7 @@ static int32_t http_get_byte(char const *host, int32_t port, char const *path, i
     int status;
     char *body;
     int body_len;
-    sting_http_exchange(host, port, path, "GET", NULL, resp, (int)sizeof(resp), &status, &body, &body_len);
+    sting_http_exchange(host, port, path, "GET", NULL, NULL, NULL, resp, (int)sizeof(resp), &status, &body, &body_len);
     (void)status;
     if (index < 0 || index >= body_len) {
         fprintf(stderr, "error: http body index out of range\n");
@@ -889,13 +938,48 @@ static int32_t http_post_byte(
     int status;
     char *body;
     int body_len;
-    sting_http_exchange(host, port, path, "POST", req_body, resp, (int)sizeof(resp), &status, &body, &body_len);
+    sting_http_exchange(host, port, path, "POST", req_body, NULL, NULL, resp, (int)sizeof(resp), &status, &body, &body_len);
     (void)status;
     if (index < 0 || index >= body_len) {
         fprintf(stderr, "error: http body index out of range\n");
         exit(1);
     }
     return (int32_t)(unsigned char)body[index];
+}
+
+static int32_t http_get_header(
+    char const *host,
+    int32_t port,
+    char const *path,
+    char const *name,
+    char const *value
+) {
+    char resp[2048];
+    int status;
+    char *body;
+    int body_len;
+    sting_http_exchange(host, port, path, "GET", NULL, name, value, resp, (int)sizeof(resp), &status, &body, &body_len);
+    (void)body;
+    (void)body_len;
+    return (int32_t)status;
+}
+
+static int32_t http_post_header(
+    char const *host,
+    int32_t port,
+    char const *path,
+    char const *body,
+    char const *name,
+    char const *value
+) {
+    char resp[2048];
+    int status;
+    char *resp_body;
+    int body_len;
+    sting_http_exchange(host, port, path, "POST", body, name, value, resp, (int)sizeof(resp), &status, &resp_body, &body_len);
+    (void)resp_body;
+    (void)body_len;
+    return (int32_t)status;
 }
 
 static DWORD WINAPI sting_thread_proc(LPVOID p) {
@@ -1447,6 +1531,9 @@ mod tests {
         assert!(c.contains("http_get_byte("), "{c}");
         assert!(c.contains("http_post("), "{c}");
         assert!(c.contains("http_post_byte("), "{c}");
+        assert!(c.contains("http_get_header("), "{c}");
+        assert!(c.contains("http_post_header("), "{c}");
+        assert!(c.contains("invalid http header"), "{c}");
         assert!(c.contains("GET %s HTTP/1.1"), "{c}");
         assert!(c.contains("POST %s HTTP/1.1"), "{c}");
         assert!(c.contains("Content-Length: %u"), "{c}");

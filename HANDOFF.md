@@ -4,18 +4,21 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M18 passed (2026-12-21). This pass added
-`http_post_byte(host, port, path, body, index)`: the same HTTP/1.1 POST as
-`http_post`, returning one response-body byte from that same response.
-An index past the body is `exit(1)`, not 0. Tests use `127.0.0.1` only.
+M0–M19 passed (2026-12-21). This pass added one extra request header:
+`http_get_header(host, port, path, name, value)` and
+`http_post_header(host, port, path, body, name, value)`. Name and value
+come from the program. CR or LF in either is a Sting or runtime error
+(no header injection). Tests use `127.0.0.1` only.
 
-Tests: **187** passed. Local POST whose response body is `"OK"` exits **79**
-for index 0. Index 2 exits **1**. `http_post` still **201**. `http_get` still
-**200**. `return_42` still **42**.
+Tests: **193** passed. Local GET sending `X-Sting: yes` exits **200**; the
+server saw the header line `X-Sting: yes`. A header value containing a
+newline is a compile error. `http_get` still **200**. `http_post` still
+**201**. `return_42` still **42**.
 
 M9 generics/traits/comptime remain provisional (D6 open). Bounded M12/M13
 I/O and DNS remain; not `std.net`, not TLS. Field assign / `&mut T` remain
-(D3 open). Enum payloads, `file_write`, and `http_post` remain.
+(D3 open). Enum payloads, `file_write`, `http_post`, and `http_post_byte`
+remain.
 
 See PROGRESS.md for commands and exit codes.
 
@@ -48,9 +51,9 @@ Reasonable next language work, only if the owner asks:
 
 | Path | Role |
 |---|---|
-| `compiler/src/check.rs` | Types, moves, builtins including `http_post_byte` |
-| `compiler/src/codegen.rs` | C11 HTTP GET/POST + POST-byte + file/TCP helpers |
-| `compiler/tests/m19.rs` | POST-byte 79, past-body 1, GET/POST regressions |
+| `compiler/src/check.rs` | Types, moves, builtins including `http_get_header` |
+| `compiler/src/codegen.rs` | C11 HTTP GET/POST + one extra header + CR/LF reject |
+| `compiler/tests/m20.rs` | `X-Sting: yes` observed; newline rejected; GET/POST still work |
 | `compiler/src/inc.rs` | Whole-source-v2 cache; compiler binary fingerprint |
 
 Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`,
