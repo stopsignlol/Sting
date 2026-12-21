@@ -288,17 +288,21 @@ Cranelift accepts only:
 
 - crate-root `fn name(i32...) -> i32`
 - crate-root `struct` with `i32` fields only (no generics)
+- crate-root `enum` with unit variants and payloads of `i32` or those structs
 - no contracts or `extern "C"`
-- no `enum`, `mod`, `trait`, or `impl`
-- body: `let` / `let mut` of `i32` or those structs, assignment to an `i32`
-  local or an `i32` field of `let mut`, `return`, `if` / `else`, `while`
+- no `mod`, `trait`, or `impl`
+- body: `let` / `let mut` of `i32`, those structs, or those enums; assignment
+  to an `i32` local or an `i32` field of `let mut`; `return`; `if` / `else`;
+  `while`
 - `<expr>`: decimal `i32` literals, local/parameter names, unary `-`,
   binary `+` `-` `*` `/`, comparisons (`==` `!=` `<` `<=` `>` `>=`),
-  struct literals, field reads, calls to those crate-root functions
+  struct literals, field reads, enum variant construction, `match` that binds
+  payloads and yields `i32`, calls to those crate-root functions
 
 `if` / `while` conditions are `i32`: `0` is false, nonzero is true (same as C).
-Anything else (enums, I/O, `match`, methods, nested/non-`i32` struct fields, …)
-is `error: cranelift backend does not yet support …` with `file:line:col` and no
+Non-exhaustive `match` remains a checker error (no exe). Anything else (I/O,
+methods, modules, nested/non-`i32` struct fields, …) is
+`error: cranelift backend does not yet support …` with `file:line:col` and no
 exe. Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
 and `exit(1)`. Runtime `/ 0` prints `error: division by zero` and `exit(1)`.
 `INT32_MIN / -1` is overflow. Constant overflow and `/ 0` remain compile-time

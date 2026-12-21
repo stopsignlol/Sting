@@ -4,16 +4,16 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M26 passed (2026-12-21). This pass extended the **optional, incomplete**
-Cranelift backend with crate-root `struct` (`i32` fields): construction,
-field read, and field assignment on `let mut`. Checked overflow and `/ 0`
-remain. C remains the default. Enums, I/O, `match`, methods, and `spawn`
-are still rejected. No silent C fallback. LLVM is not used.
+M0–M27 passed (2026-12-21). This pass extended the **optional, incomplete**
+Cranelift backend with crate-root unit and payload enums plus `match` that
+binds payloads and yields `i32`. Checked overflow and `/ 0` remain. C
+remains the default. I/O, methods, and `spawn` are still rejected. No silent
+C fallback. LLVM is not used.
 
-Tests: **234** passed. Cranelift and C `struct_point` both exit **7**.
-Cranelift and C `field_assign` both exit **7**. Cranelift `return_42`
-exits **42**. `--backend=cranelift` on `examples/enum_match.sting` and
-`examples/file_byte.sting` exit **1** with no exe.
+Tests: **238** passed. Cranelift and C `enum_match` both exit **2**.
+Cranelift and C `enum_payload` both exit **11**. Cranelift `return_42`
+exits **42**. `--backend=cranelift` on `examples/file_byte.sting` exits
+**1** with no exe.
 
 M9 generics/traits/comptime remain provisional (D6 open). Bounded M12/M13
 I/O and DNS remain; not `std.net`, not TLS. Field assign / `&mut T` remain
@@ -46,20 +46,21 @@ Reasonable next language work, only if the owner asks:
 1. Nested / literal patterns, `..` rest, or tuple types as a language type.
 2. A larger traits or comptime slice.
 3. NLL / reborrow / field-level loans (only with a clear D3-compatible plan).
-4. A larger Cranelift subset (`match` / enums) behind `--backend=cranelift`,
+4. A larger Cranelift subset (I/O, methods) behind `--backend=cranelift`,
    still with C as default and no silent fallback.
 
 ## File map
 
 | Path | Role |
 |---|---|
-| `compiler/src/cranelift.rs` | Optional Cranelift: i32 locals, if/while, calls, i32 structs |
+| `compiler/src/cranelift.rs` | Optional Cranelift: i32 locals, if/while, calls, i32 structs, enums/match |
 | `compiler/src/link.rs` | `cl.exe` C path; `link.exe` for Cranelift objects |
 | `compiler/src/main.rs` | `--backend=c\|cranelift` (default C) |
-| `compiler/tests/m24.rs` | Cranelift 42 / 14 / 49 / reject enum / no C reuse |
+| `compiler/tests/m24.rs` | Cranelift 42 / 14 / 49 / reject I/O / no C reuse |
 | `compiler/tests/m25.rs` | Cranelift locals, overflow, `/0`, default C 42 |
-| `compiler/tests/m26.rs` | Cranelift if/while match C; reject enum |
-| `compiler/tests/m27.rs` | Cranelift struct_point / field_assign match C; reject enum |
+| `compiler/tests/m26.rs` | Cranelift if/while match C; reject I/O |
+| `compiler/tests/m27.rs` | Cranelift struct_point / field_assign match C; reject I/O |
+| `compiler/tests/m28.rs` | Cranelift enum_match / enum_payload match C; reject I/O |
 | `compiler/src/inc.rs` | Whole-source-v2 cache; compiler binary + backend |
 
 Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`,

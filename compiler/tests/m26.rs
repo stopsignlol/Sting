@@ -93,12 +93,12 @@ fn default_c_return_42_still_exits_42() {
 }
 
 #[test]
-fn cranelift_rejects_enum_no_exe() {
-    let src = repo_root().join("examples/enum_match.sting");
-    let out = tmp_name("exe", "enum").with_extension("exe");
+fn cranelift_rejects_io_no_exe() {
+    let src = repo_root().join("examples/file_byte.sting");
+    let out = tmp_name("exe", "io").with_extension("exe");
     let output = compile_backend(&src, &out, "cranelift");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "enum must fail: {stderr}");
+    assert!(!output.status.success(), "I/O must fail: {stderr}");
     assert!(
         stderr.contains("cranelift backend does not yet support"),
         "{stderr}"

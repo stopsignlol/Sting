@@ -2,12 +2,15 @@
 //!
 //! Supported subset (after a successful check):
 //! - crate-root `fn name(i32...) -> i32` (no generics, contracts, `extern "C"`,
-//!   enums, modules, traits, or impls)
+//!   modules, traits, or impls)
 //! - crate-root `struct` with `i32` fields only
-//! - body: `let` / `let mut` of `i32` or those structs, assignment to an `i32`
-//!   local or an `i32` field of `let mut`, `return`, `if` / `else`, `while`
+//! - crate-root `enum` with unit variants and payloads of `i32` or those structs
+//! - body: `let` / `let mut` of `i32`, those structs, or those enums; assignment
+//!   to an `i32` local or an `i32` field of `let mut`; `return`; `if` / `else`;
+//!   `while`
 //! - `<expr>`: decimal `i32` literals, local/parameter names, unary `-`,
 //!   binary `+` `-` `*` `/`, comparisons, struct literals, field reads,
+//!   enum variant construction, `match` that binds payloads and yields `i32`,
 //!   calls to those crate-root functions
 //!
 //! `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
@@ -28,7 +31,10 @@ use cranelift_module::{
 };
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
-use crate::ast::{BinOp, Expr, ExprKind, Function, Item, Program, Stmt, TypeKind, Ty};
+use crate::ast::{
+    BinOp, EnumDef, Expr, ExprKind, Function, Item, MatchArm, Pat, PatForm, Program, Stmt,
+    TypeKind, Ty, VariantPayload,
+};
 use crate::diag::CompileError;
 use crate::span::Span;
 use std::path::Path;
@@ -36,14 +42,39 @@ use std::path::Path;
 const OVERFLOW_MSG: &[u8] = b"error: arithmetic overflow\n\0";
 const DIV0_MSG: &[u8] = b"error: division by zero\n\0";
 
+#[derive(Clone)]
+enum SlotLayout {
+    I32,
+    Struct(Vec<String>),
+}
+
+#[derive(Clone)]
+enum PayloadLayout {
+    Unit,
+    Tuple(Vec<SlotLayout>),
+    Struct(Vec<(String, SlotLayout)>),
+}
+
+#[derive(Clone)]
+struct VariantLayout {
+    name: String,
+    discr: i32,
+    payload: PayloadLayout,
+}
+
+#[derive(Clone)]
+struct EnumLayout {
+    variants: Vec<VariantLayout>,
+}
+
 pub fn compile_to_exe(
     program: &Program,
     file: &str,
     src: &str,
     out_exe: &Path,
 ) -> Result<(), CompileError> {
-    let fns = collect_fns(program, file, src)?;
-    let obj = emit_object(&fns).map_err(|e| CompileError::message(e))?;
+    let (fns, enums) = collect_fns(program, file, src)?;
+    let obj = emit_object(&fns, &enums).map_err(|e| CompileError::message(e))?;
     crate::link::link_obj_to_exe(&obj, out_exe)
 }
 
@@ -51,7 +82,7 @@ fn collect_fns<'a>(
     program: &'a Program,
     file: &str,
     src: &str,
-) -> Result<Vec<&'a Function>, CompileError> {
+) -> Result<(Vec<&'a Function>, HashMap<String, EnumLayout>), CompileError> {
     if !program.loaded_mods.is_empty() {
         return Err(unsupported(
             file,
@@ -77,7 +108,8 @@ fn collect_fns<'a>(
         return Err(unsupported(file, src, f.span, "trait impl methods"));
     }
 
-    let mut layouts: HashMap<String, Vec<String>> = HashMap::new();
+    let mut structs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut enum_defs: Vec<&EnumDef> = Vec::new();
     let mut fns: Vec<&'a Function> = Vec::new();
     for item in &program.items {
         match item {
@@ -98,11 +130,9 @@ fn collect_fns<'a>(
                     }
                     fields.push(f.name.clone());
                 }
-                layouts.insert(s.name.clone(), fields);
+                structs.insert(s.name.clone(), fields);
             }
-            Item::Enum(e) => {
-                return Err(unsupported(file, src, e.span, "enums"));
-            }
+            Item::Enum(e) => enum_defs.push(e),
             Item::Mod(m) => {
                 return Err(unsupported(file, src, m.span, "modules"));
             }
@@ -114,33 +144,108 @@ fn collect_fns<'a>(
             }
         }
     }
+    let mut enums: HashMap<String, EnumLayout> = HashMap::new();
+    for e in enum_defs {
+        enums.insert(e.name.clone(), enum_layout(file, src, e, &structs)?);
+    }
     let fn_names: HashSet<String> = fns.iter().map(|f| f.name.clone()).collect();
     for f in &fns {
-        check_fn(file, src, f, &layouts, &fn_names)?;
+        check_fn(file, src, f, &structs, &enums, &fn_names)?;
     }
-    Ok(fns)
+    Ok((fns, enums))
+}
+
+fn enum_layout(
+    file: &str,
+    src: &str,
+    e: &EnumDef,
+    structs: &HashMap<String, Vec<String>>,
+) -> Result<EnumLayout, CompileError> {
+    let mut variants = Vec::new();
+    for (i, v) in e.variants.iter().enumerate() {
+        let payload = match &v.payload {
+            VariantPayload::Unit => PayloadLayout::Unit,
+            VariantPayload::Tuple(types) => {
+                let mut slots = Vec::new();
+                for t in types {
+                    slots.push(slot_layout(file, src, t, structs)?);
+                }
+                PayloadLayout::Tuple(slots)
+            }
+            VariantPayload::Struct(fields) => {
+                let mut out = Vec::new();
+                for f in fields {
+                    out.push((f.name.clone(), slot_layout(file, src, &f.ty, structs)?));
+                }
+                PayloadLayout::Struct(out)
+            }
+        };
+        variants.push(VariantLayout {
+            name: v.name.clone(),
+            discr: i as i32,
+            payload,
+        });
+    }
+    Ok(EnumLayout { variants })
+}
+
+fn slot_layout(
+    file: &str,
+    src: &str,
+    ty: &crate::ast::TypeRef,
+    structs: &HashMap<String, Vec<String>>,
+) -> Result<SlotLayout, CompileError> {
+    if is_i32(ty) {
+        return Ok(SlotLayout::I32);
+    }
+    if let Some(name) = struct_ty_name(ty) {
+        if let Some(fields) = structs.get(name) {
+            return Ok(SlotLayout::Struct(fields.clone()));
+        }
+    }
+    Err(unsupported(
+        file,
+        src,
+        ty.span,
+        "this enum payload type",
+    ))
 }
 
 fn is_i32(ty: &crate::ast::TypeRef) -> bool {
     matches!(ty.kind, TypeKind::I32) || matches!(ty.resolved.as_ref(), Some(Ty::I32))
 }
 
-fn is_struct_ty(ty: &crate::ast::TypeRef, layouts: &HashMap<String, Vec<String>>) -> bool {
-    let name = match &ty.resolved {
+fn struct_ty_name(ty: &crate::ast::TypeRef) -> Option<&str> {
+    match &ty.resolved {
         Some(Ty::Struct(p)) if p.len() == 1 => Some(p[0].as_str()),
         _ => match &ty.kind {
             TypeKind::Named(p) if p.segments.len() == 1 => Some(p.segments[0].as_str()),
             _ => None,
         },
+    }
+}
+
+fn is_struct_ty(ty: &crate::ast::TypeRef, layouts: &HashMap<String, Vec<String>>) -> bool {
+    struct_ty_name(ty).is_some_and(|n| layouts.contains_key(n))
+}
+
+fn is_enum_ty(ty: &crate::ast::TypeRef, enums: &HashMap<String, EnumLayout>) -> bool {
+    let name = match &ty.resolved {
+        Some(Ty::Enum { path, .. }) if path.len() == 1 => Some(path[0].as_str()),
+        _ => match &ty.kind {
+            TypeKind::Named(p) if p.segments.len() == 1 => Some(p.segments[0].as_str()),
+            _ => None,
+        },
     };
-    name.is_some_and(|n| layouts.contains_key(n))
+    name.is_some_and(|n| enums.contains_key(n))
 }
 
 fn check_fn(
     file: &str,
     src: &str,
     f: &Function,
-    layouts: &HashMap<String, Vec<String>>,
+    structs: &HashMap<String, Vec<String>>,
+    enums: &HashMap<String, EnumLayout>,
     fn_names: &HashSet<String>,
 ) -> Result<(), CompileError> {
     if f.extern_c {
@@ -176,20 +281,21 @@ fn check_fn(
     if f.body.is_empty() {
         return Err(unsupported(file, src, f.span, "an empty function body"));
     }
-    check_stmts(file, src, &f.body, layouts, fn_names)
+    check_stmts(file, src, &f.body, structs, enums, fn_names)
 }
 
 fn check_stmts(
     file: &str,
     src: &str,
     stmts: &[Stmt],
-    layouts: &HashMap<String, Vec<String>>,
+    structs: &HashMap<String, Vec<String>>,
+    enums: &HashMap<String, EnumLayout>,
     fn_names: &HashSet<String>,
 ) -> Result<(), CompileError> {
     for stmt in stmts {
         match stmt {
             Stmt::Let { ty, value, span, .. } => {
-                if !is_i32(ty) && !is_struct_ty(ty, layouts) {
+                if !is_i32(ty) && !is_struct_ty(ty, structs) && !is_enum_ty(ty, enums) {
                     return Err(unsupported(file, src, *span, "this local type"));
                 }
                 check_expr(file, src, value, fn_names)?;
@@ -214,14 +320,14 @@ fn check_stmts(
                 ..
             } => {
                 check_expr(file, src, cond, fn_names)?;
-                check_stmts(file, src, then_body, layouts, fn_names)?;
+                check_stmts(file, src, then_body, structs, enums, fn_names)?;
                 if let Some(e) = else_body {
-                    check_stmts(file, src, e, layouts, fn_names)?;
+                    check_stmts(file, src, e, structs, enums, fn_names)?;
                 }
             }
             Stmt::While { cond, body, .. } => {
                 check_expr(file, src, cond, fn_names)?;
-                check_stmts(file, src, body, layouts, fn_names)?;
+                check_stmts(file, src, body, structs, enums, fn_names)?;
             }
             other => {
                 return Err(unsupported(file, src, stmt_span(other), stmt_name(other)));
@@ -326,8 +432,35 @@ fn check_expr(
             }
             Ok(())
         }
-        ExprKind::Variant { .. } => Err(unsupported(file, src, expr.span, "enum variants")),
-        ExprKind::Match { .. } => Err(unsupported(file, src, expr.span, "`match`")),
+        ExprKind::Variant {
+            path, args, fields, ..
+        } => {
+            if path.segments.len() != 2 {
+                return Err(unsupported(file, src, expr.span, "qualified enum variants"));
+            }
+            for a in args {
+                check_expr(file, src, a, fn_names)?;
+            }
+            for f in fields {
+                check_expr(file, src, &f.value, fn_names)?;
+            }
+            Ok(())
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            if !matches!(expr.ty, Some(Ty::I32)) {
+                return Err(unsupported(
+                    file,
+                    src,
+                    expr.span,
+                    "match result other than `i32`",
+                ));
+            }
+            check_expr(file, src, scrutinee, fn_names)?;
+            for arm in arms {
+                check_expr(file, src, &arm.body, fn_names)?;
+            }
+            Ok(())
+        }
         ExprKind::Borrow { .. } => Err(unsupported(file, src, expr.span, "references")),
         ExprKind::Deref { .. } => Err(unsupported(file, src, expr.span, "dereference")),
         ExprKind::ArrayLit { .. } => Err(unsupported(file, src, expr.span, "array literals")),
@@ -361,14 +494,50 @@ struct AbortIds {
 enum Local {
     I32(Variable),
     Struct(HashMap<String, Variable>),
+    Enum(EnumLocal),
 }
 
+#[derive(Clone)]
+struct EnumLocal {
+    tag: Variable,
+    payloads: HashMap<String, PayloadLocal>,
+}
+
+#[derive(Clone)]
+enum PayloadLocal {
+    Unit,
+    Tuple(Vec<Local>),
+    Struct(HashMap<String, Local>),
+}
+
+#[derive(Clone)]
 enum Rval {
     I32(Value),
     Struct(HashMap<String, Value>),
+    Enum(EnumRval),
 }
 
-fn emit_object(fns: &[&Function]) -> Result<Vec<u8>, String> {
+#[derive(Clone)]
+struct EnumRval {
+    tag: Value,
+    payloads: HashMap<String, PayloadRval>,
+}
+
+#[derive(Clone)]
+enum PayloadRval {
+    Unit,
+    Tuple(Vec<Rval>),
+    Struct(HashMap<String, Rval>),
+}
+
+struct LowerEnv<'a> {
+    overflow: FuncRef,
+    div0: FuncRef,
+    funcs: &'a HashMap<String, FuncRef>,
+    enums: &'a HashMap<String, EnumLayout>,
+}
+
+fn emit_object(fns: &[&Function], enums: &HashMap<String, EnumLayout>) -> Result<Vec<u8>, String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("is_pic", "false")
@@ -410,6 +579,12 @@ fn emit_object(fns: &[&Function]) -> Result<Vec<u8>, String> {
             let r = module.declare_func_in_func(*gid, &mut ctx.func);
             funcs.insert(g.name.clone(), r);
         }
+        let env = LowerEnv {
+            overflow: overflow_ref,
+            div0: div0_ref,
+            funcs: &funcs,
+            enums,
+        };
         {
             let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
             let block = bcx.create_block();
@@ -422,7 +597,7 @@ fn emit_object(fns: &[&Function]) -> Result<Vec<u8>, String> {
                 bcx.def_var(var, params[i]);
                 vars.insert(p.name.clone(), Local::I32(var));
             }
-            if !lower_stmts(&mut bcx, &f.body, &mut vars, overflow_ref, div0_ref, &funcs) {
+            if !lower_stmts(&mut bcx, &f.body, &mut vars, &env) {
                 bcx.ins().trap(TrapCode::unwrap_user(1));
             }
             bcx.seal_all_blocks();
@@ -536,7 +711,35 @@ fn define_abort_fn(
     Ok(())
 }
 
-/// Returns true if the current block is terminated (every path returned).
+fn zero_slot(bcx: &mut FunctionBuilder, slot: &SlotLayout) -> Rval {
+    match slot {
+        SlotLayout::I32 => Rval::I32(bcx.ins().iconst(types::I32, 0)),
+        SlotLayout::Struct(fields) => {
+            let mut map = HashMap::new();
+            for f in fields {
+                map.insert(f.clone(), bcx.ins().iconst(types::I32, 0));
+            }
+            Rval::Struct(map)
+        }
+    }
+}
+
+fn zero_payload(bcx: &mut FunctionBuilder, payload: &PayloadLayout) -> PayloadRval {
+    match payload {
+        PayloadLayout::Unit => PayloadRval::Unit,
+        PayloadLayout::Tuple(slots) => {
+            PayloadRval::Tuple(slots.iter().map(|s| zero_slot(bcx, s)).collect())
+        }
+        PayloadLayout::Struct(fields) => {
+            let mut map = HashMap::new();
+            for (name, slot) in fields {
+                map.insert(name.clone(), zero_slot(bcx, slot));
+            }
+            PayloadRval::Struct(map)
+        }
+    }
+}
+
 fn bind_rval(bcx: &mut FunctionBuilder, rval: Rval) -> Local {
     match rval {
         Rval::I32(v) => {
@@ -553,6 +756,31 @@ fn bind_rval(bcx: &mut FunctionBuilder, rval: Rval) -> Local {
             }
             Local::Struct(bound)
         }
+        Rval::Enum(e) => {
+            let tag = bcx.declare_var(types::I32);
+            bcx.def_var(tag, e.tag);
+            let mut payloads = HashMap::new();
+            for (name, p) in e.payloads {
+                payloads.insert(name, bind_payload(bcx, p));
+            }
+            Local::Enum(EnumLocal { tag, payloads })
+        }
+    }
+}
+
+fn bind_payload(bcx: &mut FunctionBuilder, payload: PayloadRval) -> PayloadLocal {
+    match payload {
+        PayloadRval::Unit => PayloadLocal::Unit,
+        PayloadRval::Tuple(slots) => {
+            PayloadLocal::Tuple(slots.into_iter().map(|s| bind_rval(bcx, s)).collect())
+        }
+        PayloadRval::Struct(fields) => {
+            let mut map = HashMap::new();
+            for (name, v) in fields {
+                map.insert(name, bind_rval(bcx, v));
+            }
+            PayloadLocal::Struct(map)
+        }
     }
 }
 
@@ -565,17 +793,80 @@ fn assign_local(bcx: &mut FunctionBuilder, local: &Local, rval: Rval) {
                 bcx.def_var(var, v);
             }
         }
+        (Local::Enum(dst), Rval::Enum(src)) => {
+            bcx.def_var(dst.tag, src.tag);
+            for (name, p) in src.payloads {
+                let slot = dst.payloads.get(&name).expect("enum variant");
+                assign_payload(bcx, slot, p);
+            }
+        }
         _ => unreachable!("checker matches assign types"),
     }
 }
 
+fn assign_payload(bcx: &mut FunctionBuilder, local: &PayloadLocal, rval: PayloadRval) {
+    match (local, rval) {
+        (PayloadLocal::Unit, PayloadRval::Unit) => {}
+        (PayloadLocal::Tuple(dst), PayloadRval::Tuple(src)) => {
+            for (d, s) in dst.iter().zip(src) {
+                assign_local(bcx, d, s);
+            }
+        }
+        (PayloadLocal::Struct(dst), PayloadRval::Struct(src)) => {
+            for (name, v) in src {
+                let slot = dst.get(&name).expect("payload field");
+                assign_local(bcx, slot, v);
+            }
+        }
+        _ => unreachable!("checker matches payload assign"),
+    }
+}
+
+fn local_to_rval(bcx: &mut FunctionBuilder, local: &Local) -> Rval {
+    match local {
+        Local::I32(var) => Rval::I32(bcx.use_var(*var)),
+        Local::Struct(fields) => {
+            let mut vals = HashMap::new();
+            for (k, var) in fields {
+                vals.insert(k.clone(), bcx.use_var(*var));
+            }
+            Rval::Struct(vals)
+        }
+        Local::Enum(e) => {
+            let mut payloads = HashMap::new();
+            for (name, p) in &e.payloads {
+                payloads.insert(name.clone(), payload_to_rval(bcx, p));
+            }
+            Rval::Enum(EnumRval {
+                tag: bcx.use_var(e.tag),
+                payloads,
+            })
+        }
+    }
+}
+
+fn payload_to_rval(bcx: &mut FunctionBuilder, payload: &PayloadLocal) -> PayloadRval {
+    match payload {
+        PayloadLocal::Unit => PayloadRval::Unit,
+        PayloadLocal::Tuple(slots) => {
+            PayloadRval::Tuple(slots.iter().map(|s| local_to_rval(bcx, s)).collect())
+        }
+        PayloadLocal::Struct(fields) => {
+            let mut map = HashMap::new();
+            for (name, v) in fields {
+                map.insert(name.clone(), local_to_rval(bcx, v));
+            }
+            PayloadRval::Struct(map)
+        }
+    }
+}
+
+/// Returns true if the current block is terminated (every path returned).
 fn lower_stmts(
     bcx: &mut FunctionBuilder,
     stmts: &[Stmt],
     vars: &mut HashMap<String, Local>,
-    overflow: FuncRef,
-    div0: FuncRef,
-    funcs: &HashMap<String, FuncRef>,
+    env: &LowerEnv,
 ) -> bool {
     let mut introduced: Vec<String> = Vec::new();
     let mut terminated = false;
@@ -585,22 +876,25 @@ fn lower_stmts(
         }
         match stmt {
             Stmt::Let { name, value, .. } => {
-                let rval = lower_rval(bcx, value, vars, overflow, div0, funcs);
+                let rval = lower_rval(bcx, value, vars, env);
                 let local = bind_rval(bcx, rval);
                 vars.insert(name.clone(), local);
                 introduced.push(name.clone());
             }
             Stmt::Assign { target, value, .. } => match &target.kind {
                 ExprKind::Name(name) => {
-                    let rval = lower_rval(bcx, value, vars, overflow, div0, funcs);
-                    let local = vars.get(name).cloned().expect("checker binds assigned locals");
+                    let rval = lower_rval(bcx, value, vars, env);
+                    let local = vars
+                        .get(name)
+                        .cloned()
+                        .expect("checker binds assigned locals");
                     assign_local(bcx, &local, rval);
                 }
                 ExprKind::Field { base, field, .. } => {
                     let ExprKind::Name(name) = &base.kind else {
                         unreachable!("subset check requires field assign on a local");
                     };
-                    let v = lower_i32(bcx, value, vars, overflow, div0, funcs);
+                    let v = lower_i32(bcx, value, vars, env);
                     let Local::Struct(fields) = vars.get(name).expect("struct local") else {
                         unreachable!("checker: field assign on struct");
                     };
@@ -610,7 +904,7 @@ fn lower_stmts(
                 _ => unreachable!("subset check rejects other assignment targets"),
             },
             Stmt::Return { value, .. } => {
-                let v = lower_i32(bcx, value, vars, overflow, div0, funcs);
+                let v = lower_i32(bcx, value, vars, env);
                 bcx.ins().return_(&[v]);
                 terminated = true;
             }
@@ -620,10 +914,10 @@ fn lower_stmts(
                 else_body,
                 ..
             } => {
-                terminated = lower_if(bcx, cond, then_body, else_body.as_deref(), vars, overflow, div0, funcs);
+                terminated = lower_if(bcx, cond, then_body, else_body.as_deref(), vars, env);
             }
             Stmt::While { cond, body, .. } => {
-                lower_while(bcx, cond, body, vars, overflow, div0, funcs);
+                lower_while(bcx, cond, body, vars, env);
             }
             _ => unreachable!("subset check rejects other statements"),
         }
@@ -645,18 +939,16 @@ fn lower_if(
     then_body: &[Stmt],
     else_body: Option<&[Stmt]>,
     vars: &mut HashMap<String, Local>,
-    overflow: FuncRef,
-    div0: FuncRef,
-    funcs: &HashMap<String, FuncRef>,
+    env: &LowerEnv,
 ) -> bool {
-    let c = lower_i32(bcx, cond, vars, overflow, div0, funcs);
+    let c = lower_i32(bcx, cond, vars, env);
     let flag = is_nonzero(bcx, c);
     let then_b = bcx.create_block();
     let else_b = bcx.create_block();
     bcx.ins().brif(flag, then_b, &[], else_b, &[]);
 
     bcx.switch_to_block(then_b);
-    let then_term = lower_stmts(bcx, then_body, vars, overflow, div0, funcs);
+    let then_term = lower_stmts(bcx, then_body, vars, env);
     let mut merge = None;
     if !then_term {
         let m = bcx.create_block();
@@ -666,7 +958,7 @@ fn lower_if(
 
     bcx.switch_to_block(else_b);
     let else_term = match else_body {
-        Some(body) => lower_stmts(bcx, body, vars, overflow, div0, funcs),
+        Some(body) => lower_stmts(bcx, body, vars, env),
         None => false,
     };
     if !else_term {
@@ -694,20 +986,18 @@ fn lower_while(
     cond: &Expr,
     body: &[Stmt],
     vars: &mut HashMap<String, Local>,
-    overflow: FuncRef,
-    div0: FuncRef,
-    funcs: &HashMap<String, FuncRef>,
+    env: &LowerEnv,
 ) {
     let header = bcx.create_block();
     let body_b = bcx.create_block();
     let exit = bcx.create_block();
     bcx.ins().jump(header, &[]);
     bcx.switch_to_block(header);
-    let c = lower_i32(bcx, cond, vars, overflow, div0, funcs);
+    let c = lower_i32(bcx, cond, vars, env);
     let flag = is_nonzero(bcx, c);
     bcx.ins().brif(flag, body_b, &[], exit, &[]);
     bcx.switch_to_block(body_b);
-    let body_term = lower_stmts(bcx, body, vars, overflow, div0, funcs);
+    let body_term = lower_stmts(bcx, body, vars, env);
     if !body_term {
         bcx.ins().jump(header, &[]);
     }
@@ -718,13 +1008,11 @@ fn lower_i32(
     bcx: &mut FunctionBuilder,
     expr: &Expr,
     vars: &HashMap<String, Local>,
-    overflow: FuncRef,
-    div0: FuncRef,
-    funcs: &HashMap<String, FuncRef>,
+    env: &LowerEnv,
 ) -> Value {
-    match lower_rval(bcx, expr, vars, overflow, div0, funcs) {
+    match lower_rval(bcx, expr, vars, env) {
         Rval::I32(v) => v,
-        Rval::Struct(_) => unreachable!("checker: expected i32"),
+        Rval::Struct(_) | Rval::Enum(_) => unreachable!("checker: expected i32"),
     }
 }
 
@@ -732,58 +1020,47 @@ fn lower_rval(
     bcx: &mut FunctionBuilder,
     expr: &Expr,
     vars: &HashMap<String, Local>,
-    overflow: FuncRef,
-    div0: FuncRef,
-    funcs: &HashMap<String, FuncRef>,
+    env: &LowerEnv,
 ) -> Rval {
     match &expr.kind {
         ExprKind::Int(n) => Rval::I32(bcx.ins().iconst(types::I32, i64::from(*n))),
-        ExprKind::Name(name) => match vars.get(name).expect("checker binds names") {
-            Local::I32(var) => Rval::I32(bcx.use_var(*var)),
-            Local::Struct(fields) => {
-                let mut vals = HashMap::new();
-                for (k, var) in fields {
-                    vals.insert(k.clone(), bcx.use_var(*var));
-                }
-                Rval::Struct(vals)
-            }
-        },
+        ExprKind::Name(name) => local_to_rval(bcx, vars.get(name).expect("checker binds names")),
         ExprKind::UnaryNeg(inner) => {
-            let v = lower_i32(bcx, inner, vars, overflow, div0, funcs);
+            let v = lower_i32(bcx, inner, vars, env);
             let min = bcx.ins().iconst(types::I32, i64::from(i32::MIN));
             let is_min = bcx.ins().icmp(IntCC::Equal, v, min);
-            abort_if(bcx, is_min, overflow);
+            abort_if(bcx, is_min, env.overflow);
             Rval::I32(bcx.ins().ineg(v))
         }
         ExprKind::Binary { op, left, right } => {
-            let l = lower_i32(bcx, left, vars, overflow, div0, funcs);
-            let r = lower_i32(bcx, right, vars, overflow, div0, funcs);
+            let l = lower_i32(bcx, left, vars, env);
+            let r = lower_i32(bcx, right, vars, env);
             let v = match op {
                 BinOp::Add => {
                     let (sum, of) = bcx.ins().sadd_overflow(l, r);
-                    abort_if(bcx, of, overflow);
+                    abort_if(bcx, of, env.overflow);
                     sum
                 }
                 BinOp::Sub => {
                     let (diff, of) = bcx.ins().ssub_overflow(l, r);
-                    abort_if(bcx, of, overflow);
+                    abort_if(bcx, of, env.overflow);
                     diff
                 }
                 BinOp::Mul => {
                     let (prod, of) = bcx.ins().smul_overflow(l, r);
-                    abort_if(bcx, of, overflow);
+                    abort_if(bcx, of, env.overflow);
                     prod
                 }
                 BinOp::Div => {
                     let zero = bcx.ins().iconst(types::I32, 0);
                     let is_zero = bcx.ins().icmp(IntCC::Equal, r, zero);
-                    abort_if(bcx, is_zero, div0);
+                    abort_if(bcx, is_zero, env.div0);
                     let min = bcx.ins().iconst(types::I32, i64::from(i32::MIN));
                     let neg1 = bcx.ins().iconst(types::I32, -1);
                     let is_min = bcx.ins().icmp(IntCC::Equal, l, min);
                     let is_neg1 = bcx.ins().icmp(IntCC::Equal, r, neg1);
                     let ov = bcx.ins().band(is_min, is_neg1);
-                    abort_if(bcx, ov, overflow);
+                    abort_if(bcx, ov, env.overflow);
                     bcx.ins().sdiv(l, r)
                 }
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -804,16 +1081,16 @@ fn lower_rval(
         }
         ExprKind::Call { path, args, .. } => {
             let name = path.segments.last().expect("call path");
-            let callee = *funcs.get(name).expect("checker binds callees");
+            let callee = *env.funcs.get(name).expect("checker binds callees");
             let argv: Vec<Value> = args
                 .iter()
-                .map(|a| lower_i32(bcx, a, vars, overflow, div0, funcs))
+                .map(|a| lower_i32(bcx, a, vars, env))
                 .collect();
             let inst = bcx.ins().call(callee, &argv);
             Rval::I32(bcx.inst_results(inst)[0])
         }
         ExprKind::Field { base, field, .. } => {
-            let Rval::Struct(fields) = lower_rval(bcx, base, vars, overflow, div0, funcs) else {
+            let Rval::Struct(fields) = lower_rval(bcx, base, vars, env) else {
                 unreachable!("checker: field read on struct");
             };
             Rval::I32(*fields.get(field).expect("struct field"))
@@ -821,14 +1098,185 @@ fn lower_rval(
         ExprKind::StructLit { fields, .. } => {
             let mut map = HashMap::new();
             for f in fields {
-                map.insert(
-                    f.name.clone(),
-                    lower_i32(bcx, &f.value, vars, overflow, div0, funcs),
-                );
+                map.insert(f.name.clone(), lower_i32(bcx, &f.value, vars, env));
             }
             Rval::Struct(map)
         }
+        ExprKind::Variant {
+            path,
+            discr,
+            args,
+            fields,
+        } => lower_variant(bcx, path.segments[0].as_str(), *discr, args, fields, vars, env),
+        ExprKind::Match { scrutinee, arms } => {
+            Rval::I32(lower_match(bcx, scrutinee, arms, vars, env))
+        }
         _ => unreachable!("subset check rejects other expressions"),
+    }
+}
+
+fn lower_variant(
+    bcx: &mut FunctionBuilder,
+    enum_name: &str,
+    discr: Option<i32>,
+    args: &[Expr],
+    fields: &[crate::ast::FieldInit],
+    vars: &HashMap<String, Local>,
+    env: &LowerEnv,
+) -> Rval {
+    let layout = env.enums.get(enum_name).expect("checker binds enums");
+    let d = discr.expect("checker fills discriminant");
+    let active = layout
+        .variants
+        .iter()
+        .find(|v| v.discr == d)
+        .expect("variant discr");
+    let mut payloads = HashMap::new();
+    for v in &layout.variants {
+        if v.name == active.name {
+            payloads.insert(v.name.clone(), lower_active_payload(bcx, v, args, fields, vars, env));
+        } else {
+            payloads.insert(v.name.clone(), zero_payload(bcx, &v.payload));
+        }
+    }
+    Rval::Enum(EnumRval {
+        tag: bcx.ins().iconst(types::I32, i64::from(d)),
+        payloads,
+    })
+}
+
+fn lower_active_payload(
+    bcx: &mut FunctionBuilder,
+    variant: &VariantLayout,
+    args: &[Expr],
+    fields: &[crate::ast::FieldInit],
+    vars: &HashMap<String, Local>,
+    env: &LowerEnv,
+) -> PayloadRval {
+    match &variant.payload {
+        PayloadLayout::Unit => PayloadRval::Unit,
+        PayloadLayout::Tuple(_) => {
+            PayloadRval::Tuple(args.iter().map(|a| lower_rval(bcx, a, vars, env)).collect())
+        }
+        PayloadLayout::Struct(_) => {
+            let mut map = HashMap::new();
+            for f in fields {
+                map.insert(f.name.clone(), lower_rval(bcx, &f.value, vars, env));
+            }
+            PayloadRval::Struct(map)
+        }
+    }
+}
+
+fn lower_match(
+    bcx: &mut FunctionBuilder,
+    scrutinee: &Expr,
+    arms: &[MatchArm],
+    vars: &HashMap<String, Local>,
+    env: &LowerEnv,
+) -> Value {
+    let scrut = lower_rval(bcx, scrutinee, vars, env);
+    let tmp = bind_rval(bcx, scrut);
+    let Local::Enum(en) = tmp else {
+        unreachable!("checker: match on enum");
+    };
+    let result = bcx.declare_var(types::I32);
+    let join = bcx.create_block();
+
+    for (i, arm) in arms.iter().enumerate() {
+        let is_last = i + 1 == arms.len();
+        match &arm.pat {
+            Pat::Wild { .. } => {
+                let v = lower_arm_body(bcx, arm, &en, vars, env);
+                bcx.def_var(result, v);
+                bcx.ins().jump(join, &[]);
+                break;
+            }
+            Pat::Variant { path, .. } => {
+                let vname = path.segments.last().expect("variant name");
+                let enum_name = match &scrutinee.ty {
+                    Some(Ty::Enum { path: p, .. }) if p.len() == 1 => p[0].as_str(),
+                    _ => path.segments.first().map(String::as_str).unwrap_or(""),
+                };
+                let discr = env
+                    .enums
+                    .get(enum_name)
+                    .expect("enum layout")
+                    .variants
+                    .iter()
+                    .find(|v| v.name == *vname)
+                    .map(|v| v.discr)
+                    .expect("variant layout");
+                if is_last {
+                    let v = lower_arm_body(bcx, arm, &en, vars, env);
+                    bcx.def_var(result, v);
+                    bcx.ins().jump(join, &[]);
+                } else {
+                    let taken = bcx.create_block();
+                    let skip = bcx.create_block();
+                    let tag = bcx.use_var(en.tag);
+                    let want = bcx.ins().iconst(types::I32, i64::from(discr));
+                    let eq = bcx.ins().icmp(IntCC::Equal, tag, want);
+                    bcx.ins().brif(eq, taken, &[], skip, &[]);
+                    bcx.switch_to_block(taken);
+                    let v = lower_arm_body(bcx, arm, &en, vars, env);
+                    bcx.def_var(result, v);
+                    bcx.ins().jump(join, &[]);
+                    bcx.switch_to_block(skip);
+                }
+            }
+        }
+    }
+
+    bcx.switch_to_block(join);
+    bcx.use_var(result)
+}
+
+fn lower_arm_body(
+    bcx: &mut FunctionBuilder,
+    arm: &MatchArm,
+    en: &EnumLocal,
+    vars: &HashMap<String, Local>,
+    env: &LowerEnv,
+) -> Value {
+    let mut arm_vars = vars.clone();
+    bind_pat(bcx, &arm.pat, en, &mut arm_vars);
+    lower_i32(bcx, &arm.body, &arm_vars, env)
+}
+
+fn bind_pat(
+    bcx: &mut FunctionBuilder,
+    pat: &Pat,
+    en: &EnumLocal,
+    vars: &mut HashMap<String, Local>,
+) {
+    let Pat::Variant { path, form, binds } = pat else {
+        return;
+    };
+    let vname = path.segments.last().expect("variant name");
+    let payload = en.payloads.get(vname).expect("payload slots");
+    match (form, payload) {
+        (PatForm::Unit, PayloadLocal::Unit) => {}
+        (PatForm::Tuple, PayloadLocal::Tuple(slots)) => {
+            for (i, b) in binds.iter().enumerate() {
+                if b.name == "_" {
+                    continue;
+                }
+                let rval = local_to_rval(bcx, &slots[i]);
+                vars.insert(b.name.clone(), bind_rval(bcx, rval));
+            }
+        }
+        (PatForm::Struct, PayloadLocal::Struct(fields)) => {
+            for b in binds {
+                if b.name == "_" {
+                    continue;
+                }
+                let field = b.field.as_ref().expect("struct bind field");
+                let rval = local_to_rval(bcx, fields.get(field).expect("payload field"));
+                vars.insert(b.name.clone(), bind_rval(bcx, rval));
+            }
+        }
+        _ => unreachable!("checker matches payload form"),
     }
 }
 
