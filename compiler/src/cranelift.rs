@@ -1,17 +1,17 @@
 //! Optional Cranelift object backend. Incomplete. C remains the default.
 //!
 //! Supported subset (after a successful check):
-//! - crate-root `fn name(i32...) -> i32` (no generics, contracts, `extern "C"`,
-//!   modules, traits, or impls)
-//! - crate-root `struct` with `i32` fields only
-//! - crate-root `enum` with unit variants and payloads of `i32` or those structs
+//! - crate-root and `mod name;` / `mod name { }` functions `fn name(i32...) -> i32`
+//!   (no generics, contracts, `extern "C"`, traits, or impls)
+//! - `struct` with `i32` fields only
+//! - `enum` with unit variants and payloads of `i32` or those structs
 //! - body: `let` / `let mut` of `i32`, those structs, or those enums; assignment
 //!   to an `i32` local or an `i32` field of `let mut`; `return`; `if` / `else`;
 //!   `while`
 //! - `<expr>`: decimal `i32` literals, local/parameter names, unary `-`,
 //!   binary `+` `-` `*` `/`, comparisons, struct literals, field reads,
 //!   enum variant construction, `match` that binds payloads and yields `i32`,
-//!   calls to those crate-root functions
+//!   calls to those functions (`name` or `mod::name`)
 //!
 //! `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
 //! Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
@@ -35,6 +35,23 @@ use crate::ast::{
     BinOp, EnumDef, Expr, ExprKind, Function, Item, MatchArm, Pat, PatForm, Program, Stmt,
     TypeKind, Ty, VariantPayload,
 };
+
+struct CollectedFn<'a> {
+    func: &'a Function,
+    qual: Vec<String>,
+}
+
+fn fn_key(qual: &[String]) -> String {
+    qual.join("::")
+}
+
+fn symbol_name(qual: &[String]) -> String {
+    if qual.len() == 1 && qual[0] == "main" {
+        "main".to_string()
+    } else {
+        qual.join("_")
+    }
+}
 use crate::diag::CompileError;
 use crate::span::Span;
 use std::path::Path;
@@ -82,15 +99,7 @@ fn collect_fns<'a>(
     program: &'a Program,
     file: &str,
     src: &str,
-) -> Result<(Vec<&'a Function>, HashMap<String, EnumLayout>), CompileError> {
-    if !program.loaded_mods.is_empty() {
-        return Err(unsupported(
-            file,
-            src,
-            Span { start: 0, end: 0 },
-            "modules",
-        ));
-    }
+) -> Result<(Vec<CollectedFn<'a>>, HashMap<String, EnumLayout>), CompileError> {
     if !program.mono_fns.is_empty() {
         let f = &program.mono_fns[0].func;
         return Err(unsupported(file, src, f.span, "generic functions"));
@@ -109,11 +118,44 @@ fn collect_fns<'a>(
     }
 
     let mut structs: HashMap<String, Vec<String>> = HashMap::new();
-    let mut enum_defs: Vec<&EnumDef> = Vec::new();
-    let mut fns: Vec<&'a Function> = Vec::new();
-    for item in &program.items {
+    let mut enum_defs: Vec<(String, &'a EnumDef)> = Vec::new();
+    let mut fns: Vec<CollectedFn<'a>> = Vec::new();
+    collect_items(
+        &program.items,
+        &[],
+        file,
+        src,
+        &mut structs,
+        &mut enum_defs,
+        &mut fns,
+    )?;
+    let mut enums: HashMap<String, EnumLayout> = HashMap::new();
+    for (key, e) in enum_defs {
+        enums.insert(key, enum_layout(file, src, e, &structs)?);
+    }
+    let fn_names: HashSet<String> = fns.iter().map(|f| fn_key(&f.qual)).collect();
+    for f in &fns {
+        check_fn(file, src, f.func, &structs, &enums, &fn_names)?;
+    }
+    Ok((fns, enums))
+}
+
+fn collect_items<'a>(
+    items: &'a [Item],
+    prefix: &[String],
+    file: &str,
+    src: &str,
+    structs: &mut HashMap<String, Vec<String>>,
+    enum_defs: &mut Vec<(String, &'a EnumDef)>,
+    fns: &mut Vec<CollectedFn<'a>>,
+) -> Result<(), CompileError> {
+    for item in items {
         match item {
-            Item::Fn(f) => fns.push(f),
+            Item::Fn(f) => {
+                let mut qual = prefix.to_vec();
+                qual.push(f.name.clone());
+                fns.push(CollectedFn { func: f, qual });
+            }
             Item::Struct(s) => {
                 if !s.type_params.is_empty() {
                     return Err(unsupported(file, src, s.span, "generic structs"));
@@ -130,11 +172,19 @@ fn collect_fns<'a>(
                     }
                     fields.push(f.name.clone());
                 }
-                structs.insert(s.name.clone(), fields);
+                let mut key = prefix.to_vec();
+                key.push(s.name.clone());
+                structs.insert(fn_key(&key), fields);
             }
-            Item::Enum(e) => enum_defs.push(e),
+            Item::Enum(e) => {
+                let mut key = prefix.to_vec();
+                key.push(e.name.clone());
+                enum_defs.push((fn_key(&key), e));
+            }
             Item::Mod(m) => {
-                return Err(unsupported(file, src, m.span, "modules"));
+                let mut child = prefix.to_vec();
+                child.push(m.name.clone());
+                collect_items(&m.items, &child, file, src, structs, enum_defs, fns)?;
             }
             Item::Trait(t) => {
                 return Err(unsupported(file, src, t.span, "traits"));
@@ -144,15 +194,7 @@ fn collect_fns<'a>(
             }
         }
     }
-    let mut enums: HashMap<String, EnumLayout> = HashMap::new();
-    for e in enum_defs {
-        enums.insert(e.name.clone(), enum_layout(file, src, e, &structs)?);
-    }
-    let fn_names: HashSet<String> = fns.iter().map(|f| f.name.clone()).collect();
-    for f in &fns {
-        check_fn(file, src, f, &structs, &enums, &fn_names)?;
-    }
-    Ok((fns, enums))
+    Ok(())
 }
 
 fn enum_layout(
@@ -198,8 +240,8 @@ fn slot_layout(
     if is_i32(ty) {
         return Ok(SlotLayout::I32);
     }
-    if let Some(name) = struct_ty_name(ty) {
-        if let Some(fields) = structs.get(name) {
+    if let Some(name) = type_key(ty) {
+        if let Some(fields) = structs.get(&name) {
             return Ok(SlotLayout::Struct(fields.clone()));
         }
     }
@@ -215,29 +257,23 @@ fn is_i32(ty: &crate::ast::TypeRef) -> bool {
     matches!(ty.kind, TypeKind::I32) || matches!(ty.resolved.as_ref(), Some(Ty::I32))
 }
 
-fn struct_ty_name(ty: &crate::ast::TypeRef) -> Option<&str> {
+fn type_key(ty: &crate::ast::TypeRef) -> Option<String> {
     match &ty.resolved {
-        Some(Ty::Struct(p)) if p.len() == 1 => Some(p[0].as_str()),
+        Some(Ty::Struct(p)) => Some(fn_key(p)),
+        Some(Ty::Enum { path, .. }) => Some(fn_key(path)),
         _ => match &ty.kind {
-            TypeKind::Named(p) if p.segments.len() == 1 => Some(p.segments[0].as_str()),
+            TypeKind::Named(p) => Some(p.segments.join("::")),
             _ => None,
         },
     }
 }
 
 fn is_struct_ty(ty: &crate::ast::TypeRef, layouts: &HashMap<String, Vec<String>>) -> bool {
-    struct_ty_name(ty).is_some_and(|n| layouts.contains_key(n))
+    type_key(ty).is_some_and(|n| layouts.contains_key(&n))
 }
 
 fn is_enum_ty(ty: &crate::ast::TypeRef, enums: &HashMap<String, EnumLayout>) -> bool {
-    let name = match &ty.resolved {
-        Some(Ty::Enum { path, .. }) if path.len() == 1 => Some(path[0].as_str()),
-        _ => match &ty.kind {
-            TypeKind::Named(p) if p.segments.len() == 1 => Some(p.segments[0].as_str()),
-            _ => None,
-        },
-    };
-    name.is_some_and(|n| enums.contains_key(n))
+    type_key(ty).is_some_and(|n| enums.contains_key(&n))
 }
 
 fn check_fn(
@@ -390,6 +426,7 @@ fn check_expr(
         ExprKind::Call {
             path,
             args,
+            qual,
             extern_c,
             type_args,
             ..
@@ -400,10 +437,11 @@ fn check_expr(
             if !type_args.is_empty() {
                 return Err(unsupported(file, src, expr.span, "generic function calls"));
             }
-            if path.segments.len() != 1 {
-                return Err(unsupported(file, src, expr.span, "qualified calls"));
-            }
-            if !fn_names.contains(&path.segments[0]) {
+            let key = match qual {
+                Some(q) => fn_key(q),
+                None => path.segments.join("::"),
+            };
+            if !fn_names.contains(&key) {
                 return Err(unsupported(file, src, expr.span, "this call"));
             }
             for a in args {
@@ -537,7 +575,7 @@ struct LowerEnv<'a> {
     enums: &'a HashMap<String, EnumLayout>,
 }
 
-fn emit_object(fns: &[&Function], enums: &HashMap<String, EnumLayout>) -> Result<Vec<u8>, String> {
+fn emit_object(fns: &[CollectedFn], enums: &HashMap<String, EnumLayout>) -> Result<Vec<u8>, String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("is_pic", "false")
@@ -557,13 +595,14 @@ fn emit_object(fns: &[&Function], enums: &HashMap<String, EnumLayout>) -> Result
     let mut declared: Vec<(FuncId, cranelift_codegen::ir::Signature)> = Vec::new();
     for f in fns {
         let mut sig = module.make_signature();
-        for _ in &f.params {
+        for _ in &f.func.params {
             sig.params.push(AbiParam::new(types::I32));
         }
         sig.returns.push(AbiParam::new(types::I32));
+        let sym = symbol_name(&f.qual);
         let id = module
-            .declare_function(&f.name, Linkage::Export, &sig)
-            .map_err(|e| format!("declare {}: {e}", f.name))?;
+            .declare_function(&sym, Linkage::Export, &sig)
+            .map_err(|e| format!("declare {sym}: {e}"))?;
         declared.push((id, sig));
     }
 
@@ -577,7 +616,7 @@ fn emit_object(fns: &[&Function], enums: &HashMap<String, EnumLayout>) -> Result
         let mut funcs: HashMap<String, FuncRef> = HashMap::new();
         for (g, (gid, _)) in fns.iter().zip(declared.iter()) {
             let r = module.declare_func_in_func(*gid, &mut ctx.func);
-            funcs.insert(g.name.clone(), r);
+            funcs.insert(fn_key(&g.qual), r);
         }
         let env = LowerEnv {
             overflow: overflow_ref,
@@ -592,12 +631,12 @@ fn emit_object(fns: &[&Function], enums: &HashMap<String, EnumLayout>) -> Result
             bcx.append_block_params_for_function_params(block);
             let mut vars: HashMap<String, Local> = HashMap::new();
             let params = bcx.block_params(block).to_vec();
-            for (i, p) in f.params.iter().enumerate() {
+            for (i, p) in f.func.params.iter().enumerate() {
                 let var = bcx.declare_var(types::I32);
                 bcx.def_var(var, params[i]);
                 vars.insert(p.name.clone(), Local::I32(var));
             }
-            if !lower_stmts(&mut bcx, &f.body, &mut vars, &env) {
+            if !lower_stmts(&mut bcx, &f.func.body, &mut vars, &env) {
                 bcx.ins().trap(TrapCode::unwrap_user(1));
             }
             bcx.seal_all_blocks();
@@ -605,7 +644,7 @@ fn emit_object(fns: &[&Function], enums: &HashMap<String, EnumLayout>) -> Result
         }
         module
             .define_function(*id, &mut ctx)
-            .map_err(|e| format!("define {}: {e}", f.name))?;
+            .map_err(|e| format!("define {}: {e}", fn_key(&f.qual)))?;
         module.clear_context(&mut ctx);
     }
 
@@ -1079,9 +1118,12 @@ fn lower_rval(
             };
             Rval::I32(v)
         }
-        ExprKind::Call { path, args, .. } => {
-            let name = path.segments.last().expect("call path");
-            let callee = *env.funcs.get(name).expect("checker binds callees");
+        ExprKind::Call { path, args, qual, .. } => {
+            let key = match qual {
+                Some(q) => fn_key(q),
+                None => path.segments.join("::"),
+            };
+            let callee = *env.funcs.get(&key).expect("checker binds callees");
             let argv: Vec<Value> = args
                 .iter()
                 .map(|a| lower_i32(bcx, a, vars, env))
@@ -1107,7 +1149,10 @@ fn lower_rval(
             discr,
             args,
             fields,
-        } => lower_variant(bcx, path.segments[0].as_str(), *discr, args, fields, vars, env),
+        } => {
+            let enum_key = path.segments[..path.segments.len() - 1].join("::");
+            lower_variant(bcx, &enum_key, *discr, args, fields, vars, env)
+        }
         ExprKind::Match { scrutinee, arms } => {
             Rval::I32(lower_match(bcx, scrutinee, arms, vars, env))
         }
@@ -1195,12 +1240,12 @@ fn lower_match(
             Pat::Variant { path, .. } => {
                 let vname = path.segments.last().expect("variant name");
                 let enum_name = match &scrutinee.ty {
-                    Some(Ty::Enum { path: p, .. }) if p.len() == 1 => p[0].as_str(),
-                    _ => path.segments.first().map(String::as_str).unwrap_or(""),
+                    Some(Ty::Enum { path: p, .. }) => fn_key(p),
+                    _ => path.segments[..path.segments.len().saturating_sub(1)].join("::"),
                 };
                 let discr = env
                     .enums
-                    .get(enum_name)
+                    .get(&enum_name)
                     .expect("enum layout")
                     .variants
                     .iter()
