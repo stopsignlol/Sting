@@ -878,6 +878,26 @@ static int32_t http_get_byte(char const *host, int32_t port, char const *path, i
     return (int32_t)(unsigned char)body[index];
 }
 
+static int32_t http_post_byte(
+    char const *host,
+    int32_t port,
+    char const *path,
+    char const *req_body,
+    int32_t index
+) {
+    char resp[2048];
+    int status;
+    char *body;
+    int body_len;
+    sting_http_exchange(host, port, path, "POST", req_body, resp, (int)sizeof(resp), &status, &body, &body_len);
+    (void)status;
+    if (index < 0 || index >= body_len) {
+        fprintf(stderr, "error: http body index out of range\n");
+        exit(1);
+    }
+    return (int32_t)(unsigned char)body[index];
+}
+
 static DWORD WINAPI sting_thread_proc(LPVOID p) {
     return (DWORD)(uintptr_t)p;
 }
@@ -1426,6 +1446,7 @@ mod tests {
         assert!(c.contains("http_get("), "{c}");
         assert!(c.contains("http_get_byte("), "{c}");
         assert!(c.contains("http_post("), "{c}");
+        assert!(c.contains("http_post_byte("), "{c}");
         assert!(c.contains("GET %s HTTP/1.1"), "{c}");
         assert!(c.contains("POST %s HTTP/1.1"), "{c}");
         assert!(c.contains("Content-Length: %u"), "{c}");

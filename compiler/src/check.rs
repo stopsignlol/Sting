@@ -287,7 +287,7 @@ fn claim_name(
 
 fn register_builtins(tables: &mut Tables) {
     let span = Span::point(0);
-    let builtins: [(&str, Vec<Ty>, Vec<String>); 7] = [
+    let builtins: [(&str, Vec<Ty>, Vec<String>); 8] = [
         (
             "file_byte",
             vec![Ty::Str, Ty::I32],
@@ -317,6 +317,17 @@ fn register_builtins(tables: &mut Tables) {
             "http_post",
             vec![Ty::Str, Ty::I32, Ty::Str, Ty::Str],
             vec!["host".into(), "port".into(), "path".into(), "body".into()],
+        ),
+        (
+            "http_post_byte",
+            vec![Ty::Str, Ty::I32, Ty::Str, Ty::Str, Ty::I32],
+            vec![
+                "host".into(),
+                "port".into(),
+                "path".into(),
+                "body".into(),
+                "index".into(),
+            ],
         ),
         ("thread_val", vec![Ty::I32], vec!["n".into()]),
     ];
@@ -4062,6 +4073,10 @@ mod tests {
             .unwrap();
         check_src("fn main() -> i32 { return http_post(\"127.0.0.1\", 1, \"/\", \"hi\"); }")
             .unwrap();
+        check_src(
+            "fn main() -> i32 { return http_post_byte(\"127.0.0.1\", 1, \"/\", \"hi\", 0); }",
+        )
+        .unwrap();
         check_src("fn main() -> i32 { let s: str = \"hi\"; return thread_val(9); }").unwrap();
         check_src("fn main() -> i32 { return thread_val(9); }").unwrap();
     }

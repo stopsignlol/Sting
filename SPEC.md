@@ -157,6 +157,11 @@ path        := ident ("::" ident)*
     A non-HTTP reply or connect/send failure is a runtime error and
     `exit(1)` — never a fake 200. No TLS, HTTP/2, cookies, redirects, or
     chunked encoding. Tests use `127.0.0.1` only.
+  - `http_post_byte(host, port, path, body, index) -> i32` — same HTTP/1.1
+    POST as `http_post`. One response supplies both the status line and the
+    body. Returns body[`index`] as `i32` (0–255). An index `< 0` or past the
+    body prints `error: http body index out of range` and `exit(1)` — not a
+    silent 0. No TLS, HTTP/2, cookies, redirects, or chunked encoding.
   - `thread_val(n) -> i32` — spawn one OS thread that returns `n`, join it,
     return `n`. This is not D4 automatic parallelism. `spawn` is a rejected
     keyword.
