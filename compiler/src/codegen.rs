@@ -1117,6 +1117,71 @@ static int32_t thread_val(int32_t n) {
     CloseHandle(h);
     return (int32_t)code;
 }
+
+#define STING_MAX_THREADS 8
+static HANDLE sting_th[STING_MAX_THREADS];
+static int sting_th_live[STING_MAX_THREADS];
+static CRITICAL_SECTION sting_th_lock;
+static int sting_th_lock_ready;
+
+static void sting_th_init(void) {
+    if (!sting_th_lock_ready) {
+        InitializeCriticalSection(&sting_th_lock);
+        sting_th_lock_ready = 1;
+    }
+}
+
+static DWORD WINAPI sting_spawn_proc(LPVOID p) {
+    int32_t (*fn)(void) = (int32_t (*)(void))(uintptr_t)p;
+    return (DWORD)(uint32_t)fn();
+}
+
+static int32_t sting_spawn(int32_t (*fn)(void)) {
+    HANDLE h;
+    int i;
+    sting_th_init();
+    EnterCriticalSection(&sting_th_lock);
+    for (i = 0; i < STING_MAX_THREADS; i++) {
+        if (!sting_th_live[i]) {
+            h = CreateThread(NULL, 0, sting_spawn_proc, (LPVOID)(uintptr_t)fn, 0, NULL);
+            if (h == NULL) {
+                LeaveCriticalSection(&sting_th_lock);
+                fprintf(stderr, "error: thread spawn failed\n");
+                exit(1);
+            }
+            sting_th[i] = h;
+            sting_th_live[i] = 1;
+            LeaveCriticalSection(&sting_th_lock);
+            return (int32_t)(i + 1);
+        }
+    }
+    LeaveCriticalSection(&sting_th_lock);
+    fprintf(stderr, "error: too many threads\n");
+    exit(1);
+    return 0;
+}
+
+static int32_t join(int32_t handle) {
+    int i;
+    HANDLE h;
+    DWORD code;
+    sting_th_init();
+    i = handle - 1;
+    EnterCriticalSection(&sting_th_lock);
+    if (handle < 1 || handle > STING_MAX_THREADS || !sting_th_live[i]) {
+        LeaveCriticalSection(&sting_th_lock);
+        fprintf(stderr, "error: invalid thread handle\n");
+        exit(1);
+    }
+    sting_th_live[i] = 0;
+    h = sting_th[i];
+    LeaveCriticalSection(&sting_th_lock);
+    WaitForSingleObject(h, INFINITE);
+    code = 0;
+    GetExitCodeThread(h, &code);
+    CloseHandle(h);
+    return (int32_t)code;
+}
 "#;
 
 fn emit_inst_struct(o: &mut String, ty: &Ty, fields: &[(String, Ty)]) {
@@ -1484,6 +1549,12 @@ fn emit_expr_in(expr: &Expr, env: &HashMap<String, String>) -> String {
             format!("{}({recv})", c_fn_name(q))
         }
         ExprKind::Comptime { inner } => emit_expr_in(inner, env),
+        ExprKind::Spawn {
+            qual, extern_c, ..
+        } => {
+            let q = qual.as_ref().expect("spawn callee filled by checker");
+            format!("sting_spawn({})", c_call_name(q, *extern_c))
+        }
         ExprKind::Field { base, field, .. } => {
             if matches!(base.ty, Some(Ty::Ref { .. })) {
                 format!("({})->{}", emit_expr_in(base, env), c_field(field))
@@ -1664,6 +1735,8 @@ mod tests {
         assert!(c.contains("sting_http_decode_chunked"), "{c}");
         assert!(c.contains("invalid http chunk"), "{c}");
         assert!(c.contains("thread_val("), "{c}");
+        assert!(c.contains("sting_spawn("), "{c}");
+        assert!(c.contains("join("), "{c}");
         assert!(c.contains("inet_pton"), "{c}");
         assert!(c.contains("getaddrinfo"), "{c}");
         assert!(c.contains("sting_check_index"), "{c}");

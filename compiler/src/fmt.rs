@@ -595,6 +595,11 @@ impl Formatter {
                 self.expr(inner, 0);
                 self.write(")");
             }
+            ExprKind::Spawn { path, .. } => {
+                self.write("spawn ");
+                self.write(&path.join());
+                self.write("()");
+            }
             ExprKind::Field { base, field, .. } => {
                 self.expr(base, 5);
                 self.write(".");

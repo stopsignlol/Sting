@@ -62,8 +62,10 @@
   No multipart, cookies, redirects, or TLS. `file_byte` is
   one-byte local fread. `file_write` creates or truncates a local file and
   writes a `str` as bytes; it does not append, mkdir, or list directories.
-  Failed open or write is `exit(1)`, not silent success. `thread_val` is one join-thread; D4 automatic
-  parallelism is open. `spawn` is a diagnostic, not a language feature.
+  Failed open or write is `exit(1)`, not silent success. `thread_val` is one
+  join-thread. `spawn f()` / `join(handle)` start a no-arg `i32` function on
+  another OS thread; a second join or invalid handle is `exit(1)`. D4 automatic
+  parallelism is open. There is no work-stealing runtime.
 - `sting fmt` is AST-based: comments and original layout are dropped. It does
   not type-check; a type-incorrect program that still parses will be rewritten.
 - Incremental compile is whole-source-v2 (crate root + `mod name;` files + a

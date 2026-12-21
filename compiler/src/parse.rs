@@ -1154,6 +1154,26 @@ impl<'a> Parser<'a> {
                     Span::new(tok.span.start as usize, end.end as usize),
                 ))
             }
+            TokenKind::Spawn => {
+                self.bump();
+                let path = self.parse_path()?;
+                self.expect(TokenKind::LParen, "`(` after function name in `spawn`")?;
+                if !matches!(self.peek_kind(), TokenKind::RParen) {
+                    return Err(self.error(
+                        self.peek().span,
+                        "spawn requires a function with no arguments",
+                    ));
+                }
+                let end = self.expect(TokenKind::RParen, "`)` after `spawn`")?;
+                Ok(Expr::new(
+                    ExprKind::Spawn {
+                        path,
+                        qual: None,
+                        extern_c: false,
+                    },
+                    Span::new(tok.span.start as usize, end.end as usize),
+                ))
+            }
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::LBracket => self.parse_array_lit(),
             TokenKind::Ident(_) => {

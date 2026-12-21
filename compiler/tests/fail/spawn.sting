@@ -1,4 +1,7 @@
+fn foo(x: i32) -> i32 {
+    return x;
+}
+
 fn main() -> i32 {
-    spawn foo();
-    return 0;
+    return spawn foo(1);
 }

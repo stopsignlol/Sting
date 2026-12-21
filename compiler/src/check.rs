@@ -287,7 +287,7 @@ fn claim_name(
 
 fn register_builtins(tables: &mut Tables) {
     let span = Span::point(0);
-    let builtins: [(&str, Vec<Ty>, Vec<String>); 10] = [
+    let builtins: [(&str, Vec<Ty>, Vec<String>); 11] = [
         (
             "file_byte",
             vec![Ty::Str, Ty::I32],
@@ -353,6 +353,7 @@ fn register_builtins(tables: &mut Tables) {
             ],
         ),
         ("thread_val", vec![Ty::I32], vec!["n".into()]),
+        ("join", vec![Ty::I32], vec!["handle".into()]),
     ];
     for (name, params, param_names) in builtins {
         tables.fns.insert(
@@ -1221,7 +1222,7 @@ fn subst_expr(expr: &mut crate::ast::Expr, map: &HashMap<String, TypeKind>) {
                 subst_expr(&mut f.value, map);
             }
         }
-        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Name(_) => {}
+        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Spawn { .. } => {}
     }
 }
 
@@ -2583,6 +2584,52 @@ impl<'a> Cx<'a> {
                 *extern_c = is_extern;
                 *inst_tys = inst;
                 ExprInfo::of(ret)
+            }
+            ExprKind::Spawn {
+                path,
+                qual,
+                extern_c,
+            } => {
+                let sig = resolve_fn(self.file, self.src, self.prefix, path, self.tables)?;
+                if !sig.vis_pub && !visible_here(self.prefix, &sig.qual) {
+                    return Err(self.error(
+                        path.span,
+                        format!("function `{}` is private", path.join()),
+                    ));
+                }
+                if path.join() == "main" || sig.qual == ["main"] {
+                    return Err(self.error(path.span, "cannot spawn `main`"));
+                }
+                if !sig.type_params.is_empty() {
+                    return Err(self.error(
+                        path.span,
+                        format!("cannot spawn generic function `{}`", path.join()),
+                    ));
+                }
+                let nparams = sig.params.len();
+                if nparams != 0 {
+                    return Err(self.error(
+                        expr.span,
+                        format!(
+                            "spawn requires a function with no arguments, but `{}` takes {}",
+                            path.join(),
+                            nparams
+                        ),
+                    ));
+                }
+                if sig.ret != Ty::I32 {
+                    return Err(self.error(
+                        expr.span,
+                        format!(
+                            "spawn requires a function that returns `i32`, but `{}` returns `{}`",
+                            path.join(),
+                            sig.ret.display()
+                        ),
+                    ));
+                }
+                *qual = Some(sig.qual.clone());
+                *extern_c = sig.extern_c;
+                ExprInfo::of(Ty::I32)
             }
             ExprKind::MethodCall {
                 base,
@@ -4110,6 +4157,8 @@ mod tests {
         .unwrap();
         check_src("fn main() -> i32 { let s: str = \"hi\"; return thread_val(9); }").unwrap();
         check_src("fn main() -> i32 { return thread_val(9); }").unwrap();
+        check_src("fn nine() -> i32 { return 9; } fn main() -> i32 { return join(spawn nine()); }")
+            .unwrap();
     }
 
     #[test]

@@ -285,7 +285,7 @@ fn tcp_two_arg_form_is_sting_error() {
 }
 
 #[test]
-fn spawn_keyword_is_rejected() {
+fn spawn_with_args_is_rejected() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fail/spawn.sting");
     assert_sting_error(&src, "spawn", "spawn");
 }

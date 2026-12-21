@@ -21,6 +21,7 @@ pub enum TokenKind {
     For,
     SelfValue,
     Comptime,
+    Spawn,
     Requires,
     Ensures,
     Ident(String),
@@ -85,6 +86,7 @@ impl TokenKind {
             TokenKind::For => "`for`".into(),
             TokenKind::SelfValue => "`self`".into(),
             TokenKind::Comptime => "`comptime`".into(),
+            TokenKind::Spawn => "`spawn`".into(),
             TokenKind::Requires => "`requires`".into(),
             TokenKind::Ensures => "`ensures`".into(),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
@@ -124,7 +126,6 @@ impl TokenKind {
 const UNSUPPORTED: &[&str] = &[
     "as", "async", "await", "bool", "box", "break", "const", "continue", "crate",
     "dyn", "false", "i64", "in", "loop", "macro", "move", "ref",
-    "spawn",
     "Self", "static", "super", "true", "try", "type", "typeof", "u32", "u64",
     "union", "unsafe", "use", "usize", "where", "yield",
 ];
@@ -430,6 +431,7 @@ impl<'a> Lexer<'a> {
             "for" => TokenKind::For,
             "self" => TokenKind::SelfValue,
             "comptime" => TokenKind::Comptime,
+            "spawn" => TokenKind::Spawn,
             "requires" => TokenKind::Requires,
             "ensures" => TokenKind::Ensures,
             other if UNSUPPORTED.contains(&other) => TokenKind::Unsupported(other.to_string()),

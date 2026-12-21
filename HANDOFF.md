@@ -4,21 +4,19 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M21 passed (2026-12-21). This pass added HTTP/1.1 chunked transfer
-decoding for GET and POST response bodies. `http_get_byte` and
-`http_post_byte` see the decoded bytes. A malformed chunk size or
-truncated chunk is `error: invalid http chunk` and `exit(1)`, not a
-partial byte. `Content-Length` bodies still work. Tests use `127.0.0.1`
-only.
+M0–M22 passed (2026-12-21). This pass added minimal `spawn f()` / `join(handle)`
+for no-argument functions that return `i32`. The spawned function runs on
+another OS thread. A second join of the same handle, or an invalid handle, is
+a runtime error. `thread_val` remains. D4 automatic parallelism stays open.
 
-Tests: **207** passed. Local chunked body `"Hi"` index 0 exits **72**.
-Truncated chunk exits **1**. `Content-Length` `"Hi!"` index 0 still **72**.
-`return_42` still **42**.
+Tests: **212** passed. `join(spawn nine())` exits **9**. A second join of the
+same handle exits **1** (`error: invalid thread handle`) at runtime, not a
+compile error. `return_42` still **42**.
 
 M9 generics/traits/comptime remain provisional (D6 open). Bounded M12/M13
 I/O and DNS remain; not `std.net`, not TLS. Field assign / `&mut T` remain
-(D3 open). Enum payloads, `file_write`, POST, headers, and string escapes
-remain.
+(D3 open). Enum payloads, `file_write`, POST, headers, string escapes, and
+chunked HTTP remain.
 
 See PROGRESS.md for commands and exit codes.
 
@@ -51,9 +49,10 @@ Reasonable next language work, only if the owner asks:
 
 | Path | Role |
 |---|---|
-| `compiler/src/codegen.rs` | HTTP GET/POST; chunked decode; CR/LF header reject |
-| `compiler/tests/m22.rs` | Chunked `"Hi"` → 72; truncated chunk; Content-Length still 72 |
-| `compiler/src/lex.rs` | String escapes `\n` `\r` `\t` `\\` `\"` |
+| `compiler/src/parse.rs` | `spawn f()` with empty `()` |
+| `compiler/src/codegen.rs` | `sting_spawn` / `join`; HTTP chunked decode |
+| `compiler/tests/m23.rs` | spawn/join 9; second join is runtime error |
+| `examples/spawn_join.sting` | `join(spawn nine())` |
 | `compiler/src/inc.rs` | Whole-source-v2 cache; compiler binary fingerprint |
 
 Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`,

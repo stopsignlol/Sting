@@ -368,6 +368,13 @@ pub enum ExprKind {
     Comptime {
         inner: Box<Expr>,
     },
+    /// `spawn f()` — start `f` on another thread; value is a join handle (`i32`).
+    Spawn {
+        path: Path,
+        /// Qualified callee path, filled by checker.
+        qual: Option<Vec<String>>,
+        extern_c: bool,
+    },
     Field {
         base: Box<Expr>,
         field: String,

@@ -40,7 +40,7 @@ add         := mul (("+" | "-") mul)*
 mul         := unary (("*" | "/") unary)*
 unary       := "-" unary | "&" unary | "*" unary | postfix
 postfix     := primary ("." ident ("(" args? ")")? | "[" expr "]")*
-primary     := int | string | "self" | "comptime" "(" expr ")" | path call_or_struct_or_var | "(" expr ")" | "[" expr,* "]" | match
+primary     := int | string | "self" | "comptime" "(" expr ")" | "spawn" path "(" ")" | path call_or_struct_or_var | "(" expr ")" | "[" expr,* "]" | match
 call        := path turbofish? "(" args? ")"
 struct_lit  := path turbofish? "{" ident ":" expr,* "}"
 turbofish   := "::" type_args
@@ -179,8 +179,12 @@ path        := ident ("::" ident)*
     POST as `http_post`, plus one extra request header `name: value`, with
     the same CR/LF rejection. Returns the numeric status code.
   - `thread_val(n) -> i32` — spawn one OS thread that returns `n`, join it,
-    return `n`. This is not D4 automatic parallelism. `spawn` is a rejected
-    keyword.
+    return `n`. This is not D4 automatic parallelism.
+  - `spawn f()` — start no-argument function `f` (`-> i32`) on another OS
+    thread. The value is an `i32` handle. `join(handle) -> i32` waits and
+    returns `f`'s result. A second join of the same handle, or `join` of an
+    invalid handle, prints `error: invalid thread handle` and `exit(1)`.
+    This is not D4 automatic parallelism: there is no work-stealing runtime.
 - **Generics (provisional; D6 is open):** `fn id<T>(x: T) -> T` and
   `struct Wrapper<T> { value: T }` are real. Calls and generic struct literals
   require a turbofish (`id::<i32>(x)`, `Wrapper::<i32> { value: x }`). Missing
@@ -254,7 +258,7 @@ change when D3 is decided.
 - Other types (`i64`, `bool`, raw pointers)
 - Character literals, hex/binary/float literals, string escapes other than
   `\n` `\r` `\t` `\\` `\"`
-- `spawn`, `async`, `await` (concurrency besides `thread_val` is not in this slice)
+- `async`, `await` (concurrency besides `thread_val` / `spawn`/`join` is not in this slice)
 - Other ABIs (`extern "Rust"`), extern functions with bodies, extern non-`i32` types
 - `for` loops (the `for` token is only used in `impl Trait for Type`), `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`
 - Logical `!` / `&&` / `||` (including in contracts)
