@@ -286,13 +286,17 @@ not used. It does not fall back to C.
 
 Cranelift accepts only:
 
-- crate-root `fn name() -> i32 { … }`
-- no parameters, generics, contracts, or `extern "C"`
+- crate-root `fn name(i32...) -> i32`
+- no generics, contracts, or `extern "C"`
 - no `struct`, `enum`, `mod`, `trait`, or `impl`
-- body: `let` / `let mut` of `i32`, assignment to an `i32` local, `return`
-- `<expr>`: decimal `i32` literals, local names, unary `-`, binary `+` `-` `*` `/`
+- body: `let` / `let mut` of `i32`, assignment to an `i32` local, `return`,
+  `if` / `else`, `while`
+- `<expr>`: decimal `i32` literals, local/parameter names, unary `-`,
+  binary `+` `-` `*` `/`, comparisons (`==` `!=` `<` `<=` `>` `>=`),
+  calls to those crate-root functions
 
-Anything else (`if`, `while`, calls, …) is
+`if` / `while` conditions are `i32`: `0` is false, nonzero is true (same as C).
+Anything else (structs, I/O, `match`, methods, …) is
 `error: cranelift backend does not yet support …` with `file:line:col` and no
 exe. Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
 and `exit(1)`. Runtime `/ 0` prints `error: division by zero` and `exit(1)`.

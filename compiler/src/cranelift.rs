@@ -1,12 +1,14 @@
 //! Optional Cranelift object backend. Incomplete. C remains the default.
 //!
 //! Supported subset (after a successful check):
-//! - crate-root `fn name() -> i32` only (no parameters, generics, contracts,
-//!   `extern "C"`, structs, enums, modules, traits, or impls)
-//! - body: `let` / `let mut` of `i32`, assignment to an `i32` local, `return`
-//! - `<expr>` is an `i32` decimal literal, a local name, unary `-`, or binary
-//!   `+` `-` `*` `/`
+//! - crate-root `fn name(i32...) -> i32` (no generics, contracts, `extern "C"`,
+//!   structs, enums, modules, traits, or impls)
+//! - body: `let` / `let mut` of `i32`, assignment to an `i32` local, `return`,
+//!   `if` / `else`, `while`
+//! - `<expr>`: decimal `i32` literals, local/parameter names, unary `-`,
+//!   binary `+` `-` `*` `/`, comparisons, calls to those crate-root functions
 //!
+//! `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
 //! Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
 //! and `exit(1)`. Runtime `/ 0` prints `error: division by zero` and `exit(1)`.
 //! `INT32_MIN / -1` is overflow. This is not a complete backend.
@@ -111,13 +113,15 @@ fn check_fn(file: &str, src: &str, f: &Function) -> Result<(), CompileError> {
     if !f.type_params.is_empty() {
         return Err(unsupported(file, src, f.name_span, "generic functions"));
     }
-    if !f.params.is_empty() {
-        return Err(unsupported(
-            file,
-            src,
-            f.params[0].span,
-            "function parameters",
-        ));
+    for p in &f.params {
+        if !is_i32(&p.ty) {
+            return Err(unsupported(
+                file,
+                src,
+                p.span,
+                "non-`i32` parameters",
+            ));
+        }
     }
     if f.requires.is_some() {
         return Err(unsupported(file, src, f.span, "`requires` contracts"));
@@ -136,7 +140,11 @@ fn check_fn(file: &str, src: &str, f: &Function) -> Result<(), CompileError> {
     if f.body.is_empty() {
         return Err(unsupported(file, src, f.span, "an empty function body"));
     }
-    for stmt in &f.body {
+    check_stmts(file, src, &f.body)
+}
+
+fn check_stmts(file: &str, src: &str, stmts: &[Stmt]) -> Result<(), CompileError> {
+    for stmt in stmts {
         match stmt {
             Stmt::Let { ty, value, span, .. } => {
                 if !is_i32(ty) {
@@ -154,6 +162,22 @@ fn check_fn(file: &str, src: &str, f: &Function) -> Result<(), CompileError> {
                 }
             },
             Stmt::Return { value, .. } => check_expr(file, src, value)?,
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                check_expr(file, src, cond)?;
+                check_stmts(file, src, then_body)?;
+                if let Some(e) = else_body {
+                    check_stmts(file, src, e)?;
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                check_expr(file, src, cond)?;
+                check_stmts(file, src, body)?;
+            }
             other => {
                 return Err(unsupported(file, src, stmt_span(other), stmt_name(other)));
             }
@@ -192,21 +216,42 @@ fn check_expr(file: &str, src: &str, expr: &Expr) -> Result<(), CompileError> {
         ExprKind::UnaryNeg(inner) => check_expr(file, src, inner),
         ExprKind::Binary { op, left, right } => {
             match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {}
-                other => {
-                    return Err(unsupported(
-                        file,
-                        src,
-                        expr.span,
-                        format!("`{}`", other.as_str()),
-                    ));
-                }
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge => {}
             }
             check_expr(file, src, left)?;
             check_expr(file, src, right)
         }
         ExprKind::Str(_) => Err(unsupported(file, src, expr.span, "string literals")),
-        ExprKind::Call { .. } => Err(unsupported(file, src, expr.span, "function calls")),
+        ExprKind::Call {
+            path,
+            args,
+            extern_c,
+            type_args,
+            ..
+        } => {
+            if *extern_c {
+                return Err(unsupported(file, src, expr.span, "`extern \"C\"` calls"));
+            }
+            if !type_args.is_empty() {
+                return Err(unsupported(file, src, expr.span, "generic function calls"));
+            }
+            if path.segments.len() != 1 {
+                return Err(unsupported(file, src, expr.span, "qualified calls"));
+            }
+            for a in args {
+                check_expr(file, src, a)?;
+            }
+            Ok(())
+        }
         ExprKind::MethodCall { .. } => Err(unsupported(file, src, expr.span, "method calls")),
         ExprKind::Spawn { .. } => Err(unsupported(file, src, expr.span, "`spawn`")),
         ExprKind::Field { .. } => Err(unsupported(file, src, expr.span, "field access")),
@@ -260,30 +305,46 @@ fn emit_object(fns: &[&Function]) -> Result<Vec<u8>, String> {
 
     let abort = define_abort_helpers(&mut module)?;
 
-    let mut sig = module.make_signature();
-    sig.returns.push(AbiParam::new(types::I32));
-
-    let mut ids: Vec<FuncId> = Vec::new();
+    let mut declared: Vec<(FuncId, cranelift_codegen::ir::Signature)> = Vec::new();
     for f in fns {
+        let mut sig = module.make_signature();
+        for _ in &f.params {
+            sig.params.push(AbiParam::new(types::I32));
+        }
+        sig.returns.push(AbiParam::new(types::I32));
         let id = module
             .declare_function(&f.name, Linkage::Export, &sig)
             .map_err(|e| format!("declare {}: {e}", f.name))?;
-        ids.push(id);
+        declared.push((id, sig));
     }
 
     let mut ctx = module.make_context();
     let mut func_ctx = FunctionBuilderContext::new();
-    for (f, id) in fns.iter().zip(ids.iter()) {
+    for (f, (id, sig)) in fns.iter().zip(declared.iter()) {
         ctx.func.signature = sig.clone();
         ctx.func.name = UserFuncName::user(0, id.as_u32());
         let overflow_ref = module.declare_func_in_func(abort.overflow, &mut ctx.func);
         let div0_ref = module.declare_func_in_func(abort.div0, &mut ctx.func);
+        let mut funcs: HashMap<String, FuncRef> = HashMap::new();
+        for (g, (gid, _)) in fns.iter().zip(declared.iter()) {
+            let r = module.declare_func_in_func(*gid, &mut ctx.func);
+            funcs.insert(g.name.clone(), r);
+        }
         {
             let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
             let block = bcx.create_block();
             bcx.switch_to_block(block);
             bcx.append_block_params_for_function_params(block);
-            lower_body(&mut bcx, f, overflow_ref, div0_ref);
+            let mut vars: HashMap<String, Variable> = HashMap::new();
+            let params = bcx.block_params(block).to_vec();
+            for (i, p) in f.params.iter().enumerate() {
+                let var = bcx.declare_var(types::I32);
+                bcx.def_var(var, params[i]);
+                vars.insert(p.name.clone(), var);
+            }
+            if !lower_stmts(&mut bcx, &f.body, &mut vars, overflow_ref, div0_ref, &funcs) {
+                bcx.ins().trap(TrapCode::unwrap_user(1));
+            }
             bcx.seal_all_blocks();
             bcx.finalize(module.target_config());
         }
@@ -395,38 +456,140 @@ fn define_abort_fn(
     Ok(())
 }
 
-fn lower_body(
+/// Returns true if the current block is terminated (every path returned).
+fn lower_stmts(
     bcx: &mut FunctionBuilder,
-    f: &Function,
+    stmts: &[Stmt],
+    vars: &mut HashMap<String, Variable>,
     overflow: FuncRef,
     div0: FuncRef,
-) {
-    let mut vars: HashMap<String, Variable> = HashMap::new();
-    for stmt in &f.body {
+    funcs: &HashMap<String, FuncRef>,
+) -> bool {
+    let mut introduced: Vec<String> = Vec::new();
+    let mut terminated = false;
+    for stmt in stmts {
+        if terminated {
+            break;
+        }
         match stmt {
             Stmt::Let { name, value, .. } => {
-                let v = lower_expr(bcx, value, &vars, overflow, div0);
+                let v = lower_expr(bcx, value, vars, overflow, div0, funcs);
                 let var = bcx.declare_var(types::I32);
                 bcx.def_var(var, v);
                 vars.insert(name.clone(), var);
+                introduced.push(name.clone());
             }
             Stmt::Assign { target, value, .. } => {
                 let ExprKind::Name(name) = &target.kind else {
                     unreachable!("subset check requires assign to a name");
                 };
-                let v = lower_expr(bcx, value, &vars, overflow, div0);
+                let v = lower_expr(bcx, value, vars, overflow, div0, funcs);
                 let var = *vars.get(name).expect("checker binds assigned locals");
                 bcx.def_var(var, v);
             }
             Stmt::Return { value, .. } => {
-                let v = lower_expr(bcx, value, &vars, overflow, div0);
+                let v = lower_expr(bcx, value, vars, overflow, div0, funcs);
                 bcx.ins().return_(&[v]);
-                return;
+                terminated = true;
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                terminated = lower_if(bcx, cond, then_body, else_body.as_deref(), vars, overflow, div0, funcs);
+            }
+            Stmt::While { cond, body, .. } => {
+                lower_while(bcx, cond, body, vars, overflow, div0, funcs);
             }
             _ => unreachable!("subset check rejects other statements"),
         }
     }
-    unreachable!("checker requires a return");
+    for name in introduced {
+        vars.remove(&name);
+    }
+    terminated
+}
+
+fn is_nonzero(bcx: &mut FunctionBuilder, v: Value) -> Value {
+    let zero = bcx.ins().iconst(types::I32, 0);
+    bcx.ins().icmp(IntCC::NotEqual, v, zero)
+}
+
+fn lower_if(
+    bcx: &mut FunctionBuilder,
+    cond: &Expr,
+    then_body: &[Stmt],
+    else_body: Option<&[Stmt]>,
+    vars: &mut HashMap<String, Variable>,
+    overflow: FuncRef,
+    div0: FuncRef,
+    funcs: &HashMap<String, FuncRef>,
+) -> bool {
+    let c = lower_expr(bcx, cond, vars, overflow, div0, funcs);
+    let flag = is_nonzero(bcx, c);
+    let then_b = bcx.create_block();
+    let else_b = bcx.create_block();
+    bcx.ins().brif(flag, then_b, &[], else_b, &[]);
+
+    bcx.switch_to_block(then_b);
+    let then_term = lower_stmts(bcx, then_body, vars, overflow, div0, funcs);
+    let mut merge = None;
+    if !then_term {
+        let m = bcx.create_block();
+        merge = Some(m);
+        bcx.ins().jump(m, &[]);
+    }
+
+    bcx.switch_to_block(else_b);
+    let else_term = match else_body {
+        Some(body) => lower_stmts(bcx, body, vars, overflow, div0, funcs),
+        None => false,
+    };
+    if !else_term {
+        let m = match merge {
+            Some(m) => m,
+            None => {
+                let m = bcx.create_block();
+                merge = Some(m);
+                m
+            }
+        };
+        bcx.ins().jump(m, &[]);
+    }
+
+    if let Some(m) = merge {
+        bcx.switch_to_block(m);
+        false
+    } else {
+        true
+    }
+}
+
+fn lower_while(
+    bcx: &mut FunctionBuilder,
+    cond: &Expr,
+    body: &[Stmt],
+    vars: &mut HashMap<String, Variable>,
+    overflow: FuncRef,
+    div0: FuncRef,
+    funcs: &HashMap<String, FuncRef>,
+) {
+    let header = bcx.create_block();
+    let body_b = bcx.create_block();
+    let exit = bcx.create_block();
+    bcx.ins().jump(header, &[]);
+    bcx.switch_to_block(header);
+    let c = lower_expr(bcx, cond, vars, overflow, div0, funcs);
+    let flag = is_nonzero(bcx, c);
+    bcx.ins().brif(flag, body_b, &[], exit, &[]);
+    bcx.switch_to_block(body_b);
+    let body_term = lower_stmts(bcx, body, vars, overflow, div0, funcs);
+    if !body_term {
+        bcx.ins().jump(header, &[]);
+    }
+    bcx.switch_to_block(exit);
 }
 
 fn lower_expr(
@@ -435,20 +598,21 @@ fn lower_expr(
     vars: &HashMap<String, Variable>,
     overflow: FuncRef,
     div0: FuncRef,
+    funcs: &HashMap<String, FuncRef>,
 ) -> Value {
     match &expr.kind {
         ExprKind::Int(n) => bcx.ins().iconst(types::I32, i64::from(*n)),
         ExprKind::Name(name) => bcx.use_var(*vars.get(name).expect("checker binds names")),
         ExprKind::UnaryNeg(inner) => {
-            let v = lower_expr(bcx, inner, vars, overflow, div0);
+            let v = lower_expr(bcx, inner, vars, overflow, div0, funcs);
             let min = bcx.ins().iconst(types::I32, i64::from(i32::MIN));
             let is_min = bcx.ins().icmp(IntCC::Equal, v, min);
             abort_if(bcx, is_min, overflow);
             bcx.ins().ineg(v)
         }
         ExprKind::Binary { op, left, right } => {
-            let l = lower_expr(bcx, left, vars, overflow, div0);
-            let r = lower_expr(bcx, right, vars, overflow, div0);
+            let l = lower_expr(bcx, left, vars, overflow, div0, funcs);
+            let r = lower_expr(bcx, right, vars, overflow, div0, funcs);
             match op {
                 BinOp::Add => {
                     let (sum, of) = bcx.ins().sadd_overflow(l, r);
@@ -477,8 +641,30 @@ fn lower_expr(
                     abort_if(bcx, ov, overflow);
                     bcx.ins().sdiv(l, r)
                 }
-                _ => unreachable!("subset check rejects other operators"),
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    let cc = match op {
+                        BinOp::Eq => IntCC::Equal,
+                        BinOp::Ne => IntCC::NotEqual,
+                        BinOp::Lt => IntCC::SignedLessThan,
+                        BinOp::Le => IntCC::SignedLessThanOrEqual,
+                        BinOp::Gt => IntCC::SignedGreaterThan,
+                        BinOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                        _ => unreachable!(),
+                    };
+                    let c = bcx.ins().icmp(cc, l, r);
+                    bcx.ins().uextend(types::I32, c)
+                }
             }
+        }
+        ExprKind::Call { path, args, .. } => {
+            let name = path.segments.last().expect("call path");
+            let callee = *funcs.get(name).expect("checker binds callees");
+            let argv: Vec<Value> = args
+                .iter()
+                .map(|a| lower_expr(bcx, a, vars, overflow, div0, funcs))
+                .collect();
+            let inst = bcx.ins().call(callee, &argv);
+            bcx.inst_results(inst)[0]
         }
         _ => unreachable!("subset check rejects other expressions"),
     }

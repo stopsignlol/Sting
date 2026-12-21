@@ -93,12 +93,9 @@ fn cranelift_let_mul_exits_49() {
 }
 
 #[test]
-fn cranelift_rejects_if_with_diagnostic_and_no_exe() {
-    let src = write_src(
-        "if",
-        "fn main() -> i32 {\n    if 1 {\n        return 1;\n    } else {\n        return 0;\n    }\n}\n",
-    );
-    let out = tmp_name("exe", "if_clif").with_extension("exe");
+fn cranelift_rejects_struct_with_diagnostic_and_no_exe() {
+    let src = repo_root().join("examples/struct_point.sting");
+    let out = tmp_name("exe", "struct_clif").with_extension("exe");
     let output = compile_backend(&src, &out, "cranelift");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -110,11 +107,10 @@ fn cranelift_rejects_if_with_diagnostic_and_no_exe() {
         "expected cranelift diagnostic, got: {stderr}"
     );
     assert!(
-        stderr.contains("`if`"),
-        "expected `if` in diagnostic, got: {stderr}"
+        stderr.contains("struct"),
+        "expected struct in diagnostic, got: {stderr}"
     );
     assert!(!out.exists(), "must not write an exe for unsupported cranelift");
-    let _ = std::fs::remove_file(&src);
 }
 
 #[test]
