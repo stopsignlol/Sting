@@ -53,6 +53,9 @@ path        := ident ("::" ident)*
 - Semicolons are required. There is no implicit return from a trailing expression.
 - Comments: `//` to end of line, nested `/* ... */`.
 - Integer literals are decimal only and must fit in `i32`.
+- String literals decode `\n`, `\r`, `\t`, `\\`, and `\"`. A raw newline or
+  CR inside the quotes is still an unterminated string. Any other `\` escape
+  is a Sting error.
 - Identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`.
 - `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
 - Comparisons yield `0` or `1` and require `i32` operands.
@@ -164,9 +167,10 @@ path        := ident ("::" ident)*
     silent 0. No TLS, HTTP/2, cookies, redirects, or chunked encoding.
   - `http_get_header(host, port, path, name, value) -> i32` — same GET as
     `http_get`, plus one extra request header `name: value`. Name and value
-    come from the program (`str`). A name or value containing CR or LF is a
-    Sting or runtime error (`invalid http header` / rejected string escape)
-    — header injection is not allowed. Returns the numeric status code.
+    come from the program (`str`). After string-escape decoding, a name or
+    value that contains CR or LF is a runtime error (`error: invalid http
+    header`) and `exit(1)`. The request is not sent. Header injection is
+    not allowed. Returns the numeric status code.
     Tests use `127.0.0.1` only. No TLS, HTTP/2, cookies, or redirects.
   - `http_post_header(host, port, path, body, name, value) -> i32` — same
     POST as `http_post`, plus one extra request header `name: value`, with
@@ -245,7 +249,8 @@ change when D3 is decided.
 - `..` struct-update syntax
 - Extra method arguments (only `self` is allowed)
 - Other types (`i64`, `bool`, raw pointers)
-- Character literals, string escapes, hex/binary/float literals
+- Character literals, hex/binary/float literals, string escapes other than
+  `\n` `\r` `\t` `\\` `\"`
 - `spawn`, `async`, `await` (concurrency besides `thread_val` is not in this slice)
 - Other ABIs (`extern "Rust"`), extern functions with bodies, extern non-`i32` types
 - `for` loops (the `for` token is only used in `impl Trait for Type`), `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`

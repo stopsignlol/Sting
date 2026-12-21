@@ -26,6 +26,7 @@ pub enum TokenKind {
     Ident(String),
     Int(i32),
     /// String literal. ABI `"C"` and builtin path/payload arguments.
+    /// Escapes: `\n` `\r` `\t` `\\` `\"`.
     Str(String),
     /// Reserved word that is not in this compiler slice.
     Unsupported(String),
@@ -318,11 +319,46 @@ impl<'a> Lexer<'a> {
                             return Err(self.error(start, self.pos, "unterminated string literal"));
                         }
                         Some('\\') => {
-                            return Err(self.error(
-                                start,
-                                self.pos + 1,
-                                "unsupported syntax: string escapes are not in this compiler slice",
-                            ));
+                            let esc = self.pos;
+                            self.bump();
+                            match self.peek() {
+                                Some('n') => {
+                                    self.bump();
+                                    s.push('\n');
+                                }
+                                Some('r') => {
+                                    self.bump();
+                                    s.push('\r');
+                                }
+                                Some('t') => {
+                                    self.bump();
+                                    s.push('\t');
+                                }
+                                Some('\\') => {
+                                    self.bump();
+                                    s.push('\\');
+                                }
+                                Some('"') => {
+                                    self.bump();
+                                    s.push('"');
+                                }
+                                None | Some('\n') | Some('\r') => {
+                                    return Err(self.error(
+                                        start,
+                                        self.pos,
+                                        "unterminated string literal",
+                                    ));
+                                }
+                                Some(c) => {
+                                    return Err(self.error(
+                                        esc,
+                                        self.pos + 1,
+                                        format!(
+                                            "unsupported syntax: unknown string escape `\\{c}`"
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                         Some('"') => {
                             self.bump();
@@ -497,5 +533,24 @@ mod tests {
         let tokens = tokenize("fn f() -> i32 { return 42; }").unwrap();
         assert!(tokens.iter().any(|t| matches!(t.kind, TokenKind::Arrow)));
         assert!(tokens.iter().any(|t| matches!(t.kind, TokenKind::Int(42))));
+    }
+
+    #[test]
+    fn lexes_string_escapes() {
+        let tokens = tokenize(r#""a\n\r\t\\\"b""#).unwrap();
+        match &tokens[0].kind {
+            TokenKind::Str(s) => assert_eq!(s, "a\n\r\t\\\"b"),
+            other => panic!("expected string, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_string_escape() {
+        let err = tokenize(r#""\x""#).unwrap_err();
+        assert!(
+            err.message.contains("unknown string escape"),
+            "{}",
+            err.message
+        );
     }
 }

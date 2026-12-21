@@ -54,7 +54,9 @@
   same GET (no chunked). `http_post` is one POST with `Content-Length` and
   a `str` body; `http_post_byte` is one body byte from that same POST
   (no chunked). `http_get_header` / `http_post_header` add one caller-supplied
-  request header; CR/LF in the name or value is rejected (no header injection).
+  request header. After decoding, CR/LF in the name or value is a runtime
+  `invalid http header` and the request is not sent. String literals decode
+  `\n` `\r` `\t` `\\` `\"`; other escapes are Sting errors.
   No multipart, cookies, redirects, or TLS. `file_byte` is
   one-byte local fread. `file_write` creates or truncates a local file and
   writes a `str` as bytes; it does not append, mkdir, or list directories.

@@ -4,10 +4,10 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -204,23 +204,63 @@ fn http_post_header_x_sting_yes_is_observed() {
 }
 
 #[test]
-fn header_value_with_newline_is_rejected() {
+fn header_value_with_crlf_is_rejected_before_send() {
+    let (listener, port) = serve_once();
     let src = write_src(
-        "hdr_nl",
-        "fn main() -> i32 { return http_get_header(\"127.0.0.1\", 1, \"/\", \"X-Sting\", \"yes\\nno\"); }\n",
+        "hdr_crlf",
+        &format!(
+            "fn main() -> i32 {{ return http_get_header(\"127.0.0.1\", {port}, \"/\", \"X-Test\", \"abc\\r\\nX-Inject: 1\"); }}\n"
+        ),
     );
-    let out = tmp_name("exe", "hdr_nl").with_extension("exe");
+    let out = tmp_name("exe", "hdr_crlf").with_extension("exe");
     let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "decoded \\r\\n must compile (string escapes); sting failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let slot2 = slot.clone();
+    let stop2 = stop.clone();
+    let handle = thread::spawn(move || {
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            match listener.accept() {
+                Ok((mut stream, peer)) => {
+                    assert!(peer.ip().is_loopback());
+                    let raw = read_http_request(&mut stream);
+                    *slot2.lock().unwrap() = Some(raw);
+                    return;
+                }
+                Err(_) => {
+                    if stop2.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    });
+    let run = Command::new(&out).output().expect("run");
+    stop.store(true, Ordering::SeqCst);
+    handle.join().expect("listener thread");
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&src);
+    let seen = slot.lock().unwrap().clone();
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
-        !compiled.status.success(),
-        "newline in header value must be a Sting error"
+        seen.is_none(),
+        "CR/LF header must not send a request; captured:\n{}",
+        String::from_utf8_lossy(seen.as_deref().unwrap_or(&[]))
     );
-    let stderr = String::from_utf8_lossy(&compiled.stderr);
+    assert_ne!(code, 0, "injection must not succeed; stderr:\n{stderr}");
+    assert_ne!(code, 200, "must not return a status after injection; stderr:\n{stderr}");
     assert!(
-        stderr.contains("string escapes") || stderr.contains("invalid http header"),
-        "expected newline rejection, got:\n{stderr}"
+        stderr.contains("invalid http header"),
+        "expected invalid http header, got:\n{stderr}"
     );
 }
 

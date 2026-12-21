@@ -832,18 +832,19 @@ static int sting_http_exchange(
         fprintf(stderr, "error: http request too long\n");
         exit(1);
     }
+    if (post && blen > 0) {
+        if (nreq + (int)blen >= (int)sizeof(req)) {
+            fprintf(stderr, "error: http request too long\n");
+            exit(1);
+        }
+        memcpy(req + nreq, body, blen);
+        nreq += (int)blen;
+    }
     s = sting_tcp_connect(host, port);
     if (send(s, req, nreq, 0) != nreq) {
         fprintf(stderr, "error: tcp send failed\n");
         sting_tcp_close(s);
         exit(1);
-    }
-    if (post && blen > 0) {
-        if (send(s, body, (int)blen, 0) != (int)blen) {
-            fprintf(stderr, "error: tcp send failed\n");
-            sting_tcp_close(s);
-            exit(1);
-        }
     }
     got = 0;
     while (got < cap - 1) {
@@ -1230,6 +1231,7 @@ fn emit_c_string(s: &str) -> String {
             '"' => o.push_str("\\\""),
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
             '\0' => o.push_str("\\0"),
             c => o.push(c),
         }
@@ -1511,6 +1513,12 @@ mod tests {
         assert!(!c.contains("static int32_t putchar"), "{c}");
         assert!(!c.contains("sting_putchar"), "{c}");
         assert!(c.contains("putchar(65)"), "{c}");
+    }
+
+    #[test]
+    fn string_escapes_emit_c_escapes() {
+        let c = c_for("fn main() -> i32 { return file_write(\"x\", \"a\\nb\"); }");
+        assert!(c.contains("\"a\\nb\""), "{c}");
     }
 
     #[test]

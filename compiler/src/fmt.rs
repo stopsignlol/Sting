@@ -485,7 +485,7 @@ impl Formatter {
             ExprKind::Int(n) => self.write(&n.to_string()),
             ExprKind::Str(s) => {
                 self.write("\"");
-                self.write(s);
+                self.write(&escape_sting_string(s));
                 self.write("\"");
             }
             ExprKind::Name(n) => self.write(n),
@@ -664,6 +664,21 @@ impl Formatter {
     }
 }
 
+fn escape_sting_string(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        match c {
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            '\\' => o.push_str("\\\\"),
+            '"' => o.push_str("\\\""),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
 fn bin_prec(op: BinOp) -> u8 {
     match op {
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 1,
@@ -686,6 +701,15 @@ mod tests {
             once,
             "fn main() -> i32 {\n    return 2 + 3 * 4;\n}\n"
         );
+    }
+
+    #[test]
+    fn fmt_roundtrips_string_escapes() {
+        let src = "fn main() -> i32 {\n    return file_write(\"x\", \"a\\n\\r\\t\\\\\\\"b\");\n}\n";
+        let once = format_source("t.sting", src, None).unwrap();
+        let twice = format_source("t.sting", &once, None).unwrap();
+        assert_eq!(once, twice);
+        assert!(once.contains("a\\n\\r\\t"), "{once}");
     }
 
     #[test]

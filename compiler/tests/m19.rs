@@ -1,7 +1,8 @@
 //! `http_post_byte`: same POST as `http_post`, one response-body byte.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,14 +63,38 @@ fn serve_once() -> (TcpListener, i32) {
     (listener, addr.port() as i32)
 }
 
+fn header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 512];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end(&buf).is_some() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
 fn accept_and_write(listener: TcpListener, reply: &'static [u8]) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         listener.set_nonblocking(false).expect("blocking accept");
         let (mut stream, peer) = listener.accept().expect("accept");
         assert!(peer.ip().is_loopback());
-        let mut buf = [0u8; 1024];
-        let n = stream.read(&mut buf).unwrap_or(0);
-        assert!(n > 0, "expected request bytes");
+        let raw = read_http_request(&mut stream);
+        assert!(!raw.is_empty(), "expected request bytes");
         stream.write_all(reply).expect("write reply");
     })
 }
