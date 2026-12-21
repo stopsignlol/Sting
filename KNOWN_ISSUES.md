@@ -1,8 +1,11 @@
 # Known issues
 
-- `cl.exe` is not on PATH. The driver finds `vcvars64.bat` with vswhere (with a
-  Build Tools 2022 fallback path) and runs a temp `.bat`. Nested
-  `cmd.exe /C call "path with spaces"` quoting is broken under CreateProcess.
+- `cl.exe` is not on PATH. The driver resolves `cl.exe` plus INCLUDE/LIB from
+  the Visual Studio / Windows SDK layout **once per process** and invokes
+  `cl.exe` directly. It does not run `vcvars64.bat` on each compile. If layout
+  discovery fails, it falls back to capturing `vcvars64.bat` once. Nested
+  `cmd.exe /C call "path with spaces"` quoting is still broken under
+  CreateProcess; the compile path no longer relies on that.
 - The host rustc/cargo link of `sting.exe` itself prints
   `LNK4044: unrecognized option '/fuse-ld=lld'`. That is the Rust toolchain on
   this machine, not the Sting driver.
