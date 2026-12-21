@@ -1,6 +1,6 @@
 # Roadmap
 
-Compiler-slice milestones. M0–M6 passed. Later rows are not a commitment to
+Compiler-slice milestones. M0–M7 passed. Later rows are not a commitment to
 implement next without the owner.
 
 | ID | Deliverable | Status |
@@ -12,12 +12,12 @@ implement next without the owner.
 | M4 | Structs, enums, `match`, arrays, slices, modules | **passed** |
 | M5 | Type checking, semantic analysis, error handling | **passed** |
 | M6 | Ownership and borrowing (foundation; D3 still open) | **passed** |
-| M7 | (old label; modules landed in M4) | — |
+| M7 | `extern "C"` FFI and a tiny CRT `std` module | **passed** |
 | M8 | Memory model (blocked on D3) | not started |
 | M9 | Generics (blocked on D6) | not started |
 | M10 | `std.core` / `std.sys` | not started |
 | M11 | Contracts (`requires` / `ensures`) | not started |
 | M12 | Replace or keep the C backend after D11 (Cranelift vs C, PLAN.md §12) | not started |
 
-Do not implement generics, net, proof, or a stdlib unless the owner asks.
-The C backend stays until an explicit backend swap. D3 is still open.
+Do not implement generics, std.net, proof, or a larger stdlib unless the owner
+asks. The C backend stays until an explicit backend swap. D3 is still open.

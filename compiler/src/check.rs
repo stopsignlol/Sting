@@ -12,6 +12,7 @@ struct FnSig {
     params: Vec<Ty>,
     ret: Ty,
     span: Span,
+    extern_c: bool,
 }
 
 struct StructInfo {
@@ -29,6 +30,7 @@ struct Tables {
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
     mods: HashSet<String>,
+    extern_c_names: HashMap<String, Span>,
 }
 
 #[derive(Clone)]
@@ -99,6 +101,7 @@ pub fn check(file: &str, src: &str, program: &mut Program) -> Result<(), Compile
         structs: HashMap::new(),
         enums: HashMap::new(),
         mods: HashSet::new(),
+        extern_c_names: HashMap::new(),
     };
     register_names(file, src, &program.items, &[], &mut tables)?;
     fill_signatures(file, src, &program.items, &[], &mut tables)?;
@@ -232,6 +235,28 @@ fn register_names(
                 qual.push(f.name.clone());
                 let k = key(&qual);
                 claim_name(file, src, tables, &k, f.name_span)?;
+                if f.extern_c {
+                    if f.name == "main" {
+                        return Err(CompileError::at(
+                            file,
+                            src,
+                            f.name_span,
+                            "`main` cannot be an `extern \"C\"` function",
+                        ));
+                    }
+                    if tables.extern_c_names.contains_key(&f.name) {
+                        return Err(CompileError::at(
+                            file,
+                            src,
+                            f.name_span,
+                            format!(
+                                "duplicate extern \"C\" name `{}` (C linkage is the unprefixed identifier)",
+                                f.name
+                            ),
+                        ));
+                    }
+                    tables.extern_c_names.insert(f.name.clone(), f.name_span);
+                }
                 tables.fns.insert(
                     k,
                     FnSig {
@@ -240,6 +265,7 @@ fn register_names(
                         ret: Ty::I32,
                         span: f.name_span,
                         qual,
+                        extern_c: f.extern_c,
                     },
                 );
             }
@@ -357,6 +383,33 @@ fn fill_signatures(
                             ret.display()
                         ),
                     ));
+                }
+                if f.extern_c {
+                    for (p, ty) in f.params.iter().zip(params.iter()) {
+                        if *ty != Ty::I32 {
+                            return Err(CompileError::at(
+                                file,
+                                src,
+                                p.ty.span,
+                                format!(
+                                    "extern \"C\" parameter `{}` must be `i32` in this compiler slice, found `{}`",
+                                    p.name,
+                                    ty.display()
+                                ),
+                            ));
+                        }
+                    }
+                    if ret != Ty::I32 {
+                        return Err(CompileError::at(
+                            file,
+                            src,
+                            f.ret.span,
+                            format!(
+                                "extern \"C\" return type must be `i32` in this compiler slice, found `{}`",
+                                ret.display()
+                            ),
+                        ));
+                    }
                 }
                 let slot = tables.fns.get_mut(&k).unwrap();
                 slot.params = params;
@@ -558,6 +611,13 @@ fn check_fn(
     tables: &Tables,
 ) -> Result<(), CompileError> {
     f.ret.resolved = Some(resolve_type(file, src, prefix, &f.ret.kind, f.ret.span, tables)?);
+    if f.extern_c {
+        for p in &mut f.params {
+            let ty = resolve_type(file, src, prefix, &p.ty.kind, p.ty.span, tables)?;
+            p.ty.resolved = Some(ty);
+        }
+        return Ok(());
+    }
     let mut cx = Cx {
         file,
         src,
@@ -1121,6 +1181,7 @@ impl<'a> Cx<'a> {
                 args,
                 qual,
                 param_tys,
+                extern_c,
             } => {
                 let sig = resolve_fn(self.file, self.src, self.prefix, path, self.tables)?;
                 if !sig.vis_pub && !visible_here(self.prefix, &sig.qual) {
@@ -1143,6 +1204,7 @@ impl<'a> Cx<'a> {
                 let params = sig.params.clone();
                 let ret = sig.ret.clone();
                 let q = sig.qual.clone();
+                let is_extern = sig.extern_c;
                 self.temp_level += 1;
                 for (arg, want) in args.iter_mut().zip(params.iter()) {
                     let got = self.check_expr(arg, Some(want), Access::Value)?;
@@ -1162,6 +1224,7 @@ impl<'a> Cx<'a> {
                 self.drop_temps_to(self.temp_level);
                 *qual = Some(q);
                 *param_tys = Some(params);
+                *extern_c = is_extern;
                 ExprInfo::of(ret)
             }
             ExprKind::Field {
@@ -1709,5 +1772,29 @@ mod tests {
         let err = check_src("fn main() -> i32 { let x: i32 = 1; let r: &mut i32 = &mut x; return 0; }")
             .unwrap_err();
         assert!(err.message.contains("&mut"), "{}", err.message);
+    }
+
+    #[test]
+    fn accepts_extern_c_i32() {
+        check_src("extern \"C\" fn putchar(c: i32) -> i32; fn main() -> i32 { return putchar(65); }")
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_unsupported_abi() {
+        let err = check_src("extern \"Rust\" fn foo() -> i32; fn main() -> i32 { return 0; }")
+            .unwrap_err();
+        assert!(err.message.contains("ABI") || err.message.contains("extern"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn rejects_extern_non_i32() {
+        let err = check_src(
+            "struct Point { x: i32 } extern \"C\" fn foo(p: Point) -> i32; fn main() -> i32 { return 0; }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("extern \"C\""), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
     }
 }

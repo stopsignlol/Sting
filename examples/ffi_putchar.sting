@@ -1,0 +1,7 @@
+mod std;
+
+fn main() -> i32 {
+    std::putchar(65);
+    std::putchar(10);
+    return std::abs(0 - 65);
+}

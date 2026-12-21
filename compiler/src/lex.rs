@@ -15,8 +15,11 @@ pub enum TokenKind {
     Match,
     Mod,
     Pub,
+    Extern,
     Ident(String),
     Int(i32),
+    /// ABI string, currently only `"C"` is accepted by the parser.
+    Str(String),
     /// Reserved word that is not in this compiler slice.
     Unsupported(String),
     LParen,
@@ -68,8 +71,10 @@ impl TokenKind {
             TokenKind::Match => "`match`".into(),
             TokenKind::Mod => "`mod`".into(),
             TokenKind::Pub => "`pub`".into(),
+            TokenKind::Extern => "`extern`".into(),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
             TokenKind::Int(n) => format!("integer `{n}`"),
+            TokenKind::Str(s) => format!("string `{s}`"),
             TokenKind::Unsupported(s) => format!("unsupported `{s}`"),
             TokenKind::LParen => "`(`".into(),
             TokenKind::RParen => "`)`".into(),
@@ -103,7 +108,7 @@ impl TokenKind {
 
 const UNSUPPORTED: &[&str] = &[
     "as", "async", "await", "bool", "box", "break", "const", "continue", "crate", "dyn",
-    "extern", "false", "for", "i64", "impl", "in", "loop", "macro", "move", "ref", "self",
+    "false", "for", "i64", "impl", "in", "loop", "macro", "move", "ref", "self",
     "Self", "static", "str", "super", "trait", "true", "try", "type", "typeof", "u32", "u64",
     "union", "unsafe", "use", "usize", "where", "yield",
 ];
@@ -288,11 +293,33 @@ impl<'a> Lexer<'a> {
                 }
             }
             '"' => {
-                return Err(self.error(
-                    start,
-                    self.pos,
-                    "unsupported syntax: string literals are not in this compiler slice",
-                ));
+                let mut s = String::new();
+                loop {
+                    match self.peek() {
+                        None => {
+                            return Err(self.error(start, self.pos, "unterminated string literal"));
+                        }
+                        Some('\n') | Some('\r') => {
+                            return Err(self.error(start, self.pos, "unterminated string literal"));
+                        }
+                        Some('\\') => {
+                            return Err(self.error(
+                                start,
+                                self.pos + 1,
+                                "unsupported syntax: string escapes are not in this compiler slice",
+                            ));
+                        }
+                        Some('"') => {
+                            self.bump();
+                            break;
+                        }
+                        Some(c) => {
+                            self.bump();
+                            s.push(c);
+                        }
+                    }
+                }
+                TokenKind::Str(s)
             }
             '\'' => {
                 return Err(self.error(
@@ -346,6 +373,7 @@ impl<'a> Lexer<'a> {
             "match" => TokenKind::Match,
             "mod" => TokenKind::Mod,
             "pub" => TokenKind::Pub,
+            "extern" => TokenKind::Extern,
             other if UNSUPPORTED.contains(&other) => TokenKind::Unsupported(other.to_string()),
             other => TokenKind::Ident(other.to_string()),
         };

@@ -135,17 +135,22 @@ impl<'a> Parser<'a> {
         self.reject_unsupported()?;
         match self.peek_kind() {
             TokenKind::Fn => Ok(Item::Fn(self.parse_function(vis_pub)?)),
+            TokenKind::Extern => Ok(Item::Fn(self.parse_extern_fn(vis_pub)?)),
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct(vis_pub)?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum(vis_pub)?)),
             TokenKind::Mod => Ok(Item::Mod(self.parse_mod(vis_pub)?)),
+            TokenKind::Str(_) => Err(self.error(
+                self.peek().span,
+                "string literals are not in this compiler slice (except `extern \"C\"`)",
+            )),
             TokenKind::Ident(name) => Err(self.error(
                 self.peek().span,
-                format!("expected item (`fn`, `struct`, `enum`, or `mod`), found identifier `{name}`"),
+                format!("expected item (`fn`, `struct`, `enum`, `mod`, or `extern`), found identifier `{name}`"),
             )),
             _ => Err(self.error(
                 self.peek().span,
                 format!(
-                    "expected item (`fn`, `struct`, `enum`, or `mod`), found {}",
+                    "expected item (`fn`, `struct`, `enum`, `mod`, or `extern`), found {}",
                     self.peek_kind().describe()
                 ),
             )),
@@ -178,11 +183,74 @@ impl<'a> Parser<'a> {
         let end = self.expect(TokenKind::RBrace, "`}`")?;
         Ok(Function {
             vis_pub,
+            extern_c: false,
             name,
             name_span,
             params,
             ret,
             body,
+            span: Span::new(start.start as usize, end.end as usize),
+        })
+    }
+
+    fn parse_extern_fn(&mut self, vis_pub: bool) -> Result<Function, CompileError> {
+        let start = self.bump().span;
+        let abi = self.peek().clone();
+        match &abi.kind {
+            TokenKind::Str(s) if s == "C" => {
+                self.bump();
+            }
+            TokenKind::Str(s) => {
+                return Err(self.error(
+                    abi.span,
+                    format!("unsupported ABI `{s}`; only `extern \"C\"` is supported"),
+                ));
+            }
+            _ => {
+                return Err(self.error(
+                    abi.span,
+                    format!(
+                        "expected `\"C\"` after `extern`, found {}",
+                        abi.kind.describe()
+                    ),
+                ));
+            }
+        }
+        self.expect(TokenKind::Fn, "`fn` after `extern \"C\"`")?;
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::RParen) {
+            loop {
+                params.push(self.parse_param()?);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                    if matches!(self.peek_kind(), TokenKind::RParen) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "`)`")?;
+        self.expect(TokenKind::Arrow, "`->`")?;
+        let ret = self.parse_type()?;
+        if matches!(self.peek_kind(), TokenKind::LBrace) {
+            return Err(self.error(
+                self.peek().span,
+                "extern \"C\" function must be a declaration ending with `;`; a body is not allowed",
+            ));
+        }
+        let end = self.expect_semi("after extern \"C\" function declaration")?;
+        Ok(Function {
+            vis_pub,
+            extern_c: true,
+            name,
+            name_span,
+            params,
+            ret,
+            body: Vec::new(),
             span: Span::new(start.start as usize, end.end as usize),
         })
     }
@@ -738,6 +806,7 @@ impl<'a> Parser<'a> {
                             args,
                             qual: None,
                             param_tys: None,
+                            extern_c: false,
                         },
                         span,
                     ))
@@ -760,6 +829,10 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RParen, "`)`")?;
                 Ok(expr)
             }
+            TokenKind::Str(_) => Err(self.error(
+                tok.span,
+                "string literals are not in this compiler slice (except `extern \"C\"`)",
+            )),
             _ => Err(self.error(
                 tok.span,
                 format!("expected expression, found {}", tok.kind.describe()),
@@ -954,5 +1027,27 @@ mod tests {
             "struct Point { x: i32, y: i32 } fn main() -> i32 { let p: Point = Point { x: 7, y: 9 }; return p.x; }",
         );
         assert!(matches!(p.items[0], Item::Struct(_)));
+    }
+
+    #[test]
+    fn parses_extern_c_declaration() {
+        let p = parse_src("extern \"C\" fn putchar(c: i32) -> i32; fn main() -> i32 { return 0; }");
+        match &p.items[0] {
+            Item::Fn(f) => {
+                assert!(f.extern_c);
+                assert_eq!(f.name, "putchar");
+                assert!(f.body.is_empty());
+            }
+            other => panic!("expected extern fn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_extern_with_body() {
+        let src = "extern \"C\" fn foo() -> i32 { return 1; } fn main() -> i32 { return 0; }";
+        let tokens = lex::tokenize(src).unwrap();
+        let err = parse("t.sting", src, &tokens).unwrap_err();
+        assert!(err.message.contains("body") || err.message.contains("declaration"), "{}", err.message);
+        assert!(err.render().contains(":1:"));
     }
 }

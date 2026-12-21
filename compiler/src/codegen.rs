@@ -45,6 +45,14 @@ fn c_fn_name(qual: &[String]) -> String {
     }
 }
 
+fn c_call_name(qual: &[String], extern_c: bool) -> String {
+    if extern_c {
+        qual.last().cloned().unwrap_or_else(|| "unknown".into())
+    } else {
+        c_fn_name(qual)
+    }
+}
+
 fn c_var(name: &str) -> String {
     format!("v_{name}")
 }
@@ -299,9 +307,11 @@ fn qual_fn(prefix: &[String], name: &str) -> Vec<String> {
 
 fn prototype(f: &Function, prefix: &[String]) -> String {
     let qual = qual_fn(prefix, &f.name);
-    let cname = c_fn_name(&qual);
+    let cname = c_call_name(&qual, f.extern_c);
     let ret = if cname == "main" {
         "int".to_string()
+    } else if f.extern_c {
+        c_ty(resolved(&f.ret))
     } else {
         format!("static {}", c_ty(resolved(&f.ret)))
     };
@@ -332,6 +342,9 @@ fn emit_functions(o: &mut String, items: &[Item], prefix: &[String]) {
 }
 
 fn emit_function(o: &mut String, f: &Function, prefix: &[String]) {
+    if f.extern_c {
+        return;
+    }
     let qual = qual_fn(prefix, &f.name);
     let cname = c_fn_name(&qual);
     let ret = if cname == "main" {
@@ -450,6 +463,7 @@ fn emit_expr(expr: &Expr) -> String {
             args,
             qual,
             param_tys,
+            extern_c,
             ..
         } => {
             let q = qual.as_ref().expect("callee filled by checker");
@@ -462,7 +476,7 @@ fn emit_expr(expr: &Expr) -> String {
                     .join(", "),
                 None => args.iter().map(emit_expr).collect::<Vec<_>>().join(", "),
             };
-            format!("{}({list})", c_fn_name(q))
+            format!("{}({list})", c_call_name(q, *extern_c))
         }
         ExprKind::Field { base, field, .. } => {
             if matches!(base.ty, Some(Ty::Ref { .. })) {
@@ -545,5 +559,16 @@ mod tests {
         assert!(c.contains("+"), "{c}");
         assert!(c.contains("*"), "{c}");
         assert!(c.contains("return ((2) + (((3) * (4))));"), "{c}");
+    }
+
+    #[test]
+    fn extern_c_is_unprefixed_prototype() {
+        let c = c_for(
+            "extern \"C\" fn putchar(c: i32) -> i32; fn main() -> i32 { return putchar(65); }",
+        );
+        assert!(c.contains("putchar("), "{c}");
+        assert!(!c.contains("static int32_t putchar"), "{c}");
+        assert!(!c.contains("sting_putchar"), "{c}");
+        assert!(c.contains("putchar(65)"), "{c}");
     }
 }

@@ -11,8 +11,9 @@ exit code is `main`'s return value.
 
 ```
 program     := item*
-item        := "pub"? (fn | struct | enum | mod)
+item        := "pub"? (fn | extern_fn | struct | enum | mod)
 fn          := "fn" ident "(" params? ")" "->" type "{" stmt* "}"
+extern_fn   := "extern" "\"C\"" "fn" ident "(" params? ")" "->" type ";"
 struct      := "struct" ident "{" fields "}"
 enum        := "enum" ident "{" ident ("," ident)* ","? "}"
 mod         := "mod" ident "{" item* "}" | "mod" ident ";"
@@ -66,6 +67,14 @@ path        := ident ("::" ident)*
   directory of the file that contains the `mod` item. Cross-module calls use
   `path::fn`. Items in a submodule are private unless marked `pub`. Crate-root
   items are visible without `pub`.
+- `extern "C" fn name(params) -> type;` declares a C function. Only ABI `"C"` is
+  accepted. Parameters and the return type must be `i32`. There is no body. The
+  C linker name is the unprefixed identifier (`putchar`, not `sting_putchar`).
+  `cl.exe` links the Windows CRT by default; no extra libraries are passed.
+- There is no compiler-injected `std` search path. `examples/std.sting` is a
+  real Sting file (`pub extern "C" fn putchar` / `abs`) loaded with `mod std;`
+  from the same directory. String literals exist only as the ABI token `"C"`;
+  they are not a general string type.
 
 ## Ownership (M6 foundation; D3 is open)
 
@@ -91,7 +100,8 @@ change when D3 is decided.
 - Generics: `Type<T>`, `impl`, `trait`
 - Enum / struct payloads, tuples, methods, `..` update syntax
 - Other types (`i64`, `bool`, `str`, raw pointers)
-- String and character literals, hex/binary/float literals
+- String and character literals (except the ABI token `"C"`), hex/binary/float literals
+- Other ABIs (`extern "Rust"`), extern functions with bodies, extern non-`i32` types
 - `for`, `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`
 - Logical `!` / `&&` / `||`
 - Implicit returns, omitted types, omitted semicolons

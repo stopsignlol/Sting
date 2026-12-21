@@ -16,6 +16,8 @@ pub enum Item {
 #[derive(Debug, Clone)]
 pub struct Function {
     pub vis_pub: bool,
+    /// `extern "C"` declaration (no body). C linkage uses `name` unprefixed.
+    pub extern_c: bool,
     pub name: String,
     pub name_span: Span,
     pub params: Vec<Param>,
@@ -232,6 +234,8 @@ pub enum ExprKind {
         qual: Option<Vec<String>>,
         /// Parameter types of the callee, filled by checker.
         param_tys: Option<Vec<Ty>>,
+        /// Callee is `extern "C"`; codegen uses the unprefixed C name.
+        extern_c: bool,
     },
     Field {
         base: Box<Expr>,

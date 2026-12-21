@@ -26,4 +26,8 @@
   blocks. Field assignment (`p.x = 1`) is not implemented (parse treats `p` as
   an expression then expects `;`).
 - D3 (memory model) is open. M6 is a foundation and can change.
+- `extern "C"` is i32-only. No string type, no struct FFI, no other ABIs.
+  `putchar(10)` goes through the CRT in text mode, so Windows writes CRLF.
+- There is no `std` search path and no `std.net` / crypto / packet / sandbox.
+  `examples/std.sting` is an ordinary module file.
 - The C backend is intermediate and reversible. Cranelift is not in this crate.
