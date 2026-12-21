@@ -13,10 +13,17 @@
 - Missing-semicolon diagnostics point at the following token (often `}`).
 - Non-constant array/slice indexes are not bounds-checked at run time. Constant
   indexes on `[T; N]` are checked in the type checker.
-- Slice `[T]` is a copied fat pointer, not a borrow. A function may not return
-  `[T]`; that is a Sting diagnostic (`return_slice.sting:1:15` for the fixture).
-  `&T` / `&[T]` are hard errors (ownership is M6).
+- Slice `[T]` is a fat pointer. A function may not return `[T]`; that is a
+  Sting diagnostic. Moving a slice binding invalidates it; array→slice at a
+  call consumes the array as a value.
+- `&mut T` is a hard error (not implemented). Returning `&T`, reference fields,
+  and arrays/slices of references are rejected because this checker cannot prove
+  they do not dangle.
+- The M6 checker does not implement non-lexical lifetimes, two-phase borrows,
+  reborrows, or a full borrow stack. Scope-depth lifetimes are conservative:
+  if it cannot prove a reference is safe, it rejects.
 - Enum variants have no payloads. `match` arms are expressions, not statement
   blocks. Field assignment (`p.x = 1`) is not implemented (parse treats `p` as
   an expression then expects `;`).
+- D3 (memory model) is open. M6 is a foundation and can change.
 - The C backend is intermediate and reversible. Cranelift is not in this crate.

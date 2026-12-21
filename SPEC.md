@@ -2,7 +2,7 @@
 
 This is the language the seed compiler in `compiler/` actually implements. It is
 Rust-familiar by user override. It is **not** a freeze of Sting's surface syntax
-(D7), generics (D6), traits, ownership, or the memory model (D3).
+(D7), generics (D6), traits, or the memory model (D3).
 
 File extension: `.sting`. Entry point: crate-root `fn main() -> i32`. The process
 exit code is `main`'s return value.
@@ -19,7 +19,7 @@ mod         := "mod" ident "{" item* "}" | "mod" ident ";"
 params      := param ("," param)*
 param       := ident ":" type
 fields      := ident ":" type ("," ident ":" type)* ","?
-type        := "i32" | path | "[" type ";" int "]" | "[" type "]"
+type        := "i32" | "&" type | path | "[" type ";" int "]" | "[" type "]"
 stmt        := let | assign | return | if | while | expr ";"
 let         := "let" "mut"? ident ":" type "=" expr ";"
 assign      := ident "=" expr ";"
@@ -30,7 +30,7 @@ expr        := cmp
 cmp         := add (("==" | "!=" | "<" | "<=" | ">" | ">=") add)*
 add         := mul (("+" | "-") mul)*
 mul         := unary (("*" | "/") unary)*
-unary       := "-" unary | postfix
+unary       := "-" unary | "&" unary | "*" unary | postfix
 postfix     := primary ("." ident | "[" expr "]")*
 primary     := int | path call_or_struct_or_var | "(" expr ")" | "[" expr,* "]" | match
 call        := path "(" args? ")"
@@ -46,31 +46,51 @@ path        := ident ("::" ident)*
 - Identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`.
 - `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
 - Comparisons yield `0` or `1` and require `i32` operands.
-- `*` binds tighter than `+` / `-`. Unary `-` binds tighter than `*`.
+- Binary `*` / `/` bind tighter than `+` / `-`. Unary `-`, `&`, and `*` bind
+  tighter than binary `*` / `/`.
 - Functions may be called before they are defined. Crate-root `main` takes no
   parameters and returns `i32`.
 - `let` bindings are immutable unless `let mut`. Assignment to an immutable
   binding is an error. Nested `if` / `while` bodies are new scopes.
 - Structs have one or more fields. Construction is `Name { field: expr, ... }`.
-  All fields required. Field read is `expr.field`.
+  All fields required. Field read is `expr.field`. Auto-deref applies to
+  `r.field` when `r` is `&T`.
 - Enums are unit variants only (`Color::Green`). `match` is exhaustive unless
   an arm is `_`. Arm bodies are expressions. A non-exhaustive `match`
   diagnostic points at the `match` expression, not at the enum definition.
-- `[T; N]` is a fixed array, `N > 0`. `[T]` is a slice (pointer + length, copied
-  by value). An array may be passed where a slice of the same element type is
-  expected. Indexing is `a[i]` with an `i32` index. Constant indexes on arrays
+- `[T; N]` is a fixed array, `N > 0`. `[T]` is a slice (pointer + length). An
+  array may be passed where a slice of the same element type is expected.
+  Indexing is `a[i]` with an `i32` index. Constant indexes on arrays
   are bounds-checked at compile time.
 - `mod name { ... }` is an inline module. `mod name;` loads `name.sting` from the
   directory of the file that contains the `mod` item. Cross-module calls use
   `path::fn`. Items in a submodule are private unless marked `pub`. Crate-root
   items are visible without `pub`.
 
+## Ownership (M6 foundation; D3 is open)
+
+This is **not** the final Sting memory model. D3 remains open. The checker can
+change when D3 is decided.
+
+- **Copy:** `i32`, unit enums, and `&T`. Copying does not invalidate the source.
+- **Move:** structs, arrays, and slices. Using a moved binding, moving it again,
+  or reading a moved field is a Sting error with `file:line:col`. It must not
+  reach `cl.exe`.
+- **`&T`:** shared references to locals and parameters. Field read through `&T`
+  is allowed for Copy fields. `*r` is allowed when `T` is Copy.
+- **`&mut T`:** rejected with a diagnostic. Not implemented.
+- A reference must not outlive its referent in the cases this checker accepts.
+  If it cannot prove a case, it rejects: no returning `&T`, no reference fields,
+  no arrays/slices of references, no `let` of a reference to a temporary, no
+  storing a shorter-lived borrow in a longer-lived binding.
+- Moving a value while it is borrowed is an error.
+
 ## Unsupported (hard error, never ignored)
 
-- Ownership and borrowing: `&`, `&mut`, lifetimes, `ref`, `self`
+- `&mut`, lifetimes syntax, `ref`, `self`
 - Generics: `Type<T>`, `impl`, `trait`
 - Enum / struct payloads, tuples, methods, `..` update syntax
-- Other types (`i64`, `bool`, `str`, pointers)
+- Other types (`i64`, `bool`, `str`, raw pointers)
 - String and character literals, hex/binary/float literals
 - `for`, `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`
 - Logical `!` / `&&` / `||`
@@ -78,14 +98,16 @@ path        := ident ("::" ident)*
 - Returning a slice (would dangle); slice parameters are allowed. A function
   whose return type is `[T]` is a checker error with `file:line:col`. It must
   not reach `cl.exe`.
+- Returning a reference. A function whose return type is `&T` is a checker error.
 
 The lexer, parser, and checker reject invalid programs with `error:` plus
-`file:line:col`. The compiler does not emit an exe. Type errors are Sting
-diagnostics, not MSVC C2440.
+`file:line:col`. The compiler does not emit an exe. Type errors and ownership
+errors are Sting diagnostics, not MSVC C2440.
 
 ## Semantics that are still open
 
 Division is C11 `int32_t` division (toward zero). Signed overflow in generated C
 is not defined by this spec. Falling off a function without `return` is not
 diagnosed. Non-constant slice/array indexes are not bounds-checked at runtime.
-None of this is the Sting ABI. The C backend is temporary.
+None of this is the Sting ABI. The C backend is temporary. **D3 (memory model)
+is open.** This ownership checker is a foundation and can change.

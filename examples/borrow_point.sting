@@ -1,0 +1,14 @@
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn get_x(p: &Point) -> i32 {
+    return p.x;
+}
+
+fn main() -> i32 {
+    let p: Point = Point { x: 8, y: 1 };
+    let r: &Point = &p;
+    return get_x(r);
+}

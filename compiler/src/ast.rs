@@ -84,6 +84,8 @@ pub enum TypeKind {
     Named(Path),
     Array { elem: Box<TypeKind>, len: i32 },
     Slice { elem: Box<TypeKind> },
+    /// Shared reference `&T`. `&mut T` is parsed and rejected.
+    Ref { inner: Box<TypeKind> },
 }
 
 /// Resolved type, filled by the checker.
@@ -94,6 +96,8 @@ pub enum Ty {
     Enum(Vec<String>),
     Array { elem: Box<Ty>, len: i32 },
     Slice { elem: Box<Ty> },
+    /// Shared reference. Lifetime is tracked by the checker, not this type.
+    Ref { inner: Box<Ty> },
 }
 
 impl Ty {
@@ -103,6 +107,14 @@ impl Ty {
             Ty::Struct(p) | Ty::Enum(p) => p.join("::"),
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.display()),
             Ty::Slice { elem } => format!("[{}]", elem.display()),
+            Ty::Ref { inner } => format!("&{}", inner.display()),
+        }
+    }
+
+    pub fn is_copy(&self) -> bool {
+        match self {
+            Ty::I32 | Ty::Enum(_) | Ty::Ref { .. } => true,
+            Ty::Struct(_) | Ty::Array { .. } | Ty::Slice { .. } => false,
         }
     }
 }
@@ -241,6 +253,14 @@ pub enum ExprKind {
     Match {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
+    },
+    /// Shared borrow `&expr`.
+    Borrow {
+        inner: Box<Expr>,
+    },
+    /// Dereference `*expr`.
+    Deref {
+        inner: Box<Expr>,
     },
 }
 

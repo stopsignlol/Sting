@@ -113,8 +113,13 @@ fn generics_are_rejected() {
 
 #[test]
 fn reference_is_rejected() {
+    // `&T` is valid in M6, but `1` is not a `&i32`. This program remains invalid.
     let src = "fn main() -> i32 { let x: &i32 = 1; return 0; }";
     let err = sting::check_source("t.sting", src).unwrap_err();
-    assert!(err.message.contains("unsupported") || err.message.contains("`&`"));
+    assert!(
+        err.message.contains("expected") && err.message.contains("&i32"),
+        "{}",
+        err.message
+    );
     assert!(has_line_col(&err.render()));
 }

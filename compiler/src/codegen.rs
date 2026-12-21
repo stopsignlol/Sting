@@ -59,6 +59,7 @@ fn c_ty(ty: &Ty) -> String {
         Ty::Struct(p) | Ty::Enum(p) => c_ident(p),
         Ty::Array { elem, len } => format!("sting_a_{}_{len}", ty_tag(elem)),
         Ty::Slice { elem } => format!("sting_s_{}", ty_tag(elem)),
+        Ty::Ref { inner } => format!("{} const*", c_ty(inner)),
     }
 }
 
@@ -68,6 +69,7 @@ fn ty_tag(ty: &Ty) -> String {
         Ty::Struct(p) | Ty::Enum(p) => p.join("_"),
         Ty::Array { elem, len } => format!("a_{}_{len}", ty_tag(elem)),
         Ty::Slice { elem } => format!("s_{}", ty_tag(elem)),
+        Ty::Ref { inner } => format!("r_{}", ty_tag(inner)),
     }
 }
 
@@ -216,7 +218,9 @@ fn walk_expr(expr: &Expr, arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
         push_ty(ty, arrays, slices);
     }
     match &expr.kind {
-        ExprKind::UnaryNeg(e) => walk_expr(e, arrays, slices),
+        ExprKind::UnaryNeg(e) | ExprKind::Borrow { inner: e } | ExprKind::Deref { inner: e } => {
+            walk_expr(e, arrays, slices)
+        }
         ExprKind::Binary { left, right, .. } => {
             walk_expr(left, arrays, slices);
             walk_expr(right, arrays, slices);
@@ -265,6 +269,7 @@ fn push_ty(ty: &Ty, arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
                 slices.push(ty.clone());
             }
         }
+        Ty::Ref { inner } => push_ty(inner, arrays, slices),
         _ => {}
     }
 }
@@ -424,6 +429,8 @@ fn emit_expr(expr: &Expr) -> String {
         ExprKind::Name(name) => c_var(name),
         ExprKind::Variant { discr, .. } => discr.expect("variant discriminant").to_string(),
         ExprKind::UnaryNeg(inner) => format!("(-({}))", emit_expr(inner)),
+        ExprKind::Borrow { inner } => format!("(&({}))", emit_expr(inner)),
+        ExprKind::Deref { inner } => format!("(*({}))", emit_expr(inner)),
         ExprKind::Binary { op, left, right } => {
             let c_op = match op {
                 BinOp::Add => "+",
@@ -458,7 +465,11 @@ fn emit_expr(expr: &Expr) -> String {
             format!("{}({list})", c_fn_name(q))
         }
         ExprKind::Field { base, field, .. } => {
-            format!("({}).{}", emit_expr(base), c_field(field))
+            if matches!(base.ty, Some(Ty::Ref { .. })) {
+                format!("({})->{}", emit_expr(base), c_field(field))
+            } else {
+                format!("({}).{}", emit_expr(base), c_field(field))
+            }
         }
         ExprKind::Index { base, index } => match base.ty.as_ref() {
             Some(Ty::Array { .. }) => {

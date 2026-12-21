@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+﻿use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     Expr, ExprKind, Function, Item, MatchArm, Pat, Path, Program, Stmt, StructDef, Ty, TypeKind,
@@ -31,9 +31,66 @@ struct Tables {
     mods: HashSet<String>,
 }
 
+#[derive(Clone)]
 struct Var {
+    id: u32,
     mutable: bool,
     ty: Ty,
+    moved: bool,
+    moved_fields: HashSet<String>,
+    scope_depth: u32,
+    ref_lifetime: Option<u32>,
+}
+
+#[derive(Clone)]
+struct Loan {
+    target: u32,
+    holder: Option<u32>,
+    level: u32,
+}
+
+#[derive(Clone)]
+struct Place {
+    var_id: u32,
+    name: String,
+    field: Option<String>,
+    lifetime: u32,
+}
+
+struct ExprInfo {
+    ty: Ty,
+    place: Option<Place>,
+    borrowed: Option<Place>,
+    ref_from: Option<u32>,
+}
+
+impl ExprInfo {
+    fn of(ty: Ty) -> Self {
+        Self {
+            ty,
+            place: None,
+            borrowed: None,
+            ref_from: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Value,
+    Read,
+}
+
+struct Cx<'a> {
+    file: &'a str,
+    src: &'a str,
+    prefix: &'a [String],
+    tables: &'a Tables,
+    scopes: Vec<HashMap<String, Var>>,
+    loans: Vec<Loan>,
+    next_id: u32,
+    temp_level: u32,
+    loop_floors: Vec<u32>,
 }
 
 pub fn check(file: &str, src: &str, program: &mut Program) -> Result<(), CompileError> {
@@ -123,7 +180,15 @@ fn type_contains_struct(
         Ty::Array { elem, .. } | Ty::Slice { elem } => {
             type_contains_struct(elem, target, tables, walking)
         }
-        Ty::I32 | Ty::Enum(_) => false,
+        Ty::I32 | Ty::Enum(_) | Ty::Ref { .. } => false,
+    }
+}
+
+fn ty_contains_ref(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ref { .. } => true,
+        Ty::Array { elem, .. } | Ty::Slice { elem } => ty_contains_ref(elem),
+        Ty::Struct(_) | Ty::Enum(_) | Ty::I32 => false,
     }
 }
 
@@ -282,6 +347,17 @@ fn fill_signatures(
                         ),
                     ));
                 }
+                if ty_contains_ref(&ret) {
+                    return Err(CompileError::at(
+                        file,
+                        src,
+                        f.ret.span,
+                        format!(
+                            "cannot return reference `{}`; a reference must not outlive its referent",
+                            ret.display()
+                        ),
+                    ));
+                }
                 let slot = tables.fns.get_mut(&k).unwrap();
                 slot.params = params;
                 slot.ret = ret;
@@ -302,6 +378,14 @@ fn fill_signatures(
                         ));
                     }
                     let ty = resolve_type(file, src, prefix, &f.ty.kind, f.ty.span, tables)?;
+                    if ty_contains_ref(&ty) {
+                        return Err(CompileError::at(
+                            file,
+                            src,
+                            f.ty.span,
+                            "reference fields are not in this compiler slice; a reference must not outlive its referent",
+                        ));
+                    }
                     fields.push((f.name.clone(), ty, f.name_span));
                 }
                 tables.structs.get_mut(&k).unwrap().fields = fields;
@@ -338,18 +422,41 @@ fn resolve_type(
 ) -> Result<Ty, CompileError> {
     match kind {
         TypeKind::I32 => Ok(Ty::I32),
+        TypeKind::Ref { inner } => Ok(Ty::Ref {
+            inner: Box::new(resolve_type(file, src, prefix, inner, span, tables)?),
+        }),
         TypeKind::Array { elem, len } => {
             if *len <= 0 {
                 return Err(CompileError::at(file, src, span, "array length must be positive"));
             }
+            let elem = resolve_type(file, src, prefix, elem, span, tables)?;
+            if ty_contains_ref(&elem) {
+                return Err(CompileError::at(
+                    file,
+                    src,
+                    span,
+                    "arrays of references are not in this compiler slice",
+                ));
+            }
             Ok(Ty::Array {
-                elem: Box::new(resolve_type(file, src, prefix, elem, span, tables)?),
+                elem: Box::new(elem),
                 len: *len,
             })
         }
-        TypeKind::Slice { elem } => Ok(Ty::Slice {
-            elem: Box::new(resolve_type(file, src, prefix, elem, span, tables)?),
-        }),
+        TypeKind::Slice { elem } => {
+            let elem = resolve_type(file, src, prefix, elem, span, tables)?;
+            if ty_contains_ref(&elem) {
+                return Err(CompileError::at(
+                    file,
+                    src,
+                    span,
+                    "slices of references are not in this compiler slice",
+                ));
+            }
+            Ok(Ty::Slice {
+                elem: Box::new(elem),
+            })
+        }
         TypeKind::Named(path) => {
             let qual = resolve_named_type(file, src, prefix, path, tables)?;
             let k = key(&qual);
@@ -451,205 +558,931 @@ fn check_fn(
     tables: &Tables,
 ) -> Result<(), CompileError> {
     f.ret.resolved = Some(resolve_type(file, src, prefix, &f.ret.kind, f.ret.span, tables)?);
-    let mut scopes: Vec<HashMap<String, Var>> = vec![HashMap::new()];
+    let mut cx = Cx {
+        file,
+        src,
+        prefix,
+        tables,
+        scopes: vec![HashMap::new()],
+        loans: Vec::new(),
+        next_id: 1,
+        temp_level: 0,
+        loop_floors: Vec::new(),
+    };
     for p in &mut f.params {
         let ty = resolve_type(file, src, prefix, &p.ty.kind, p.ty.span, tables)?;
         p.ty.resolved = Some(ty.clone());
-        scopes[0].insert(
+        let ref_lifetime = if matches!(ty, Ty::Ref { .. }) {
+            Some(0)
+        } else {
+            None
+        };
+        let id = cx.alloc_id();
+        cx.scopes[0].insert(
             p.name.clone(),
             Var {
+                id,
                 mutable: false,
                 ty,
+                moved: false,
+                moved_fields: HashSet::new(),
+                scope_depth: 0,
+                ref_lifetime,
             },
         );
     }
     let ret = f.ret.resolved.clone().unwrap();
-    check_stmts(file, src, &mut f.body, prefix, tables, &mut scopes, &ret)?;
+    cx.check_stmts(&mut f.body, &ret)?;
     Ok(())
 }
 
-fn check_stmts(
-    file: &str,
-    src: &str,
-    stmts: &mut [Stmt],
-    prefix: &[String],
-    tables: &Tables,
-    scopes: &mut Vec<HashMap<String, Var>>,
-    fn_ret: &Ty,
-) -> Result<(), CompileError> {
-    for stmt in stmts {
-        check_stmt(file, src, stmt, prefix, tables, scopes, fn_ret)?;
+impl<'a> Cx<'a> {
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
     }
-    Ok(())
-}
 
-fn check_stmt(
-    file: &str,
-    src: &str,
-    stmt: &mut Stmt,
-    prefix: &[String],
-    tables: &Tables,
-    scopes: &mut Vec<HashMap<String, Var>>,
-    fn_ret: &Ty,
-) -> Result<(), CompileError> {
-    match stmt {
-        Stmt::Let {
-            mutable,
-            name,
-            name_span,
-            ty,
-            value,
-            ..
-        } => {
-            let want = resolve_type(file, src, prefix, &ty.kind, ty.span, tables)?;
-            ty.resolved = Some(want.clone());
-            let got = check_expr(file, src, value, prefix, tables, scopes, Some(&want))?;
-            if !assignable(&want, &got) {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    value.span,
-                    format!(
-                        "expected `{}`, found `{}`",
-                        want.display(),
-                        got.display()
-                    ),
-                ));
+    fn error(&self, span: Span, message: impl Into<String>) -> CompileError {
+        CompileError::at(self.file, self.src, span, message)
+    }
+
+    fn depth(&self) -> u32 {
+        self.scopes.len().saturating_sub(1) as u32
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Var> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v);
             }
-            let scope = scopes.last_mut().unwrap();
-            if scope.contains_key(name) {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    *name_span,
-                    format!("duplicate variable `{name}` in this scope"),
-                ));
-            }
-            scope.insert(
-                name.clone(),
-                Var {
-                    mutable: *mutable,
-                    ty: want,
-                },
-            );
-            Ok(())
         }
-        Stmt::Assign {
-            name,
-            name_span,
-            value,
-            ..
-        } => {
-            let var = lookup(scopes, name).ok_or_else(|| {
-                CompileError::at(file, src, *name_span, format!("undefined variable `{name}`"))
-            })?;
-            if !var.mutable {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    *name_span,
-                    format!("cannot assign to immutable variable `{name}`; use `let mut`"),
-                ));
+        None
+    }
+
+    fn lookup_mut(&mut self, name: &str) -> Option<&mut Var> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(v) = scope.get_mut(name) {
+                return Some(v);
             }
-            let want = var.ty.clone();
-            let got = check_expr(file, src, value, prefix, tables, scopes, Some(&want))?;
-            if !assignable(&want, &got) {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    value.span,
-                    format!(
-                        "expected `{}`, found `{}`",
-                        want.display(),
-                        got.display()
-                    ),
-                ));
-            }
-            Ok(())
         }
-        Stmt::Return { value, span } => {
-            if matches!(fn_ret, Ty::Slice { .. }) {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    *span,
-                    format!(
-                        "cannot return slice `{}`; returning a slice is not allowed (it would dangle)",
-                        fn_ret.display()
-                    ),
-                ));
+        None
+    }
+
+    fn lookup_id(&self, id: u32) -> Option<&Var> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(v) = scope.values().find(|v| v.id == id) {
+                return Some(v);
             }
-            let got = check_expr(file, src, value, prefix, tables, scopes, Some(fn_ret))?;
-            if matches!(got, Ty::Slice { .. }) {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    value.span,
-                    format!(
-                        "cannot return slice `{}`; returning a slice is not allowed (it would dangle)",
-                        got.display()
-                    ),
-                ));
-            }
-            if got != *fn_ret {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    *span,
-                    format!(
-                        "expected return type `{}`, found `{}`",
-                        fn_ret.display(),
-                        got.display()
-                    ),
-                ));
-            }
-            Ok(())
         }
-        Stmt::If {
-            cond,
-            then_body,
-            else_body,
-            ..
-        } => {
-            let ct = check_expr(file, src, cond, prefix, tables, scopes, Some(&Ty::I32))?;
-            if ct != Ty::I32 {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    cond.span,
-                    "if condition must be `i32` (0 is false, nonzero is true)",
+        None
+    }
+
+    fn lookup_id_mut(&mut self, id: u32) -> Option<&mut Var> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(v) = scope.values_mut().find(|v| v.id == id) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn is_borrowed(&self, id: u32) -> bool {
+        self.loans.iter().any(|l| l.target == id)
+    }
+
+    fn drop_temps(&mut self) {
+        self.loans.retain(|l| l.holder.is_some());
+    }
+
+    fn drop_temps_to(&mut self, level: u32) {
+        self.loans
+            .retain(|l| l.holder.is_some() || l.level <= level);
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        let dying = self.scopes.pop().expect("scope");
+        let ids: HashSet<u32> = dying.values().map(|v| v.id).collect();
+        self.loans.retain(|l| match l.holder {
+            Some(h) => !ids.contains(&h),
+            None => true,
+        });
+    }
+
+    fn merge_moved(&mut self, other: &[HashMap<String, Var>]) {
+        for (mine, theirs) in self.scopes.iter_mut().zip(other.iter()) {
+            for (name, tv) in theirs {
+                if let Some(mv) = mine.get_mut(name) {
+                    mv.moved |= tv.moved;
+                    for f in &tv.moved_fields {
+                        mv.moved_fields.insert(f.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_live(&self, place: &Place, span: Span) -> Result<(), CompileError> {
+        let var = self.lookup_id(place.var_id).ok_or_else(|| {
+            self.error(span, format!("undefined variable `{}`", place.name))
+        })?;
+        if var.moved {
+            if let Some(f) = &place.field {
+                return Err(self.error(span, format!("use of moved field `{f}`")));
+            }
+            return Err(self.error(
+                span,
+                format!("use of moved value `{}`", place.name),
+            ));
+        }
+        if let Some(f) = &place.field {
+            if var.moved_fields.contains(f) {
+                return Err(self.error(span, format!("use of moved field `{f}`")));
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_place(
+        &mut self,
+        place: &Place,
+        ty: &Ty,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        self.check_live(place, span)?;
+        if ty.is_copy() {
+            return Ok(());
+        }
+        if let Some(&floor) = self.loop_floors.last() {
+            if let Some(var) = self.lookup_id(place.var_id) {
+                if var.scope_depth < floor {
+                    return Err(self.error(
+                        span,
+                        format!(
+                            "cannot move `{}` in a loop",
+                            place.name
+                        ),
+                    ));
+                }
+            }
+        }
+        if self.is_borrowed(place.var_id) {
+            return Err(self.error(
+                span,
+                format!(
+                    "cannot move out of `{}` because it is borrowed",
+                    place.name
+                ),
+            ));
+        }
+        let var = self.lookup_id_mut(place.var_id).unwrap();
+        if let Some(f) = &place.field {
+            var.moved_fields.insert(f.clone());
+        } else {
+            if !var.moved_fields.is_empty() {
+                return Err(self.error(
+                    span,
+                    format!("use of partially moved value `{}`", place.name),
                 ));
             }
-            scopes.push(HashMap::new());
-            check_stmts(file, src, then_body, prefix, tables, scopes, fn_ret)?;
-            scopes.pop();
-            if let Some(else_body) = else_body {
-                scopes.push(HashMap::new());
-                check_stmts(file, src, else_body, prefix, tables, scopes, fn_ret)?;
-                scopes.pop();
-            }
-            Ok(())
+            var.moved = true;
         }
-        Stmt::While { cond, body, .. } => {
-            let ct = check_expr(file, src, cond, prefix, tables, scopes, Some(&Ty::I32))?;
-            if ct != Ty::I32 {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    cond.span,
-                    "while condition must be `i32` (0 is false, nonzero is true)",
+        Ok(())
+    }
+
+    fn bind_ref(&mut self, holder: u32, info: &ExprInfo, holder_depth: u32, span: Span) -> Result<Option<u32>, CompileError> {
+        if let Some(place) = &info.borrowed {
+            if place.lifetime > holder_depth {
+                return Err(self.error(
+                    span,
+                    "reference does not live long enough",
                 ));
             }
-            scopes.push(HashMap::new());
-            check_stmts(file, src, body, prefix, tables, scopes, fn_ret)?;
-            scopes.pop();
-            Ok(())
+            self.loans.push(Loan {
+                target: place.var_id,
+                holder: Some(holder),
+                level: 0,
+            });
+            return Ok(Some(place.lifetime));
         }
-        Stmt::Match { .. } => Ok(()),
-        Stmt::Expr { expr, .. } => {
-            check_expr(file, src, expr, prefix, tables, scopes, None)?;
-            Ok(())
+        if let Some(from) = info.ref_from {
+            let from_lt = self.lookup_id(from).and_then(|v| v.ref_lifetime);
+            if let Some(lt) = from_lt {
+                if lt > holder_depth {
+                    return Err(self.error(
+                        span,
+                        "reference does not live long enough",
+                    ));
+                }
+            }
+            let copies: Vec<Loan> = self
+                .loans
+                .iter()
+                .filter(|l| l.holder == Some(from))
+                .cloned()
+                .map(|mut l| {
+                    l.holder = Some(holder);
+                    l
+                })
+                .collect();
+            self.loans.extend(copies);
+            return Ok(from_lt);
         }
+        Err(self.error(
+            span,
+            "cannot borrow a temporary; a reference must not outlive its referent",
+        ))
+    }
+
+    fn check_stmts(&mut self, stmts: &mut [Stmt], fn_ret: &Ty) -> Result<(), CompileError> {
+        for stmt in stmts {
+            self.check_stmt(stmt, fn_ret)?;
+        }
+        Ok(())
+    }
+
+    fn check_stmt(&mut self, stmt: &mut Stmt, fn_ret: &Ty) -> Result<(), CompileError> {
+        match stmt {
+            Stmt::Let {
+                mutable,
+                name,
+                name_span,
+                ty,
+                value,
+                ..
+            } => {
+                let want = resolve_type(
+                    self.file,
+                    self.src,
+                    self.prefix,
+                    &ty.kind,
+                    ty.span,
+                    self.tables,
+                )?;
+                ty.resolved = Some(want.clone());
+                let info = self.check_expr(value, Some(&want), Access::Value)?;
+                if !assignable(&want, &info.ty) {
+                    return Err(self.error(
+                        value.span,
+                        format!(
+                            "expected `{}`, found `{}`",
+                            want.display(),
+                            info.ty.display()
+                        ),
+                    ));
+                }
+                if self.scopes.last().unwrap().contains_key(name) {
+                    return Err(self.error(
+                        *name_span,
+                        format!("duplicate variable `{name}` in this scope"),
+                    ));
+                }
+                let id = self.alloc_id();
+                let depth = self.depth();
+                let mut ref_lifetime = None;
+                if matches!(want, Ty::Ref { .. }) {
+                    ref_lifetime = self.bind_ref(id, &info, depth, value.span)?;
+                }
+                self.scopes.last_mut().unwrap().insert(
+                    name.clone(),
+                    Var {
+                        id,
+                        mutable: *mutable,
+                        ty: want,
+                        moved: false,
+                        moved_fields: HashSet::new(),
+                        scope_depth: depth,
+                        ref_lifetime,
+                    },
+                );
+                self.drop_temps();
+                Ok(())
+            }
+            Stmt::Assign {
+                name,
+                name_span,
+                value,
+                ..
+            } => {
+                let var = self.lookup(name).ok_or_else(|| {
+                    self.error(*name_span, format!("undefined variable `{name}`"))
+                })?;
+                if !var.mutable {
+                    return Err(self.error(
+                        *name_span,
+                        format!("cannot assign to immutable variable `{name}`; use `let mut`"),
+                    ));
+                }
+                let var_id = var.id;
+                let want = var.ty.clone();
+                let holder_depth = var.scope_depth;
+                if self.is_borrowed(var_id) {
+                    return Err(self.error(
+                        *name_span,
+                        format!("cannot assign to `{name}` because it is borrowed"),
+                    ));
+                }
+                let info = self.check_expr(value, Some(&want), Access::Value)?;
+                if !assignable(&want, &info.ty) {
+                    return Err(self.error(
+                        value.span,
+                        format!(
+                            "expected `{}`, found `{}`",
+                            want.display(),
+                            info.ty.display()
+                        ),
+                    ));
+                }
+                self.loans.retain(|l| l.holder != Some(var_id));
+                let mut new_lt = None;
+                if matches!(want, Ty::Ref { .. }) {
+                    new_lt = self.bind_ref(var_id, &info, holder_depth, value.span)?;
+                }
+                if let Some(var) = self.lookup_mut(name) {
+                    var.moved = false;
+                    var.moved_fields.clear();
+                    var.ref_lifetime = new_lt;
+                }
+                self.drop_temps();
+                Ok(())
+            }
+            Stmt::Return { value, span } => {
+                if matches!(fn_ret, Ty::Slice { .. }) {
+                    return Err(self.error(
+                        *span,
+                        format!(
+                            "cannot return slice `{}`; returning a slice is not allowed (it would dangle)",
+                            fn_ret.display()
+                        ),
+                    ));
+                }
+                if ty_contains_ref(fn_ret) {
+                    return Err(self.error(
+                        *span,
+                        format!(
+                            "cannot return reference `{}`; a reference must not outlive its referent",
+                            fn_ret.display()
+                        ),
+                    ));
+                }
+                let info = self.check_expr(value, Some(fn_ret), Access::Value)?;
+                if matches!(info.ty, Ty::Slice { .. }) {
+                    return Err(self.error(
+                        value.span,
+                        format!(
+                            "cannot return slice `{}`; returning a slice is not allowed (it would dangle)",
+                            info.ty.display()
+                        ),
+                    ));
+                }
+                if info.ty != *fn_ret {
+                    return Err(self.error(
+                        *span,
+                        format!(
+                            "expected return type `{}`, found `{}`",
+                            fn_ret.display(),
+                            info.ty.display()
+                        ),
+                    ));
+                }
+                self.drop_temps();
+                Ok(())
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let info = self.check_expr(cond, Some(&Ty::I32), Access::Value)?;
+                if info.ty != Ty::I32 {
+                    return Err(self.error(
+                        cond.span,
+                        "if condition must be `i32` (0 is false, nonzero is true)",
+                    ));
+                }
+                self.drop_temps();
+                let saved_scopes = self.scopes.clone();
+                let saved_loans = self.loans.clone();
+                self.push_scope();
+                self.check_stmts(then_body, fn_ret)?;
+                self.pop_scope();
+                let then_scopes = self.scopes.clone();
+                self.scopes = saved_scopes;
+                self.loans = saved_loans;
+                if let Some(else_body) = else_body {
+                    self.push_scope();
+                    self.check_stmts(else_body, fn_ret)?;
+                    self.pop_scope();
+                }
+                self.merge_moved(&then_scopes);
+                Ok(())
+            }
+            Stmt::While { cond, body, .. } => {
+                let info = self.check_expr(cond, Some(&Ty::I32), Access::Value)?;
+                if info.ty != Ty::I32 {
+                    return Err(self.error(
+                        cond.span,
+                        "while condition must be `i32` (0 is false, nonzero is true)",
+                    ));
+                }
+                self.drop_temps();
+                self.loop_floors.push(self.scopes.len() as u32);
+                self.push_scope();
+                self.check_stmts(body, fn_ret)?;
+                self.pop_scope();
+                self.loop_floors.pop();
+                Ok(())
+            }
+            Stmt::Match { .. } => Ok(()),
+            Stmt::Expr { expr, .. } => {
+                self.check_expr(expr, None, Access::Value)?;
+                self.drop_temps();
+                Ok(())
+            }
+        }
+    }
+
+    fn check_expr(
+        &mut self,
+        expr: &mut Expr,
+        expected: Option<&Ty>,
+        access: Access,
+    ) -> Result<ExprInfo, CompileError> {
+        let info = match &mut expr.kind {
+            ExprKind::Int(_) => ExprInfo::of(Ty::I32),
+            ExprKind::Name(name) => {
+                let var = self.lookup(name).ok_or_else(|| {
+                    self.error(expr.span, format!("undefined variable `{name}`"))
+                })?;
+                let place = Place {
+                    var_id: var.id,
+                    name: name.clone(),
+                    field: None,
+                    lifetime: var.scope_depth,
+                };
+                let ty = var.ty.clone();
+                let id = var.id;
+                let is_ref = matches!(ty, Ty::Ref { .. });
+                if access == Access::Value {
+                    self.consume_place(&place, &ty, expr.span)?;
+                } else {
+                    self.check_live(&place, expr.span)?;
+                }
+                ExprInfo {
+                    ty,
+                    place: Some(place),
+                    borrowed: None,
+                    ref_from: if is_ref { Some(id) } else { None },
+                }
+            }
+            ExprKind::Variant { path, discr } => {
+                let (enum_ty, d) = resolve_variant(
+                    self.file,
+                    self.src,
+                    self.prefix,
+                    path,
+                    self.tables,
+                )?;
+                *discr = Some(d);
+                ExprInfo::of(enum_ty)
+            }
+            ExprKind::UnaryNeg(inner) => {
+                let t = self.check_expr(inner, Some(&Ty::I32), Access::Value)?;
+                if t.ty != Ty::I32 {
+                    return Err(self.error(expr.span, "unary `-` requires `i32`"));
+                }
+                ExprInfo::of(Ty::I32)
+            }
+            ExprKind::Borrow { inner } => {
+                let inner_info = self.check_expr(inner, None, Access::Read)?;
+                let ty = Ty::Ref {
+                    inner: Box::new(inner_info.ty.clone()),
+                };
+                if let Some(place) = &inner_info.place {
+                    self.check_live(place, expr.span)?;
+                    self.loans.push(Loan {
+                        target: place.var_id,
+                        holder: None,
+                        level: self.temp_level,
+                    });
+                    ExprInfo {
+                        ty,
+                        place: None,
+                        borrowed: Some(place.clone()),
+                        ref_from: None,
+                    }
+                } else {
+                    ExprInfo {
+                        ty,
+                        place: None,
+                        borrowed: None,
+                        ref_from: None,
+                    }
+                }
+            }
+            ExprKind::Deref { inner } => {
+                let inner_info = self.check_expr(inner, None, Access::Value)?;
+                match inner_info.ty {
+                    Ty::Ref { inner: t } => {
+                        if access == Access::Value && !t.is_copy() {
+                            return Err(self.error(
+                                expr.span,
+                                "cannot move out of a shared reference",
+                            ));
+                        }
+                        ExprInfo::of(*t)
+                    }
+                    other => {
+                        return Err(self.error(
+                            expr.span,
+                            format!("cannot dereference `{}`", other.display()),
+                        ));
+                    }
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let lt = self.check_expr(left, Some(&Ty::I32), Access::Value)?;
+                let rt = self.check_expr(right, Some(&Ty::I32), Access::Value)?;
+                if lt.ty != Ty::I32 || rt.ty != Ty::I32 {
+                    return Err(self.error(
+                        expr.span,
+                        format!("operator `{}` requires `i32` operands", op.as_str()),
+                    ));
+                }
+                ExprInfo::of(Ty::I32)
+            }
+            ExprKind::Call {
+                path,
+                args,
+                qual,
+                param_tys,
+            } => {
+                let sig = resolve_fn(self.file, self.src, self.prefix, path, self.tables)?;
+                if !sig.vis_pub && !visible_here(self.prefix, &sig.qual) {
+                    return Err(self.error(
+                        path.span,
+                        format!("function `{}` is private", path.join()),
+                    ));
+                }
+                if sig.params.len() != args.len() {
+                    return Err(self.error(
+                        expr.span,
+                        format!(
+                            "function `{}` takes {} argument(s), but {} were given",
+                            path.join(),
+                            sig.params.len(),
+                            args.len()
+                        ),
+                    ));
+                }
+                let params = sig.params.clone();
+                let ret = sig.ret.clone();
+                let q = sig.qual.clone();
+                self.temp_level += 1;
+                for (arg, want) in args.iter_mut().zip(params.iter()) {
+                    let got = self.check_expr(arg, Some(want), Access::Value)?;
+                    if !assignable(want, &got.ty) {
+                        self.temp_level -= 1;
+                        return Err(self.error(
+                            arg.span,
+                            format!(
+                                "expected `{}`, found `{}`",
+                                want.display(),
+                                got.ty.display()
+                            ),
+                        ));
+                    }
+                }
+                self.temp_level -= 1;
+                self.drop_temps_to(self.temp_level);
+                *qual = Some(q);
+                *param_tys = Some(params);
+                ExprInfo::of(ret)
+            }
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => {
+                let base_info = self.check_expr(base, None, Access::Read)?;
+                let mut bt = base_info.ty.clone();
+                let mut through_ref = false;
+                if let Ty::Ref { inner } = bt {
+                    through_ref = true;
+                    bt = *inner;
+                }
+                match &bt {
+                    Ty::Struct(qual) => {
+                        let info = self.tables.structs.get(&key(qual)).unwrap();
+                        let field_ty = match info.fields.iter().find(|(n, _, _)| n == field) {
+                            Some((_, ty, _)) => ty.clone(),
+                            None => {
+                                return Err(self.error(
+                                    *field_span,
+                                    format!("no field `{field}` on struct `{}`", qual.join("::")),
+                                ));
+                            }
+                        };
+                        let mut place = base_info.place.clone();
+                        if let Some(p) = &mut place {
+                            if p.field.is_none() {
+                                p.field = Some(field.clone());
+                            }
+                        }
+                        if through_ref && access == Access::Value && !field_ty.is_copy() {
+                            return Err(self.error(
+                                expr.span,
+                                "cannot move out of a shared reference",
+                            ));
+                        }
+                        if access == Access::Value {
+                            if let Some(p) = &place {
+                                self.consume_place(p, &field_ty, expr.span)?;
+                            }
+                        } else if let Some(p) = &place {
+                            self.check_live(p, expr.span)?;
+                        }
+                        ExprInfo {
+                            ty: field_ty,
+                            place,
+                            borrowed: None,
+                            ref_from: None,
+                        }
+                    }
+                    other => {
+                        return Err(self.error(
+                            base.span,
+                            format!("field access requires a struct, found `{}`", other.display()),
+                        ));
+                    }
+                }
+            }
+            ExprKind::Index { base, index } => {
+                let bt = self.check_expr(base, None, Access::Read)?;
+                let it = self.check_expr(index, Some(&Ty::I32), Access::Value)?;
+                if it.ty != Ty::I32 {
+                    return Err(self.error(index.span, "array index must be `i32`"));
+                }
+                let elem = match &bt.ty {
+                    Ty::Array { elem, len } => {
+                        if let ExprKind::Int(n) = index.kind {
+                            if n < 0 || (n as i32) >= *len {
+                                return Err(self.error(
+                                    index.span,
+                                    format!("index `{n}` is out of bounds for array of length {len}"),
+                                ));
+                            }
+                        }
+                        *elem.clone()
+                    }
+                    Ty::Slice { elem } => *elem.clone(),
+                    Ty::Ref { inner } => {
+                        return Err(self.error(
+                            base.span,
+                            format!("cannot index `{}`", Ty::Ref { inner: inner.clone() }.display()),
+                        ));
+                    }
+                    other => {
+                        return Err(self.error(
+                            base.span,
+                            format!("cannot index `{}`", other.display()),
+                        ));
+                    }
+                };
+                if access == Access::Value && !elem.is_copy() {
+                    return Err(self.error(expr.span, "cannot move out of index"));
+                }
+                if let Some(p) = &bt.place {
+                    self.check_live(p, base.span)?;
+                }
+                ExprInfo::of(elem)
+            }
+            ExprKind::StructLit { path, fields, qual } => {
+                let resolved = resolve_named_type(
+                    self.file,
+                    self.src,
+                    self.prefix,
+                    path,
+                    self.tables,
+                )?;
+                let k = key(&resolved);
+                let info = self.tables.structs.get(&k).ok_or_else(|| {
+                    self.error(path.span, format!("`{}` is not a struct", path.join()))
+                })?;
+                if !info.vis_pub && !visible_here(self.prefix, &info.qual) {
+                    return Err(self.error(
+                        path.span,
+                        format!("struct `{}` is private", path.join()),
+                    ));
+                }
+                let field_tys: Vec<(String, Ty)> =
+                    info.fields.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect();
+                let required: Vec<(String, Span)> =
+                    info.fields.iter().map(|(n, _, s)| (n.clone(), *s)).collect();
+                let mut seen = HashSet::new();
+                for f in fields.iter_mut() {
+                    if !seen.insert(f.name.clone()) {
+                        return Err(self.error(
+                            f.name_span,
+                            format!("duplicate field `{}` in struct literal", f.name),
+                        ));
+                    }
+                    let want = field_tys
+                        .iter()
+                        .find(|(n, _)| n == &f.name)
+                        .map(|(_, ty)| ty.clone())
+                        .ok_or_else(|| {
+                            self.error(
+                                f.name_span,
+                                format!("no field `{}` on struct `{}`", f.name, path.join()),
+                            )
+                        })?;
+                    let got = self.check_expr(&mut f.value, Some(&want), Access::Value)?;
+                    if !assignable(&want, &got.ty) {
+                        return Err(self.error(
+                            f.value.span,
+                            format!(
+                                "expected `{}`, found `{}`",
+                                want.display(),
+                                got.ty.display()
+                            ),
+                        ));
+                    }
+                }
+                for (n, span) in &required {
+                    if !seen.contains(n) {
+                        return Err(self.error(
+                            *span,
+                            format!("missing field `{n}` in struct literal for `{}`", path.join()),
+                        ));
+                    }
+                }
+                *qual = Some(resolved.clone());
+                ExprInfo::of(Ty::Struct(resolved))
+            }
+            ExprKind::ArrayLit { elems } => {
+                let (elem_ty, len) = match expected {
+                    Some(Ty::Array { elem, len }) => {
+                        if *len != elems.len() as i32 {
+                            return Err(self.error(
+                                expr.span,
+                                format!(
+                                    "expected array of length {len}, found {} element(s)",
+                                    elems.len()
+                                ),
+                            ));
+                        }
+                        (*elem.clone(), *len)
+                    }
+                    Some(Ty::Slice { elem }) => {
+                        if elems.is_empty() {
+                            return Err(self.error(expr.span, "array literal cannot be empty"));
+                        }
+                        (*elem.clone(), elems.len() as i32)
+                    }
+                    _ => {
+                        if elems.is_empty() {
+                            return Err(self.error(
+                                expr.span,
+                                "cannot infer type of empty array literal",
+                            ));
+                        }
+                        let first = self.check_expr(&mut elems[0], None, Access::Value)?;
+                        (first.ty, elems.len() as i32)
+                    }
+                };
+                let range_start = if expected.is_none() { 1 } else { 0 };
+                for elem in elems.iter_mut().skip(range_start) {
+                    let got = self.check_expr(elem, Some(&elem_ty), Access::Value)?;
+                    if !assignable(&elem_ty, &got.ty) {
+                        return Err(self.error(
+                            elem.span,
+                            format!(
+                                "expected `{}`, found `{}`",
+                                elem_ty.display(),
+                                got.ty.display()
+                            ),
+                        ));
+                    }
+                }
+                ExprInfo::of(Ty::Array {
+                    elem: Box::new(elem_ty),
+                    len,
+                })
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let ty = self.check_match(expr.span, scrutinee, arms, expected)?;
+                ExprInfo::of(ty)
+            }
+        };
+        expr.ty = Some(info.ty.clone());
+        if let Some(want) = expected {
+            if !assignable(want, &info.ty) {
+                return Err(self.error(
+                    expr.span,
+                    format!("expected `{}`, found `{}`", want.display(), info.ty.display()),
+                ));
+            }
+        }
+        Ok(info)
+    }
+
+    fn check_match(
+        &mut self,
+        match_span: Span,
+        scrutinee: &mut Expr,
+        arms: &mut [MatchArm],
+        expected: Option<&Ty>,
+    ) -> Result<Ty, CompileError> {
+        let st = self.check_expr(scrutinee, None, Access::Value)?;
+        let enum_qual = match &st.ty {
+            Ty::Enum(q) => q.clone(),
+            other => {
+                return Err(self.error(
+                    scrutinee.span,
+                    format!("`match` requires an enum, found `{}`", other.display()),
+                ));
+            }
+        };
+        let info = self.tables.enums.get(&key(&enum_qual)).unwrap();
+        if arms.is_empty() {
+            return Err(self.error(match_span, "`match` needs at least one arm"));
+        }
+        let variants: Vec<String> = info.variants.iter().map(|(v, _, _)| v.clone()).collect();
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut has_wild = false;
+        let mut arm_ty: Option<Ty> = expected.cloned();
+        for arm in arms.iter_mut() {
+            match &arm.pat {
+                Pat::Wild { span } => {
+                    if has_wild {
+                        return Err(self.error(*span, "unreachable `_` pattern"));
+                    }
+                    has_wild = true;
+                }
+                Pat::Variant { path } => {
+                    let (ty, _) = resolve_variant(
+                        self.file,
+                        self.src,
+                        self.prefix,
+                        path,
+                        self.tables,
+                    )?;
+                    if ty != st.ty {
+                        return Err(self.error(
+                            path.span,
+                            format!(
+                                "pattern `{}` does not match scrutinee type `{}`",
+                                path.join(),
+                                st.ty.display()
+                            ),
+                        ));
+                    }
+                    let vname = path.segments.last().unwrap();
+                    if !covered.insert(vname.clone()) {
+                        return Err(self.error(
+                            path.span,
+                            format!("unreachable pattern `{}`", path.join()),
+                        ));
+                    }
+                }
+            }
+            let bt = self.check_expr(&mut arm.body, arm_ty.as_ref(), Access::Value)?;
+            match &arm_ty {
+                None => arm_ty = Some(bt.ty),
+                Some(want) if assignable(want, &bt.ty) => {}
+                Some(want) => {
+                    return Err(self.error(
+                        arm.body.span,
+                        format!(
+                            "match arm has type `{}`, expected `{}`",
+                            bt.ty.display(),
+                            want.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        if !has_wild {
+            for v in &variants {
+                if !covered.contains(v) {
+                    return Err(self.error(
+                        match_span,
+                        format!(
+                            "non-exhaustive `match`: variant `{}` of `{}` is not covered",
+                            v,
+                            enum_qual.join("::")
+                        ),
+                    ));
+                }
+            }
+        }
+        arm_ty.ok_or_else(|| self.error(scrutinee.span, "cannot infer type of `match`"))
     }
 }
 
@@ -663,470 +1496,7 @@ fn assignable(want: &Ty, got: &Ty) -> bool {
     }
 }
 
-fn check_expr(
-    file: &str,
-    src: &str,
-    expr: &mut Expr,
-    prefix: &[String],
-    tables: &Tables,
-    scopes: &[HashMap<String, Var>],
-    expected: Option<&Ty>,
-) -> Result<Ty, CompileError> {
-    let ty = match &mut expr.kind {
-        ExprKind::Int(_) => Ty::I32,
-        ExprKind::Name(name) => {
-            let var = lookup(scopes, name).ok_or_else(|| {
-                CompileError::at(
-                    file,
-                    src,
-                    expr.span,
-                    format!("undefined variable `{name}`"),
-                )
-            })?;
-            var.ty.clone()
-        }
-        ExprKind::Variant { path, discr } => {
-            let (enum_ty, d) = resolve_variant(file, src, prefix, path, tables)?;
-            *discr = Some(d);
-            enum_ty
-        }
-        ExprKind::UnaryNeg(inner) => {
-            let t = check_expr(file, src, inner, prefix, tables, scopes, Some(&Ty::I32))?;
-            if t != Ty::I32 {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    expr.span,
-                    "unary `-` requires `i32`",
-                ));
-            }
-            Ty::I32
-        }
-        ExprKind::Binary { op, left, right } => {
-            let lt = check_expr(file, src, left, prefix, tables, scopes, Some(&Ty::I32))?;
-            let rt = check_expr(file, src, right, prefix, tables, scopes, Some(&Ty::I32))?;
-            if lt != Ty::I32 || rt != Ty::I32 {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    expr.span,
-                    format!("operator `{}` requires `i32` operands", op.as_str()),
-                ));
-            }
-            Ty::I32
-        }
-        ExprKind::Call {
-            path,
-            args,
-            qual,
-            param_tys,
-        } => {
-            let sig = resolve_fn(file, src, prefix, path, tables)?;
-            if !sig.vis_pub && !visible_here(prefix, &sig.qual) {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    path.span,
-                    format!("function `{}` is private", path.join()),
-                ));
-            }
-            if sig.params.len() != args.len() {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    expr.span,
-                    format!(
-                        "function `{}` takes {} argument(s), but {} were given",
-                        path.join(),
-                        sig.params.len(),
-                        args.len()
-                    ),
-                ));
-            }
-            for (arg, want) in args.iter_mut().zip(sig.params.iter()) {
-                let got = check_expr(file, src, arg, prefix, tables, scopes, Some(want))?;
-                if !assignable(want, &got) {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        arg.span,
-                        format!(
-                            "expected `{}`, found `{}`",
-                            want.display(),
-                            got.display()
-                        ),
-                    ));
-                }
-            }
-            *qual = Some(sig.qual.clone());
-            *param_tys = Some(sig.params.clone());
-            sig.ret.clone()
-        }
-        ExprKind::Field {
-            base,
-            field,
-            field_span,
-        } => {
-            let bt = check_expr(file, src, base, prefix, tables, scopes, None)?;
-            match &bt {
-                Ty::Struct(qual) => {
-                    let info = tables.structs.get(&key(qual)).unwrap();
-                    match info.fields.iter().find(|(n, _, _)| n == field) {
-                        Some((_, ty, _)) => ty.clone(),
-                        None => {
-                            return Err(CompileError::at(
-                                file,
-                                src,
-                                *field_span,
-                                format!("no field `{field}` on struct `{}`", qual.join("::")),
-                            ));
-                        }
-                    }
-                }
-                other => {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        base.span,
-                        format!("field access requires a struct, found `{}`", other.display()),
-                    ));
-                }
-            }
-        }
-        ExprKind::Index { base, index } => {
-            let bt = check_expr(file, src, base, prefix, tables, scopes, None)?;
-            let it = check_expr(file, src, index, prefix, tables, scopes, Some(&Ty::I32))?;
-            if it != Ty::I32 {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    index.span,
-                    "array index must be `i32`",
-                ));
-            }
-            match &bt {
-                Ty::Array { elem, len } => {
-                    if let ExprKind::Int(n) = index.kind {
-                        if n < 0 || (n as i32) >= *len {
-                            return Err(CompileError::at(
-                                file,
-                                src,
-                                index.span,
-                                format!("index `{n}` is out of bounds for array of length {len}"),
-                            ));
-                        }
-                    }
-                    *elem.clone()
-                }
-                Ty::Slice { elem } => *elem.clone(),
-                other => {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        base.span,
-                        format!("cannot index `{}`", other.display()),
-                    ));
-                }
-            }
-        }
-        ExprKind::StructLit { path, fields, qual } => {
-            let resolved = resolve_named_type(file, src, prefix, path, tables)?;
-            let k = key(&resolved);
-            let info = tables.structs.get(&k).ok_or_else(|| {
-                CompileError::at(
-                    file,
-                    src,
-                    path.span,
-                    format!("`{}` is not a struct", path.join()),
-                )
-            })?;
-            if !info.vis_pub && !visible_here(prefix, &info.qual) {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    path.span,
-                    format!("struct `{}` is private", path.join()),
-                ));
-            }
-            let mut seen = HashSet::new();
-            for f in fields.iter_mut() {
-                if !seen.insert(f.name.clone()) {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        f.name_span,
-                        format!("duplicate field `{}` in struct literal", f.name),
-                    ));
-                }
-                let want = info
-                    .fields
-                    .iter()
-                    .find(|(n, _, _)| n == &f.name)
-                    .map(|(_, ty, _)| ty.clone())
-                    .ok_or_else(|| {
-                        CompileError::at(
-                            file,
-                            src,
-                            f.name_span,
-                            format!("no field `{}` on struct `{}`", f.name, path.join()),
-                        )
-                    })?;
-                let got = check_expr(file, src, &mut f.value, prefix, tables, scopes, Some(&want))?;
-                if !assignable(&want, &got) {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        f.value.span,
-                        format!(
-                            "expected `{}`, found `{}`",
-                            want.display(),
-                            got.display()
-                        ),
-                    ));
-                }
-            }
-            for (n, _, span) in &info.fields {
-                if !seen.contains(n) {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        *span,
-                        format!("missing field `{n}` in struct literal for `{}`", path.join()),
-                    ));
-                }
-            }
-            *qual = Some(resolved.clone());
-            Ty::Struct(resolved)
-        }
-        ExprKind::ArrayLit { elems } => {
-            let (elem_ty, len) = match expected {
-                Some(Ty::Array { elem, len }) => {
-                    if *len != elems.len() as i32 {
-                        return Err(CompileError::at(
-                            file,
-                            src,
-                            expr.span,
-                            format!(
-                                "expected array of length {len}, found {} element(s)",
-                                elems.len()
-                            ),
-                        ));
-                    }
-                    (*elem.clone(), *len)
-                }
-                Some(Ty::Slice { elem }) => {
-                    if elems.is_empty() {
-                        return Err(CompileError::at(
-                            file,
-                            src,
-                            expr.span,
-                            "array literal cannot be empty",
-                        ));
-                    }
-                    (*elem.clone(), elems.len() as i32)
-                }
-                _ => {
-                    if elems.is_empty() {
-                        return Err(CompileError::at(
-                            file,
-                            src,
-                            expr.span,
-                            "cannot infer type of empty array literal",
-                        ));
-                    }
-                    let first = check_expr(file, src, &mut elems[0], prefix, tables, scopes, None)?;
-                    (first, elems.len() as i32)
-                }
-            };
-            let start = if matches!(expected, Some(Ty::Array { .. }) | Some(Ty::Slice { .. }) | None)
-                && !elems.is_empty()
-                && expected.is_none()
-            {
-                1
-            } else {
-                0
-            };
-            // If we already checked elems[0] when inferring, skip it.
-            let range_start = if expected.is_none() { 1 } else { 0 };
-            let _ = start;
-            for elem in elems.iter_mut().skip(range_start) {
-                let got = check_expr(
-                    file,
-                    src,
-                    elem,
-                    prefix,
-                    tables,
-                    scopes,
-                    Some(&elem_ty),
-                )?;
-                if !assignable(&elem_ty, &got) {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        elem.span,
-                        format!(
-                            "expected `{}`, found `{}`",
-                            elem_ty.display(),
-                            got.display()
-                        ),
-                    ));
-                }
-            }
-            Ty::Array {
-                elem: Box::new(elem_ty),
-                len,
-            }
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            check_match(
-                file,
-                src,
-                expr.span,
-                scrutinee,
-                arms,
-                prefix,
-                tables,
-                scopes,
-                expected,
-            )?
-        }
-    };
-    expr.ty = Some(ty.clone());
-    if let Some(want) = expected {
-        if !assignable(want, &ty) {
-            return Err(CompileError::at(
-                file,
-                src,
-                expr.span,
-                format!("expected `{}`, found `{}`", want.display(), ty.display()),
-            ));
-        }
-    }
-    Ok(ty)
-}
-
-fn check_match(
-    file: &str,
-    src: &str,
-    match_span: Span,
-    scrutinee: &mut Expr,
-    arms: &mut [MatchArm],
-    prefix: &[String],
-    tables: &Tables,
-    scopes: &[HashMap<String, Var>],
-    expected: Option<&Ty>,
-) -> Result<Ty, CompileError> {
-    let st = check_expr(file, src, scrutinee, prefix, tables, scopes, None)?;
-    let enum_qual = match &st {
-        Ty::Enum(q) => q.clone(),
-        other => {
-            return Err(CompileError::at(
-                file,
-                src,
-                scrutinee.span,
-                format!("`match` requires an enum, found `{}`", other.display()),
-            ));
-        }
-    };
-    let info = tables.enums.get(&key(&enum_qual)).unwrap();
-    if arms.is_empty() {
-        return Err(CompileError::at(
-            file,
-            src,
-            match_span,
-            "`match` needs at least one arm",
-        ));
-    }
-    let mut covered: HashSet<String> = HashSet::new();
-    let mut has_wild = false;
-    let mut arm_ty: Option<Ty> = expected.cloned();
-    for arm in arms.iter_mut() {
-        match &arm.pat {
-            Pat::Wild { span } => {
-                if has_wild {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        *span,
-                        "unreachable `_` pattern",
-                    ));
-                }
-                has_wild = true;
-            }
-            Pat::Variant { path } => {
-                let (ty, _) = resolve_variant(file, src, prefix, path, tables)?;
-                if ty != st {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        path.span,
-                        format!(
-                            "pattern `{}` does not match scrutinee type `{}`",
-                            path.join(),
-                            st.display()
-                        ),
-                    ));
-                }
-                let vname = path.segments.last().unwrap();
-                if !covered.insert(vname.clone()) {
-                    return Err(CompileError::at(
-                        file,
-                        src,
-                        path.span,
-                        format!("unreachable pattern `{}`", path.join()),
-                    ));
-                }
-            }
-        }
-        let bt = check_expr(
-            file,
-            src,
-            &mut arm.body,
-            prefix,
-            tables,
-            scopes,
-            arm_ty.as_ref(),
-        )?;
-        match &arm_ty {
-            None => arm_ty = Some(bt),
-            Some(want) if assignable(want, &bt) => {}
-            Some(want) => {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    arm.body.span,
-                    format!(
-                        "match arm has type `{}`, expected `{}`",
-                        bt.display(),
-                        want.display()
-                    ),
-                ));
-            }
-        }
-    }
-    if !has_wild {
-        for (v, _, _) in &info.variants {
-            if !covered.contains(v) {
-                return Err(CompileError::at(
-                    file,
-                    src,
-                    match_span,
-                    format!(
-                        "non-exhaustive `match`: variant `{}` of `{}` is not covered",
-                        v,
-                        enum_qual.join("::")
-                    ),
-                ));
-            }
-        }
-    }
-    arm_ty.ok_or_else(|| {
-        CompileError::at(file, src, scrutinee.span, "cannot infer type of `match`")
-    })
-}
-
 fn visible_here(current_mod: &[String], item_qual: &[String]) -> bool {
-    // Visible if defined in current module (item_qual = current + name)
     if item_qual.len() == current_mod.len() + 1 && item_qual[..current_mod.len()] == *current_mod {
         return true;
     }
@@ -1209,15 +1579,6 @@ fn resolve_variant(
     Ok((Ty::Enum(qual), discr))
 }
 
-fn lookup<'a>(scopes: &'a [HashMap<String, Var>], name: &str) -> Option<&'a Var> {
-    for scope in scopes.iter().rev() {
-        if let Some(v) = scope.get(name) {
-            return Some(v);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1296,5 +1657,57 @@ mod tests {
         let err = check_src(src).unwrap_err();
         assert!(err.message.contains("cannot return slice"));
         assert!(err.render().contains("t.sting:1:"));
+    }
+
+    #[test]
+    fn i32_is_copy() {
+        check_src("fn main() -> i32 { let a: i32 = 1; let b: i32 = a; return a + b; }").unwrap();
+    }
+
+    #[test]
+    fn rejects_use_after_move() {
+        let err = check_src(
+            "struct Point { x: i32 } fn main() -> i32 { let p: Point = Point { x: 1 }; let q: Point = p; return p.x; }",
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("use of moved value") || err.message.contains("moved field"),
+            "{}",
+            err.message
+        );
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn rejects_double_move() {
+        let err = check_src(
+            "struct Point { x: i32 } fn main() -> i32 { let p: Point = Point { x: 1 }; let q: Point = p; let r: Point = p; return 0; }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("use of moved value"), "{}", err.message);
+    }
+
+    #[test]
+    fn rejects_use_of_moved_field() {
+        let err = check_src(
+            "struct Inner { n: i32 } struct Outer { inner: Inner } fn main() -> i32 { let o: Outer = Outer { inner: Inner { n: 1 } }; let i: Inner = o.inner; return o.inner.n; }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("moved field"), "{}", err.message);
+    }
+
+    #[test]
+    fn accepts_shared_borrow() {
+        check_src(
+            "struct Point { x: i32, y: i32 } fn get_x(p: &Point) -> i32 { return p.x; } fn main() -> i32 { let p: Point = Point { x: 8, y: 1 }; let r: &Point = &p; return get_x(r); }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_mut_ref() {
+        let err = check_src("fn main() -> i32 { let x: i32 = 1; let r: &mut i32 = &mut x; return 0; }")
+            .unwrap_err();
+        assert!(err.message.contains("&mut"), "{}", err.message);
     }
 }

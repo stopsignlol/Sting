@@ -333,6 +333,23 @@ impl<'a> Parser<'a> {
     fn parse_type(&mut self) -> Result<TypeRef, CompileError> {
         self.reject_unsupported()?;
         let start = self.peek().span;
+        if matches!(self.peek_kind(), TokenKind::Ampersand) {
+            self.bump();
+            if matches!(self.peek_kind(), TokenKind::Mut) {
+                return Err(self.error(
+                    self.peek().span,
+                    "mutable references `&mut T` are not in this compiler slice",
+                ));
+            }
+            let inner = self.parse_type()?;
+            return Ok(TypeRef {
+                span: Span::new(start.start as usize, inner.span.end as usize),
+                kind: TypeKind::Ref {
+                    inner: Box::new(inner.kind),
+                },
+                resolved: None,
+            });
+        }
         if matches!(self.peek_kind(), TokenKind::LBracket) {
             self.bump();
             let elem = self.parse_type()?;
@@ -434,6 +451,8 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Int(_)
             | TokenKind::Minus
+            | TokenKind::Star
+            | TokenKind::Ampersand
             | TokenKind::LParen
             | TokenKind::LBracket
             | TokenKind::Match => self.parse_expr_stmt(),
@@ -618,6 +637,24 @@ impl<'a> Parser<'a> {
             let expr = self.parse_unary()?;
             let span = Span::new(start.start as usize, expr.span.end as usize);
             return Ok(Expr::new(ExprKind::UnaryNeg(Box::new(expr)), span));
+        }
+        if matches!(self.peek_kind(), TokenKind::Ampersand) {
+            let start = self.bump().span;
+            if matches!(self.peek_kind(), TokenKind::Mut) {
+                return Err(self.error(
+                    self.peek().span,
+                    "mutable references `&mut T` are not in this compiler slice",
+                ));
+            }
+            let expr = self.parse_unary()?;
+            let span = Span::new(start.start as usize, expr.span.end as usize);
+            return Ok(Expr::new(ExprKind::Borrow { inner: Box::new(expr) }, span));
+        }
+        if matches!(self.peek_kind(), TokenKind::Star) {
+            let start = self.bump().span;
+            let expr = self.parse_unary()?;
+            let span = Span::new(start.start as usize, expr.span.end as usize);
+            return Ok(Expr::new(ExprKind::Deref { inner: Box::new(expr) }, span));
         }
         self.parse_postfix()
     }

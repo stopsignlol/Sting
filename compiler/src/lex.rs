@@ -43,6 +43,7 @@ pub enum TokenKind {
     Minus,
     Star,
     Slash,
+    Ampersand,
     Eof,
 }
 
@@ -94,6 +95,7 @@ impl TokenKind {
             TokenKind::Minus => "`-`".into(),
             TokenKind::Star => "`*`".into(),
             TokenKind::Slash => "`/`".into(),
+            TokenKind::Ampersand => "`&`".into(),
             TokenKind::Eof => "end of file".into(),
         }
     }
@@ -299,13 +301,7 @@ impl<'a> Lexer<'a> {
                     "unsupported syntax: character literals are not in this compiler slice",
                 ));
             }
-            '&' => {
-                return Err(self.error(
-                    start,
-                    self.pos,
-                    "unsupported syntax `&`; references are not in this compiler slice",
-                ));
-            }
+            '&' => TokenKind::Ampersand,
             '#' | '@' | '$' | '\\' | '?' | '~' | '|' | '^' | '%' => {
                 return Err(self.error(
                     start,

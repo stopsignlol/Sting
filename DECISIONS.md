@@ -35,8 +35,19 @@ cl.exe /nologo /std:c11 /TC /Fe"<out.exe>" /Fo"<out.obj>" "<file.c>"
 **Choice:** Rust-familiar syntax for the implemented subset (`fn`, `let`/`let mut`,
 `return`, braces, `->`, required semicolons). Not Go-like.
 
-**Not frozen:** generics, traits, ownership, memory model, and the rest of the
-surface. Unsupported syntax is a hard error.
+**Not frozen:** generics, traits, the rest of the surface, and the memory model.
+Unsupported syntax is a hard error.
+
+## Ownership (M6 foundation; D3 still open)
+
+**Choice:** a Rust-like move/`&T` checker for this slice. `i32` and unit enums
+are Copy. Structs, arrays, and slices move. Shared `&T` to locals and
+parameters is checked with function-scope lifetimes (scope depth). `&mut T` is
+rejected until it can be implemented correctly.
+
+**This is not D3.** The memory model is still an open PLAN.md hypothesis. This
+checker is allowed to change when D3 is decided. It does not introduce a GC,
+does not freeze aliasing rules, and does not claim a final safety proof.
 
 ## Diagnostics
 
