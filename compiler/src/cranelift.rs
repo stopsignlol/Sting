@@ -12,8 +12,8 @@
 //!   `file_write` args), local/parameter names, unary `-`, binary `+` `-` `*`
 //!   `/`, comparisons, struct literals, field reads, enum variant construction,
 //!   `match` that binds payloads and yields `i32`, calls to those functions
-//!   (`name` or `mod::name`), `file_byte` / `file_write`, and `http_get` /
-//!   `http_get_byte`
+//!   (`name` or `mod::name`), `file_byte` / `file_write`, `http_get` /
+//!   `http_get_byte`, and `http_post` / `http_post_byte`
 //!
 //! `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
 //! Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
@@ -161,7 +161,19 @@ fn collect_fns<'a>(
 fn is_allowed_builtin(key: &str) -> bool {
     matches!(
         key,
-        "file_byte" | "file_write" | "http_get" | "http_get_byte"
+        "file_byte"
+            | "file_write"
+            | "http_get"
+            | "http_get_byte"
+            | "http_post"
+            | "http_post_byte"
+    )
+}
+
+fn is_http_builtin(key: &str) -> bool {
+    matches!(
+        key,
+        "http_get" | "http_get_byte" | "http_post" | "http_post_byte"
     )
 }
 
@@ -199,7 +211,7 @@ fn expr_uses_http(expr: &Expr) -> bool {
                 Some(q) => fn_key(q),
                 None => path.segments.join("::"),
             };
-            key == "http_get" || key == "http_get_byte" || args.iter().any(expr_uses_http)
+            is_http_builtin(&key) || args.iter().any(expr_uses_http)
         }
         ExprKind::UnaryNeg(inner)
         | ExprKind::Comptime { inner, .. }
@@ -621,6 +633,14 @@ struct FileRt {
     file_write: FuncId,
 }
 
+#[derive(Copy, Clone)]
+struct HttpIds {
+    get: FuncId,
+    get_byte: FuncId,
+    post: FuncId,
+    post_byte: FuncId,
+}
+
 #[derive(Clone)]
 enum Local {
     I32(Variable),
@@ -668,6 +688,8 @@ struct LowerEnv<'a> {
     file_write: FuncRef,
     http_get: Option<FuncRef>,
     http_get_byte: Option<FuncRef>,
+    http_post: Option<FuncRef>,
+    http_post_byte: Option<FuncRef>,
     funcs: &'a HashMap<String, FuncRef>,
     strings: &'a HashMap<String, GlobalValue>,
     enums: &'a HashMap<String, EnumLayout>,
@@ -724,9 +746,12 @@ fn emit_object(
         let div0_ref = module.declare_func_in_func(abort.div0, &mut ctx.func);
         let file_byte_ref = module.declare_func_in_func(files.file_byte, &mut ctx.func);
         let file_write_ref = module.declare_func_in_func(files.file_write, &mut ctx.func);
-        let http_get_ref = http_ids.map(|(id, _)| module.declare_func_in_func(id, &mut ctx.func));
+        let http_get_ref = http_ids.map(|h| module.declare_func_in_func(h.get, &mut ctx.func));
         let http_get_byte_ref =
-            http_ids.map(|(_, id)| module.declare_func_in_func(id, &mut ctx.func));
+            http_ids.map(|h| module.declare_func_in_func(h.get_byte, &mut ctx.func));
+        let http_post_ref = http_ids.map(|h| module.declare_func_in_func(h.post, &mut ctx.func));
+        let http_post_byte_ref =
+            http_ids.map(|h| module.declare_func_in_func(h.post_byte, &mut ctx.func));
         let mut funcs: HashMap<String, FuncRef> = HashMap::new();
         for (g, (gid, _)) in fns.iter().zip(declared.iter()) {
             let r = module.declare_func_in_func(*gid, &mut ctx.func);
@@ -743,6 +768,8 @@ fn emit_object(
             file_write: file_write_ref,
             http_get: http_get_ref,
             http_get_byte: http_get_byte_ref,
+            http_post: http_post_ref,
+            http_post_byte: http_post_byte_ref,
             funcs: &funcs,
             strings: &strings,
             enums,
@@ -1026,20 +1053,37 @@ fn import_fn(
         .map_err(|e| format!("declare {name}: {e}"))
 }
 
-fn declare_http_imports(module: &mut ObjectModule) -> Result<(FuncId, FuncId), String> {
+fn declare_http_imports(module: &mut ObjectModule) -> Result<HttpIds, String> {
     let get = import_fn(
         module,
         "http_get",
         &[types::I64, types::I32, types::I64],
         Some(types::I32),
     )?;
-    let byte = import_fn(
+    let get_byte = import_fn(
         module,
         "http_get_byte",
         &[types::I64, types::I32, types::I64, types::I32],
         Some(types::I32),
     )?;
-    Ok((get, byte))
+    let post = import_fn(
+        module,
+        "http_post",
+        &[types::I64, types::I32, types::I64, types::I64],
+        Some(types::I32),
+    )?;
+    let post_byte = import_fn(
+        module,
+        "http_post_byte",
+        &[types::I64, types::I32, types::I64, types::I64, types::I32],
+        Some(types::I32),
+    )?;
+    Ok(HttpIds {
+        get,
+        get_byte,
+        post,
+        post_byte,
+    })
 }
 
 fn define_file_helpers(module: &mut ObjectModule, abort: &AbortIds) -> Result<FileRt, String> {
@@ -1662,6 +1706,25 @@ fn lower_rval(
                 bcx.ins().call(
                     env.http_get_byte.expect("http_get_byte import"),
                     &[host, port, path, index],
+                )
+            } else if key == "http_post" {
+                let host = lower_str(bcx, &args[0], env);
+                let port = lower_i32(bcx, &args[1], vars, env);
+                let path = lower_str(bcx, &args[2], env);
+                let body = lower_str(bcx, &args[3], env);
+                bcx.ins().call(
+                    env.http_post.expect("http_post import"),
+                    &[host, port, path, body],
+                )
+            } else if key == "http_post_byte" {
+                let host = lower_str(bcx, &args[0], env);
+                let port = lower_i32(bcx, &args[1], vars, env);
+                let path = lower_str(bcx, &args[2], env);
+                let body = lower_str(bcx, &args[3], env);
+                let index = lower_i32(bcx, &args[4], vars, env);
+                bcx.ins().call(
+                    env.http_post_byte.expect("http_post_byte import"),
+                    &[host, port, path, body, index],
                 )
             } else {
                 let callee = *env.funcs.get(&key).expect("checker binds callees");

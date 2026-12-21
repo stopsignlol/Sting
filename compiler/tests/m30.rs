@@ -127,16 +127,16 @@ fn cranelift_return_42_still_exits_42() {
 }
 
 #[test]
-fn cranelift_rejects_http_post_no_exe() {
+fn cranelift_rejects_http_header_no_exe() {
     let src = write_src(
-        "http_post",
-        "fn main() -> i32 { return http_post(\"127.0.0.1\", 1, \"/\", \"x\"); }\n",
+        "http_hdr",
+        "fn main() -> i32 { return http_get_header(\"127.0.0.1\", 1, \"/\", \"X-Sting\", \"yes\"); }\n",
     );
-    let out = tmp_name("exe", "http_post").with_extension("exe");
+    let out = tmp_name("exe", "http_hdr").with_extension("exe");
     let output = compile_backend(&src, &out, "cranelift");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let _ = std::fs::remove_file(&src);
-    assert!(!output.status.success(), "HTTP POST must fail: {stderr}");
+    assert!(!output.status.success(), "HTTP header must fail: {stderr}");
     assert!(
         stderr.contains("cranelift backend does not yet support"),
         "{stderr}"

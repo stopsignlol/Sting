@@ -426,3 +426,34 @@ int32_t http_get_byte(char const *host, int32_t port, char const *path, int32_t 
     }
     return (int32_t)(unsigned char)body[index];
 }
+
+int32_t http_post(char const *host, int32_t port, char const *path, char const *body) {
+    char resp[2048];
+    int status;
+    char *resp_body;
+    int body_len;
+    sting_http_exchange(host, port, path, "POST", body, NULL, NULL, resp, (int)sizeof(resp), &status, &resp_body, &body_len);
+    (void)resp_body;
+    (void)body_len;
+    return (int32_t)status;
+}
+
+int32_t http_post_byte(
+    char const *host,
+    int32_t port,
+    char const *path,
+    char const *req_body,
+    int32_t index
+) {
+    char resp[2048];
+    int status;
+    char *body;
+    int body_len;
+    sting_http_exchange(host, port, path, "POST", req_body, NULL, NULL, resp, (int)sizeof(resp), &status, &body, &body_len);
+    (void)status;
+    if (index < 0 || index >= body_len) {
+        fprintf(stderr, "error: http body index out of range\n");
+        exit(1);
+    }
+    return (int32_t)(unsigned char)body[index];
+}
