@@ -9,6 +9,8 @@ pub struct Program {
     pub mono_fns: Vec<MonoFn>,
     /// Instantiated generic structs: (Wrapper<i32>, fields).
     pub mono_structs: Vec<(Ty, Vec<(String, Ty)>)>,
+    /// Trait impl methods, monomorphized as ordinary functions.
+    pub impl_methods: Vec<MonoFn>,
 }
 
 /// One instantiation of a generic `fn`. Not the final Sting generics ABI.
@@ -25,6 +27,8 @@ pub enum Item {
     Struct(StructDef),
     Enum(EnumDef),
     Mod(ModDef),
+    Trait(TraitDef),
+    Impl(ImplDef),
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +39,8 @@ pub struct Function {
     pub name: String,
     pub name_span: Span,
     pub type_params: Vec<String>,
+    /// Parallel to `type_params`: `T: Answer` stores `Some("Answer")`.
+    pub bounds: Vec<Option<String>>,
     pub params: Vec<Param>,
     pub ret: TypeRef,
     pub body: Vec<Stmt>,
@@ -85,6 +91,32 @@ pub struct ModDef {
 }
 
 #[derive(Debug, Clone)]
+pub struct TraitDef {
+    pub vis_pub: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub method: TraitMethod,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraitMethod {
+    pub name: String,
+    pub name_span: Span,
+    pub ret: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplDef {
+    pub trait_name: String,
+    pub trait_span: Span,
+    pub for_ty: TypeRef,
+    pub method: Function,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
     pub ty: TypeRef,
@@ -108,6 +140,8 @@ pub enum TypeKind {
     Slice { elem: Box<TypeKind> },
     /// Shared reference `&T`. `&mut T` is parsed and rejected.
     Ref { inner: Box<TypeKind> },
+    /// Receiver type in `fn get(self)`. Resolved in an `impl`.
+    SelfType,
 }
 
 /// Resolved type, filled by the checker.
@@ -270,6 +304,19 @@ pub enum ExprKind {
         type_args: Vec<TypeRef>,
         /// Resolved instantiation types, filled by the checker.
         inst_tys: Option<Vec<Ty>>,
+    },
+    MethodCall {
+        base: Box<Expr>,
+        method: String,
+        method_span: Span,
+        args: Vec<Expr>,
+        /// Mangled callee path, filled by checker.
+        callee: Option<Vec<String>>,
+        param_tys: Option<Vec<Ty>>,
+    },
+    /// `comptime(expr)` — folded to a constant `i32` by the checker.
+    Comptime {
+        inner: Box<Expr>,
     },
     Field {
         base: Box<Expr>,

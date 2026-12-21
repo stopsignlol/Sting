@@ -2,8 +2,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    Expr, ExprKind, Function, Item, MatchArm, MonoFn, Pat, Path, Program, Stmt, StructDef, Ty,
-    TypeKind, TypeRef,
+    BinOp, Expr, ExprKind, Function, ImplDef, Item, MatchArm, MonoFn, Pat, Path, Program, Stmt,
+    StructDef, TraitDef, Ty, TypeKind, TypeRef,
 };
 use crate::diag::CompileError;
 use crate::span::Span;
@@ -16,7 +16,24 @@ struct FnSig {
     span: Span,
     extern_c: bool,
     type_params: Vec<String>,
+    bounds: Vec<Option<String>>,
     template: Option<Function>,
+}
+
+struct TraitInfo {
+    qual: Vec<String>,
+    vis_pub: bool,
+    method_name: String,
+    ret: Ty,
+}
+
+#[derive(Clone)]
+struct ImplEntry {
+    trait_qual: Vec<String>,
+    method_name: String,
+    self_ty: Ty,
+    ret: Ty,
+    path: Vec<String>,
 }
 
 struct StructInfo {
@@ -40,6 +57,9 @@ struct Tables {
     mono_fns: RefCell<Vec<MonoFn>>,
     seen_mono: RefCell<HashSet<String>>,
     mono_structs: RefCell<Vec<(Ty, Vec<(String, Ty)>)>>,
+    traits: HashMap<String, TraitInfo>,
+    impls: Vec<ImplEntry>,
+    impl_methods: RefCell<Vec<MonoFn>>,
 }
 
 #[derive(Clone)]
@@ -114,6 +134,9 @@ pub fn check(file: &str, src: &str, program: &mut Program) -> Result<(), Compile
         mono_fns: RefCell::new(Vec::new()),
         seen_mono: RefCell::new(HashSet::new()),
         mono_structs: RefCell::new(Vec::new()),
+        traits: HashMap::new(),
+        impls: Vec::new(),
+        impl_methods: RefCell::new(Vec::new()),
     };
     register_names(file, src, &program.items, &[], &mut tables)?;
     fill_signatures(file, src, &program.items, &[], &mut tables)?;
@@ -151,6 +174,7 @@ pub fn check(file: &str, src: &str, program: &mut Program) -> Result<(), Compile
     check_items(file, src, &mut program.items, &[], &tables)?;
     program.mono_fns = tables.mono_fns.into_inner();
     program.mono_structs = tables.mono_structs.into_inner();
+    program.impl_methods = tables.impl_methods.into_inner();
     Ok(())
 }
 
@@ -228,6 +252,7 @@ fn claim_name(
         || tables.structs.contains_key(k)
         || tables.enums.contains_key(k)
         || tables.mods.contains(k)
+        || tables.traits.contains_key(k)
     {
         return Err(CompileError::at(
             file,
@@ -285,6 +310,7 @@ fn register_names(
                         qual,
                         extern_c: f.extern_c,
                         type_params: f.type_params.clone(),
+                        bounds: f.bounds.clone(),
                         template: None,
                     },
                 );
@@ -352,6 +378,22 @@ fn register_names(
                 tables.mods.insert(k);
                 register_names(file, src, &m.items, &qual, tables)?;
             }
+            Item::Trait(t) => {
+                let mut qual = prefix.to_vec();
+                qual.push(t.name.clone());
+                let k = key(&qual);
+                claim_name(file, src, tables, &k, t.name_span)?;
+                tables.traits.insert(
+                    k,
+                    TraitInfo {
+                        vis_pub: t.vis_pub || prefix.is_empty(),
+                        method_name: t.method.name.clone(),
+                        ret: Ty::I32,
+                        qual,
+                    },
+                );
+            }
+            Item::Impl(_) => {}
         }
     }
     Ok(())
@@ -392,6 +434,7 @@ fn fill_signatures(
                 if !f.type_params.is_empty() {
                     let slot = tables.fns.get_mut(&k).unwrap();
                     slot.type_params = f.type_params.clone();
+                    slot.bounds = f.bounds.clone();
                     slot.template = Some(f.clone());
                     slot.params = vec![Ty::I32; f.params.len()];
                     continue;
@@ -496,9 +539,179 @@ fn fill_signatures(
                 qual.push(m.name.clone());
                 fill_signatures(file, src, &m.items, &qual, tables)?;
             }
+            Item::Trait(t) => fill_trait(file, src, t, prefix, tables)?,
+            Item::Impl(imp) => fill_impl(file, src, imp, prefix, tables)?,
         }
     }
     Ok(())
+}
+
+fn fill_trait(
+    file: &str,
+    src: &str,
+    t: &TraitDef,
+    prefix: &[String],
+    tables: &mut Tables,
+) -> Result<(), CompileError> {
+    let mut qual = prefix.to_vec();
+    qual.push(t.name.clone());
+    let k = key(&qual);
+    if matches!(t.method.ret.kind, TypeKind::SelfType) {
+        return Err(CompileError::at(
+            file,
+            src,
+            t.method.ret.span,
+            "`Self` is not allowed as a trait method return type in this compiler slice",
+        ));
+    }
+    let ret = resolve_type(file, src, prefix, &t.method.ret.kind, t.method.ret.span, tables)?;
+    tables.traits.get_mut(&k).unwrap().ret = ret;
+    Ok(())
+}
+
+fn fill_impl(
+    file: &str,
+    src: &str,
+    imp: &ImplDef,
+    prefix: &[String],
+    tables: &mut Tables,
+) -> Result<(), CompileError> {
+    if matches!(imp.for_ty.kind, TypeKind::SelfType) {
+        return Err(CompileError::at(
+            file,
+            src,
+            imp.for_ty.span,
+            "`Self` is not a valid impl type",
+        ));
+    }
+    let for_ty = resolve_type(file, src, prefix, &imp.for_ty.kind, imp.for_ty.span, tables)?;
+    let trait_qual = resolve_trait(file, src, prefix, &imp.trait_name, imp.trait_span, tables)?;
+    let tinfo = tables.traits.get(&key(&trait_qual)).unwrap();
+    if !tinfo.vis_pub && !visible_here(prefix, &tinfo.qual) {
+        return Err(CompileError::at(
+            file,
+            src,
+            imp.trait_span,
+            format!("trait `{}` is private", imp.trait_name),
+        ));
+    }
+    if imp.method.name != tinfo.method_name {
+        return Err(CompileError::at(
+            file,
+            src,
+            imp.method.name_span,
+            format!(
+                "impl method `{}` does not match trait method `{}`",
+                imp.method.name, tinfo.method_name
+            ),
+        ));
+    }
+    let trait_ret = tinfo.ret.clone();
+    let method_name = tinfo.method_name.clone();
+    let self_kind = ty_to_kind(&for_ty);
+    let mut method = imp.method.clone();
+    subst_self_in_types(&mut method, &self_kind);
+    let ret = resolve_type(
+        file,
+        src,
+        prefix,
+        &method.ret.kind,
+        method.ret.span,
+        tables,
+    )?;
+    if ret != trait_ret {
+        return Err(CompileError::at(
+            file,
+            src,
+            method.ret.span,
+            format!(
+                "impl method return type `{}` does not match trait `{}` (`{}`)",
+                ret.display(),
+                trait_qual.join("::"),
+                trait_ret.display()
+            ),
+        ));
+    }
+    if tables
+        .impls
+        .iter()
+        .any(|e| e.self_ty == for_ty && e.trait_qual == trait_qual)
+    {
+        return Err(CompileError::at(
+            file,
+            src,
+            imp.span,
+            format!(
+                "duplicate impl of trait `{}` for `{}`",
+                trait_qual.join("::"),
+                for_ty.display()
+            ),
+        ));
+    }
+    let mut path = trait_qual.clone();
+    path.push(ty_path_seg(&for_ty));
+    path.push(method_name.clone());
+    tables.impls.push(ImplEntry {
+        trait_qual,
+        method_name,
+        self_ty: for_ty,
+        ret,
+        path,
+    });
+    Ok(())
+}
+
+fn resolve_trait(
+    file: &str,
+    src: &str,
+    prefix: &[String],
+    name: &str,
+    span: Span,
+    tables: &Tables,
+) -> Result<Vec<String>, CompileError> {
+    let local = {
+        let mut p = prefix.to_vec();
+        p.push(name.to_string());
+        p
+    };
+    if tables.traits.contains_key(&key(&local)) {
+        return Ok(local);
+    }
+    if tables.traits.contains_key(name) {
+        return Ok(vec![name.to_string()]);
+    }
+    Err(CompileError::at(
+        file,
+        src,
+        span,
+        format!("unknown trait `{name}`"),
+    ))
+}
+
+fn ty_path_seg(ty: &Ty) -> String {
+    match ty {
+        Ty::I32 => "i32".into(),
+        Ty::Struct(p) | Ty::Enum(p) => p.join("_"),
+        Ty::Inst { path, args } => {
+            let mut s = path.join("_");
+            for a in args {
+                s.push('_');
+                s.push_str(&ty_path_seg(a));
+            }
+            s
+        }
+        Ty::Array { elem, len } => format!("a_{}_{len}", ty_path_seg(elem)),
+        Ty::Slice { elem } => format!("s_{}", ty_path_seg(elem)),
+        Ty::Ref { inner } => format!("r_{}", ty_path_seg(inner)),
+    }
+}
+
+fn type_implements(tables: &Tables, ty: &Ty, trait_name: &str) -> bool {
+    tables.impls.iter().any(|e| {
+        &e.self_ty == ty
+            && (e.trait_qual.last().map(|s| s.as_str()) == Some(trait_name)
+                || e.trait_qual.join("::") == trait_name)
+    })
 }
 
 /// Types of later items in the same module may not be collected yet. Resolve
@@ -522,6 +735,12 @@ fn resolve_type(
 ) -> Result<Ty, CompileError> {
     match kind {
         TypeKind::I32 => Ok(Ty::I32),
+        TypeKind::SelfType => Err(CompileError::at(
+            file,
+            src,
+            span,
+            "`self`/`Self` is only valid in an `impl` method (after substitution)",
+        )),
         TypeKind::Ref { inner } => Ok(Ty::Ref {
             inner: Box::new(resolve_type(file, src, prefix, inner, span, tables)?),
         }),
@@ -718,7 +937,19 @@ fn subst_kind(kind: &TypeKind, map: &HashMap<String, TypeKind>) -> TypeKind {
             elem: Box::new(subst_kind(elem, map)),
         },
         TypeKind::I32 => TypeKind::I32,
+        TypeKind::SelfType => {
+            if let Some(repl) = map.get("Self") {
+                return repl.clone();
+            }
+            TypeKind::SelfType
+        }
     }
+}
+
+fn subst_self_in_types(f: &mut Function, self_kind: &TypeKind) {
+    let mut map = HashMap::new();
+    map.insert("Self".into(), self_kind.clone());
+    subst_function(f, &map);
 }
 
 fn subst_typeref(ty: &mut TypeRef, map: &HashMap<String, TypeKind>) {
@@ -789,6 +1020,13 @@ fn subst_expr(expr: &mut crate::ast::Expr, map: &HashMap<String, TypeKind>) {
                 subst_typeref(t, map);
             }
         }
+        ExprKind::MethodCall { base, args, .. } => {
+            subst_expr(base, map);
+            for a in args {
+                subst_expr(a, map);
+            }
+        }
+        ExprKind::Comptime { inner } => subst_expr(inner, map),
         ExprKind::Field { base, .. } => subst_expr(base, map),
         ExprKind::Index { base, index } => {
             subst_expr(base, map);
@@ -935,6 +1173,8 @@ fn check_items(
             Item::Fn(f) => check_fn(file, src, f, prefix, tables)?,
             Item::Struct(s) => fill_struct_types(file, src, s, prefix, tables)?,
             Item::Enum(_) => {}
+            Item::Trait(_) => {}
+            Item::Impl(imp) => check_impl(file, src, imp, prefix, tables)?,
             Item::Mod(m) => {
                 let mut child = prefix.to_vec();
                 child.push(m.name.clone());
@@ -942,6 +1182,30 @@ fn check_items(
             }
         }
     }
+    Ok(())
+}
+
+fn check_impl(
+    file: &str,
+    src: &str,
+    imp: &mut ImplDef,
+    prefix: &[String],
+    tables: &Tables,
+) -> Result<(), CompileError> {
+    let for_ty = resolve_type(file, src, prefix, &imp.for_ty.kind, imp.for_ty.span, tables)?;
+    let self_kind = ty_to_kind(&for_ty);
+    subst_self_in_types(&mut imp.method, &self_kind);
+    check_fn(file, src, &mut imp.method, prefix, tables)?;
+    let entry = tables
+        .impls
+        .iter()
+        .find(|e| e.self_ty == for_ty && e.method_name == imp.method.name)
+        .expect("impl registered in fill_signatures");
+    tables.impl_methods.borrow_mut().push(MonoFn {
+        path: entry.path.clone(),
+        inst: Vec::new(),
+        func: imp.method.clone(),
+    });
     Ok(())
 }
 
@@ -1434,6 +1698,16 @@ impl<'a> Cx<'a> {
         expected: Option<&Ty>,
         access: Access,
     ) -> Result<ExprInfo, CompileError> {
+        if matches!(&expr.kind, ExprKind::Comptime { .. }) {
+            let n = if let ExprKind::Comptime { inner } = &expr.kind {
+                eval_const_i32(self.file, self.src, inner)?
+            } else {
+                unreachable!()
+            };
+            expr.kind = ExprKind::Int(n);
+            expr.ty = Some(Ty::I32);
+            return Ok(ExprInfo::of(Ty::I32));
+        }
         let info = match &mut expr.kind {
             ExprKind::Int(_) => ExprInfo::of(Ty::I32),
             ExprKind::Name(name) => {
@@ -1610,6 +1884,19 @@ impl<'a> Cx<'a> {
                         map.insert(p.clone(), ty_to_kind(a));
                     }
                     let tmpl = sig.template.as_ref().unwrap();
+                    for (bound, ty) in tmpl.bounds.iter().zip(inst.iter()) {
+                        if let Some(tr) = bound {
+                            if !type_implements(self.tables, ty, tr) {
+                                return Err(self.error(
+                                    path.span,
+                                    format!(
+                                        "type `{}` does not implement trait `{tr}`",
+                                        ty.display()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     let mut params = Vec::new();
                     for p in &tmpl.params {
                         let k = subst_kind(&p.ty.kind, &map);
@@ -1677,6 +1964,43 @@ impl<'a> Cx<'a> {
                 *extern_c = is_extern;
                 *inst_tys = inst;
                 ExprInfo::of(ret)
+            }
+            ExprKind::MethodCall {
+                base,
+                method,
+                method_span,
+                args,
+                callee,
+                param_tys,
+            } => {
+                let recv = self.check_expr(base, None, Access::Value)?;
+                if !args.is_empty() {
+                    return Err(self.error(
+                        args[0].span,
+                        "this compiler slice allows only `self` as a method argument",
+                    ));
+                }
+                let found = self
+                    .tables
+                    .impls
+                    .iter()
+                    .find(|e| e.self_ty == recv.ty && e.method_name == *method)
+                    .cloned();
+                let entry = match found {
+                    Some(e) => e,
+                    None => {
+                        return Err(self.error(
+                            *method_span,
+                            format!(
+                                "no method `{method}` on type `{}`",
+                                recv.ty.display()
+                            ),
+                        ));
+                    }
+                };
+                *callee = Some(entry.path);
+                *param_tys = Some(vec![entry.self_ty.clone()]);
+                ExprInfo::of(entry.ret)
             }
             ExprKind::Field {
                 base,
@@ -1975,6 +2299,7 @@ impl<'a> Cx<'a> {
                     len,
                 })
             }
+            ExprKind::Comptime { .. } => unreachable!("folded before match"),
             ExprKind::Match { scrutinee, arms } => {
                 let ty = self.check_match(expr.span, scrutinee, arms, expected)?;
                 ExprInfo::of(ty)
@@ -2179,6 +2504,68 @@ fn resolve_variant(
     Ok((Ty::Enum(qual), discr))
 }
 
+fn eval_const_i32(file: &str, src: &str, expr: &Expr) -> Result<i32, CompileError> {
+    match &expr.kind {
+        ExprKind::Int(n) => Ok(*n),
+        ExprKind::Comptime { inner } => eval_const_i32(file, src, inner),
+        ExprKind::UnaryNeg(inner) => {
+            let v = eval_const_i32(file, src, inner)?;
+            v.checked_neg().ok_or_else(|| {
+                CompileError::at(
+                    file,
+                    src,
+                    expr.span,
+                    "comptime negation overflowed `i32`",
+                )
+            })
+        }
+        ExprKind::Binary { op, left, right } => {
+            let l = eval_const_i32(file, src, left)?;
+            let r = eval_const_i32(file, src, right)?;
+            let overflow = "comptime arithmetic overflowed `i32`";
+            match op {
+                BinOp::Add => l.checked_add(r).ok_or_else(|| {
+                    CompileError::at(file, src, expr.span, overflow)
+                }),
+                BinOp::Sub => l.checked_sub(r).ok_or_else(|| {
+                    CompileError::at(file, src, expr.span, overflow)
+                }),
+                BinOp::Mul => l.checked_mul(r).ok_or_else(|| {
+                    CompileError::at(file, src, expr.span, overflow)
+                }),
+                BinOp::Div => {
+                    if r == 0 {
+                        Err(CompileError::at(
+                            file,
+                            src,
+                            expr.span,
+                            "division by zero in comptime expression",
+                        ))
+                    } else {
+                        l.checked_div(r).ok_or_else(|| {
+                            CompileError::at(file, src, expr.span, overflow)
+                        })
+                    }
+                }
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    Err(CompileError::at(
+                        file,
+                        src,
+                        expr.span,
+                        "comparison operators are not compile-time integers in this compiler slice",
+                    ))
+                }
+            }
+        }
+        _ => Err(CompileError::at(
+            file,
+            src,
+            expr.span,
+            "comptime expression is not a compile-time integer",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2346,6 +2733,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("extern \"C\""), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn comptime_folds_to_int() {
+        let src = "fn main() -> i32 { return comptime(2 + 3 * 4); }";
+        let tokens = lex::tokenize(src).unwrap();
+        let mut program = parse::parse("t.sting", src, &tokens).unwrap();
+        check("t.sting", src, &mut program).unwrap();
+        match &program.first_fn().unwrap().body[0] {
+            crate::ast::Stmt::Return { value, .. } => {
+                assert!(matches!(value.kind, ExprKind::Int(14)), "{:?}", value.kind);
+            }
+            other => panic!("expected return, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trait_method_via_bound_checks() {
+        check_src(
+            "trait Answer { fn get(self) -> i32; } struct Point { x: i32 } impl Answer for Point { fn get(self) -> i32 { return self.x; } } fn through<T: Answer>(x: T) -> i32 { return x.get(); } fn main() -> i32 { return through::<Point>(Point { x: 11 }); }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_method_on_wrong_type() {
+        let err = check_src(
+            "trait Answer { fn get(self) -> i32; } struct Point { x: i32 } struct Other { x: i32 } impl Answer for Point { fn get(self) -> i32 { return self.x; } } fn main() -> i32 { let o: Other = Other { x: 1 }; return o.get(); }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("no method"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn rejects_non_const_comptime() {
+        let err = check_src("fn main() -> i32 { let x: i32 = 1; return comptime(x); }")
+            .unwrap_err();
+        assert!(
+            err.message.contains("compile-time integer"),
+            "{}",
+            err.message
+        );
         assert!(err.render().contains("t.sting:"));
     }
 }

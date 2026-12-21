@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::ast::{
-    BinOp, EnumDef, Expr, ExprKind, Function, Item, MatchArm, ModDef, Pat, Program, Stmt,
-    StructDef, TypeKind, TypeRef,
+    BinOp, EnumDef, Expr, ExprKind, Function, ImplDef, Item, MatchArm, ModDef, Pat, Program, Stmt,
+    StructDef, TraitDef, TypeKind, TypeRef,
 };
 use crate::diag::CompileError;
 use crate::lex;
@@ -78,6 +78,8 @@ impl Formatter {
             Item::Struct(s) => self.struct_def(s),
             Item::Enum(e) => self.enum_def(e),
             Item::Mod(m) => self.mod_def(m),
+            Item::Trait(t) => self.trait_def(t),
+            Item::Impl(imp) => self.impl_def(imp),
         }
     }
 
@@ -96,7 +98,16 @@ impl Formatter {
         self.write(&f.name);
         if !f.type_params.is_empty() {
             self.write("<");
-            self.write(&f.type_params.join(", "));
+            for (i, p) in f.type_params.iter().enumerate() {
+                if i > 0 {
+                    self.write(", ");
+                }
+                self.write(p);
+                if let Some(Some(b)) = f.bounds.get(i) {
+                    self.write(": ");
+                    self.write(b);
+                }
+            }
             self.write(">");
         }
         self.write("(");
@@ -104,9 +115,13 @@ impl Formatter {
             if i > 0 {
                 self.write(", ");
             }
-            self.write(&p.name);
-            self.write(": ");
-            self.ty(&p.ty);
+            if p.name == "self" && matches!(p.ty.kind, TypeKind::SelfType) {
+                self.write("self");
+            } else {
+                self.write(&p.name);
+                self.write(": ");
+                self.ty(&p.ty);
+            }
         }
         self.write(") -> ");
         self.ty(&f.ret);
@@ -122,6 +137,41 @@ impl Formatter {
             self.stmt(s);
             self.newline();
         }
+        self.indent -= 1;
+        self.pad();
+        self.write("}");
+    }
+
+    fn trait_def(&mut self, t: &TraitDef) {
+        self.vis(t.vis_pub);
+        self.write("trait ");
+        self.write(&t.name);
+        self.write(" {");
+        self.newline();
+        self.indent += 1;
+        self.pad();
+        self.write("fn ");
+        self.write(&t.method.name);
+        self.write("(self) -> ");
+        self.ty(&t.method.ret);
+        self.write(";");
+        self.newline();
+        self.indent -= 1;
+        self.pad();
+        self.write("}");
+    }
+
+    fn impl_def(&mut self, imp: &ImplDef) {
+        self.write("impl ");
+        self.write(&imp.trait_name);
+        self.write(" for ");
+        self.ty(&imp.for_ty);
+        self.write(" {");
+        self.newline();
+        self.indent += 1;
+        self.pad();
+        self.function(&imp.method);
+        self.newline();
         self.indent -= 1;
         self.pad();
         self.write("}");
@@ -229,6 +279,7 @@ impl Formatter {
                 self.write("&");
                 self.type_kind(inner);
             }
+            TypeKind::SelfType => self.write("Self"),
         }
     }
 
@@ -416,6 +467,26 @@ impl Formatter {
                     }
                     self.expr(a, 0);
                 }
+                self.write(")");
+            }
+            ExprKind::MethodCall {
+                base, method, args, ..
+            } => {
+                self.expr(base, 5);
+                self.write(".");
+                self.write(method);
+                self.write("(");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.expr(a, 0);
+                }
+                self.write(")");
+            }
+            ExprKind::Comptime { inner } => {
+                self.write("comptime(");
+                self.expr(inner, 0);
                 self.write(")");
             }
             ExprKind::Field { base, field, .. } => {

@@ -57,12 +57,14 @@ Stop at the first error. Print to stderr. Exit 1. Do not call `cl.exe`.
 
 **Choice for this slice:** Rust-like type parameters on `fn` and `struct`,
 explicit turbofish at use sites, and **monomorphization** (one C function /
-struct per instantiation).
+struct per instantiation). One `trait` with one `self` method, one `impl` for
+one type, and either a method call or a `T: Trait` bound. `comptime(expr)` is
+folded by the checker to an `i32`; a non-constant expression is a Sting error.
 
 **This is not D6.** Dictionary passing vs monomorphization vs a mixed model is
-still an open PLAN.md hypothesis. The checker and C names for instantiations
-are allowed to change when D6 is decided. Traits, `impl`, and `comptime` are
-not implemented; the compiler rejects that syntax.
+still an open PLAN.md hypothesis. The checker, C names for instantiations, and
+this traits/comptime slice are allowed to change when D6 is decided. Do not
+treat this as the final Sting generics or traits model.
 
 ## Incremental compiler identity
 

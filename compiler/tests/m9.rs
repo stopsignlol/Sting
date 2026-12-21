@@ -1,4 +1,4 @@
-//! M9: provisional generics (D6 still open).
+//! M9: provisional generics, one trait, comptime integer (D6 still open).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -92,15 +92,53 @@ fn wrong_type_arg_is_sting_error() {
 }
 
 #[test]
-fn trait_is_rejected() {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fail/unsupported_struct.sting");
-    assert_sting_error(&src, "trait", "unsupported");
+fn trait_answer_exits_11() {
+    let src = repo_root().join("examples/trait_answer.sting");
+    let out = tmp_exe("trait_answer");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on trait_answer:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let code = Command::new(&out)
+        .status()
+        .unwrap()
+        .code()
+        .expect("exit code");
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(code, 11);
 }
 
 #[test]
-fn comptime_is_rejected() {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fail/comptime_rejected.sting");
-    assert_sting_error(&src, "comptime", "unsupported");
+fn comptime_int_exits_14() {
+    let src = repo_root().join("examples/comptime_int.sting");
+    let out = tmp_exe("comptime_int");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on comptime_int:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let code = Command::new(&out)
+        .status()
+        .unwrap()
+        .code()
+        .expect("exit code");
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(code, 14);
+}
+
+#[test]
+fn wrong_trait_type_is_sting_error() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fail/wrong_trait_type.sting");
+    assert_sting_error(&src, "wrong_trait_type", "no method");
+}
+
+#[test]
+fn comptime_non_const_is_sting_error() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fail/comptime_not_const.sting");
+    assert_sting_error(&src, "comptime_not_const", "compile-time integer");
 }
 
 #[test]

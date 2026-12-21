@@ -32,12 +32,14 @@
   `examples/std.sting` is an ordinary module file.
 - `sting fmt` is AST-based: comments and original layout are dropped. It does
   not type-check; a type-incorrect program that still parses will be rewritten.
-- Incremental compile is whole-source (crate root + `mod name;` files + a
-  fingerprint of the running compiler binary). It is not function-level.
-- M9 generics are a provisional monomorphizing slice. D6 is open. `trait`,
-  `impl`, and `comptime` are rejected. Turbofish is required; there is no
-  inference. Nested generic bounds, where-clauses, and generic methods are not
-  implemented.
+- Incremental compile is whole-source-v2 (crate root + `mod name;` files + a
+  fingerprint of the running compiler binary). It is not function-level. The
+  compiler id is not version-only.
+- M9 generics are a provisional monomorphizing slice. D6 is open. Turbofish is
+  required; there is no inference. Nested generic bounds, where-clauses, generic
+  methods, generic traits, and multiple methods per trait are not implemented.
+  The one-trait / one-impl / one-method slice and `comptime` integer fold are
+  real, not keyword rejections.
 - PLAN.md's M8 is the memory model and is still blocked on D3. This slice's M8
   is diagnostics / fmt / incremental only.
 - The C backend is intermediate and reversible. Cranelift is not in this crate.

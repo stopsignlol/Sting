@@ -1,0 +1,22 @@
+trait Answer {
+    fn get(self) -> i32;
+}
+
+struct Point {
+    x: i32,
+}
+
+struct Other {
+    x: i32,
+}
+
+impl Answer for Point {
+    fn get(self) -> i32 {
+        return self.x;
+    }
+}
+
+fn main() -> i32 {
+    let o: Other = Other { x: 1 };
+    return o.get();
+}

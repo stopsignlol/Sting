@@ -21,6 +21,9 @@ pub fn emit_c(program: &Program) -> String {
             push_ty(t, &mut arrays, &mut slices);
         }
     }
+    for mf in &program.impl_methods {
+        collect_fn_tys(&mf.func, &mut arrays, &mut slices);
+    }
     for ty in &slices {
         emit_slice_typedef(&mut o, ty);
     }
@@ -37,9 +40,16 @@ pub fn emit_c(program: &Program) -> String {
         o.push_str(&mono_prototype(mf));
         o.push('\n');
     }
+    for mf in &program.impl_methods {
+        o.push_str(&mono_prototype(mf));
+        o.push('\n');
+    }
     o.push('\n');
     emit_functions(&mut o, &program.items, &[]);
     for mf in &program.mono_fns {
+        emit_mono_fn(&mut o, mf);
+    }
+    for mf in &program.impl_methods {
         emit_mono_fn(&mut o, mf);
     }
     o
@@ -214,7 +224,7 @@ fn collect_ty_defs(items: &[Item], arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
                 }
             }
             Item::Mod(m) => collect_ty_defs(&m.items, arrays, slices),
-            Item::Enum(_) => {}
+            Item::Enum(_) | Item::Trait(_) | Item::Impl(_) => {}
         }
     }
 }
@@ -274,6 +284,13 @@ fn walk_expr(expr: &Expr, arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
                 walk_expr(a, arrays, slices);
             }
         }
+        ExprKind::MethodCall { base, args, .. } => {
+            walk_expr(base, arrays, slices);
+            for a in args {
+                walk_expr(a, arrays, slices);
+            }
+        }
+        ExprKind::Comptime { inner } => walk_expr(inner, arrays, slices),
         ExprKind::Field { base, .. } => walk_expr(base, arrays, slices),
         ExprKind::Index { base, index } => {
             walk_expr(base, arrays, slices);
@@ -582,6 +599,20 @@ fn emit_expr(expr: &Expr) -> String {
             };
             format!("{name}({list})")
         }
+        ExprKind::MethodCall {
+            base,
+            callee,
+            param_tys,
+            ..
+        } => {
+            let q = callee.as_ref().expect("method callee filled by checker");
+            let recv = match param_tys.as_ref().and_then(|p| p.first()) {
+                Some(t) => emit_as(base, t),
+                None => emit_expr(base),
+            };
+            format!("{}({recv})", c_fn_name(q))
+        }
+        ExprKind::Comptime { inner } => emit_expr(inner),
         ExprKind::Field { base, field, .. } => {
             if matches!(base.ty, Some(Ty::Ref { .. })) {
                 format!("({})->{}", emit_expr(base), c_field(field))
@@ -680,5 +711,12 @@ mod tests {
         assert!(!c.contains("static int32_t putchar"), "{c}");
         assert!(!c.contains("sting_putchar"), "{c}");
         assert!(c.contains("putchar(65)"), "{c}");
+    }
+
+    #[test]
+    fn comptime_emits_folded_int() {
+        let c = c_for("fn main() -> i32 { return comptime(2 + 3 * 4); }");
+        assert!(c.contains("return 14;"), "{c}");
+        assert!(!c.contains("comptime"), "{c}");
     }
 }

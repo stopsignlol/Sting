@@ -1,8 +1,8 @@
 # Roadmap
 
-Compiler-slice milestones. M0–M8 passed. M9 is a **partial** generics slice
-(D6 still open). Later rows are not a commitment to implement next without the
-owner.
+Compiler-slice milestones. M0–M9 passed. M9 is a **provisional** generics /
+one-trait / comptime-integer slice (D6 still open). Later rows are not a
+commitment to implement next without the owner.
 
 | ID | Deliverable | Status |
 |---|---|---|
@@ -15,11 +15,11 @@ owner.
 | M6 | Ownership and borrowing (foundation; D3 still open) | **passed** |
 | M7 | `extern "C"` FFI and a tiny CRT `std` module | **passed** |
 | M8 | JSON diagnostics, `sting fmt`, whole-source incremental | **passed** |
-| M9 | Provisional generics (`fn id<T>`, `struct Wrapper<T>`); traits/comptime rejected | **partial** |
+| M9 | Provisional generics (`fn id<T>`, `struct Wrapper<T>`), one trait+impl, comptime `i32` | **passed** (D6 open) |
 | M10 | `std.core` / `std.sys` | not started |
 | M11 | Contracts (`requires` / `ensures`) | not started |
 | M12 | Replace or keep the C backend after D11 (Cranelift vs C, PLAN.md §12) | not started |
 
-Do not implement traits, comptime, std.net, proof, or a larger stdlib unless
-the owner asks. The C backend stays until an explicit backend swap. D3 and D6
-are still open.
+Do not expand traits/comptime, and do not implement std.net, proof, or a larger
+stdlib unless the owner asks. The C backend stays until an explicit backend
+swap. D3 and D6 are still open. Do not declare the generics model final.

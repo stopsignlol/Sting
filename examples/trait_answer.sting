@@ -1,0 +1,21 @@
+trait Answer {
+    fn get(self) -> i32;
+}
+
+struct Point {
+    x: i32,
+}
+
+impl Answer for Point {
+    fn get(self) -> i32 {
+        return self.x;
+    }
+}
+
+fn through<T: Answer>(x: T) -> i32 {
+    return x.get();
+}
+
+fn main() -> i32 {
+    return through::<Point>(Point { x: 11 });
+}

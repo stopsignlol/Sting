@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::ast::{
-    EnumDef, EnumVariant, Expr, ExprKind, FieldInit, Function, Item, MatchArm, ModDef, Param, Pat,
-    Path as AstPath, Program, Stmt, StructDef, StructField, TypeKind, TypeRef,
+    EnumDef, EnumVariant, Expr, ExprKind, FieldInit, Function, ImplDef, Item, MatchArm, ModDef,
+    Param, Pat, Path as AstPath, Program, Stmt, StructDef, StructField, TraitDef, TraitMethod,
+    TypeKind, TypeRef,
 };
 use crate::diag::CompileError;
 use crate::lex::{self, Token, TokenKind};
@@ -112,6 +113,7 @@ impl<'a> Parser<'a> {
             loaded_mods: std::mem::take(&mut self.loaded_mods),
             mono_fns: Vec::new(),
             mono_structs: Vec::new(),
+            impl_methods: Vec::new(),
         })
     }
 
@@ -141,33 +143,35 @@ impl<'a> Parser<'a> {
         };
         self.reject_unsupported()?;
         match self.peek_kind() {
-            TokenKind::Fn => Ok(Item::Fn(self.parse_function(vis_pub)?)),
+            TokenKind::Fn => Ok(Item::Fn(self.parse_function(vis_pub, false)?)),
             TokenKind::Extern => Ok(Item::Fn(self.parse_extern_fn(vis_pub)?)),
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct(vis_pub)?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum(vis_pub)?)),
             TokenKind::Mod => Ok(Item::Mod(self.parse_mod(vis_pub)?)),
+            TokenKind::Trait => Ok(Item::Trait(self.parse_trait(vis_pub)?)),
+            TokenKind::Impl => Ok(Item::Impl(self.parse_impl(vis_pub)?)),
             TokenKind::Str(_) => Err(self.error(
                 self.peek().span,
                 "string literals are not in this compiler slice (except `extern \"C\"`)",
             )),
             TokenKind::Ident(name) => Err(self.error(
                 self.peek().span,
-                format!("expected item (`fn`, `struct`, `enum`, `mod`, or `extern`), found identifier `{name}`"),
+                format!(                    "expected item (`fn`, `struct`, `enum`, `mod`, `extern`, `trait`, or `impl`), found identifier `{name}`"),
             )),
             _ => Err(self.error(
                 self.peek().span,
                 format!(
-                    "expected item (`fn`, `struct`, `enum`, `mod`, or `extern`), found {}",
+                    "expected item (`fn`, `struct`, `enum`, `mod`, `extern`, `trait`, or `impl`), found {}",
                     self.peek_kind().describe()
                 ),
             )),
         }
     }
 
-    fn parse_function(&mut self, vis_pub: bool) -> Result<Function, CompileError> {
+    fn parse_function(&mut self, vis_pub: bool, in_impl: bool) -> Result<Function, CompileError> {
         let start = self.expect(TokenKind::Fn, "`fn`")?;
         let (name, name_span) = self.expect_ident()?;
-        let type_params = self.parse_opt_type_params()?;
+        let (type_params, bounds) = self.parse_opt_fn_type_params()?;
         self.expect(TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
         if !matches!(self.peek_kind(), TokenKind::RParen) {
@@ -184,6 +188,26 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen, "`)`")?;
+        if !in_impl && params.iter().any(|p| p.name == "self") {
+            return Err(self.error(
+                params.iter().find(|p| p.name == "self").unwrap().span,
+                "`self` is only allowed as a parameter in `impl` methods",
+            ));
+        }
+        if in_impl {
+            if params.len() != 1 || params[0].name != "self" {
+                return Err(self.error(
+                    name_span,
+                    "impl method must take `self` as its only parameter",
+                ));
+            }
+            if !type_params.is_empty() {
+                return Err(self.error(
+                    name_span,
+                    "generic impl methods are not in this compiler slice",
+                ));
+            }
+        }
         self.expect(TokenKind::Arrow, "`->`")?;
         let ret = self.parse_type()?;
         self.expect(TokenKind::LBrace, "`{`")?;
@@ -195,9 +219,99 @@ impl<'a> Parser<'a> {
             name,
             name_span,
             type_params,
+            bounds,
             params,
             ret,
             body,
+            span: Span::new(start.start as usize, end.end as usize),
+        })
+    }
+
+    fn parse_trait(&mut self, vis_pub: bool) -> Result<TraitDef, CompileError> {
+        let start = self.expect(TokenKind::Trait, "`trait`")?;
+        let (name, name_span) = self.expect_ident()?;
+        if matches!(self.peek_kind(), TokenKind::Lt) {
+            return Err(self.error(
+                self.peek().span,
+                "generic traits are not in this compiler slice",
+            ));
+        }
+        self.expect(TokenKind::LBrace, "`{` after trait name")?;
+        if matches!(self.peek_kind(), TokenKind::RBrace) {
+            return Err(self.error(
+                self.peek().span,
+                "trait must declare exactly one method",
+            ));
+        }
+        let method = self.parse_trait_method()?;
+        if !matches!(self.peek_kind(), TokenKind::RBrace) {
+            return Err(self.error(
+                self.peek().span,
+                "this compiler slice allows one method per trait",
+            ));
+        }
+        let end = self.expect(TokenKind::RBrace, "`}`")?;
+        Ok(TraitDef {
+            vis_pub,
+            name,
+            name_span,
+            method,
+            span: Span::new(start.start as usize, end.end as usize),
+        })
+    }
+
+    fn parse_trait_method(&mut self) -> Result<TraitMethod, CompileError> {
+        let start = self.expect(TokenKind::Fn, "`fn`")?;
+        let (name, name_span) = self.expect_ident()?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        if !matches!(self.peek_kind(), TokenKind::SelfValue) {
+            return Err(self.error(
+                self.peek().span,
+                "trait method must take `self` as its only parameter",
+            ));
+        }
+        self.bump();
+        self.expect(TokenKind::RParen, "`)` after `self`")?;
+        self.expect(TokenKind::Arrow, "`->`")?;
+        let ret = self.parse_type()?;
+        if matches!(self.peek_kind(), TokenKind::LBrace) {
+            return Err(self.error(
+                self.peek().span,
+                "trait method must be a declaration ending with `;`",
+            ));
+        }
+        let end = self.expect_semi("after trait method")?;
+        Ok(TraitMethod {
+            name,
+            name_span,
+            ret,
+            span: Span::new(start.start as usize, end.end as usize),
+        })
+    }
+
+    fn parse_impl(&mut self, vis_pub: bool) -> Result<ImplDef, CompileError> {
+        let _ = vis_pub;
+        let start = self.expect(TokenKind::Impl, "`impl`")?;
+        let (trait_name, trait_span) = self.expect_ident()?;
+        self.expect(TokenKind::For, "`for` after trait name")?;
+        let for_ty = self.parse_type()?;
+        self.expect(TokenKind::LBrace, "`{` after impl type")?;
+        if matches!(self.peek_kind(), TokenKind::RBrace) {
+            return Err(self.error(self.peek().span, "impl must define the trait method"));
+        }
+        let method = self.parse_function(false, true)?;
+        if !matches!(self.peek_kind(), TokenKind::RBrace) {
+            return Err(self.error(
+                self.peek().span,
+                "this compiler slice allows one method per impl",
+            ));
+        }
+        let end = self.expect(TokenKind::RBrace, "`}`")?;
+        Ok(ImplDef {
+            trait_name,
+            trait_span,
+            for_ty,
+            method,
             span: Span::new(start.start as usize, end.end as usize),
         })
     }
@@ -251,6 +365,12 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::RParen, "`)`")?;
         self.expect(TokenKind::Arrow, "`->`")?;
         let ret = self.parse_type()?;
+        if params.iter().any(|p| p.name == "self") {
+            return Err(self.error(
+                params.iter().find(|p| p.name == "self").unwrap().span,
+                "`self` is not allowed on `extern \"C\"` functions",
+            ));
+        }
         if matches!(self.peek_kind(), TokenKind::LBrace) {
             return Err(self.error(
                 self.peek().span,
@@ -264,6 +384,7 @@ impl<'a> Parser<'a> {
             name,
             name_span,
             type_params: Vec::new(),
+            bounds: Vec::new(),
             params,
             ret,
             body: Vec::new(),
@@ -273,6 +394,18 @@ impl<'a> Parser<'a> {
 
     fn parse_param(&mut self) -> Result<Param, CompileError> {
         self.reject_unsupported()?;
+        if matches!(self.peek_kind(), TokenKind::SelfValue) {
+            let span = self.bump().span;
+            return Ok(Param {
+                name: "self".into(),
+                ty: TypeRef {
+                    kind: TypeKind::SelfType,
+                    span,
+                    resolved: None,
+                },
+                span,
+            });
+        }
         let (name, name_span) = self.expect_ident()?;
         self.expect(TokenKind::Colon, "`:` after parameter name")?;
         let ty = self.parse_type()?;
@@ -485,6 +618,14 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if matches!(self.peek_kind(), TokenKind::SelfValue) {
+            let span = self.bump().span;
+            return Ok(TypeRef {
+                kind: TypeKind::SelfType,
+                span,
+                resolved: None,
+            });
+        }
         let path = self.parse_path()?;
         if matches!(self.peek_kind(), TokenKind::Lt) {
             let (args, gspan) = self.parse_generic_args()?;
@@ -531,11 +672,23 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_opt_type_params(&mut self) -> Result<Vec<String>, CompileError> {
+        let (params, bounds) = self.parse_opt_fn_type_params()?;
+        if bounds.iter().any(|b| b.is_some()) {
+            return Err(self.error(
+                self.peek().span,
+                "trait bounds are only allowed on function type parameters",
+            ));
+        }
+        Ok(params)
+    }
+
+    fn parse_opt_fn_type_params(&mut self) -> Result<(Vec<String>, Vec<Option<String>>), CompileError> {
         if !matches!(self.peek_kind(), TokenKind::Lt) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         self.bump();
         let mut params = Vec::new();
+        let mut bounds = Vec::new();
         if matches!(self.peek_kind(), TokenKind::Gt) {
             return Err(self.error(self.peek().span, "expected type parameter name"));
         }
@@ -544,7 +697,15 @@ impl<'a> Parser<'a> {
             if params.iter().any(|p| p == &name) {
                 return Err(self.error(span, format!("duplicate type parameter `{name}`")));
             }
+            let bound = if matches!(self.peek_kind(), TokenKind::Colon) {
+                self.bump();
+                let (trait_name, _) = self.expect_ident()?;
+                Some(trait_name)
+            } else {
+                None
+            };
             params.push(name);
+            bounds.push(bound);
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 self.bump();
                 if matches!(self.peek_kind(), TokenKind::Gt) {
@@ -555,7 +716,7 @@ impl<'a> Parser<'a> {
             break;
         }
         self.expect(TokenKind::Gt, "`>` after type parameters")?;
-        Ok(params)
+        Ok((params, bounds))
     }
 
     fn parse_generic_args(&mut self) -> Result<(Vec<TypeRef>, Span), CompileError> {
@@ -829,15 +990,52 @@ impl<'a> Parser<'a> {
                 TokenKind::Dot => {
                     self.bump();
                     let (field, field_span) = self.expect_ident()?;
-                    let span = Span::new(expr.span.start as usize, field_span.end as usize);
-                    expr = Expr::new(
-                        ExprKind::Field {
-                            base: Box::new(expr),
-                            field,
-                            field_span,
-                        },
-                        span,
-                    );
+                    if matches!(self.peek_kind(), TokenKind::LParen) {
+                        self.bump();
+                        let mut args = Vec::new();
+                        if !matches!(self.peek_kind(), TokenKind::RParen) {
+                            loop {
+                                args.push(self.parse_expr()?);
+                                if matches!(self.peek_kind(), TokenKind::Comma) {
+                                    self.bump();
+                                    if matches!(self.peek_kind(), TokenKind::RParen) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        let end = self.expect(TokenKind::RParen, "`)` after method arguments")?;
+                        if !args.is_empty() {
+                            return Err(self.error(
+                                args[0].span,
+                                "this compiler slice allows only `self` as a method argument",
+                            ));
+                        }
+                        let span = Span::new(expr.span.start as usize, end.end as usize);
+                        expr = Expr::new(
+                            ExprKind::MethodCall {
+                                base: Box::new(expr),
+                                method: field,
+                                method_span: field_span,
+                                args,
+                                callee: None,
+                                param_tys: None,
+                            },
+                            span,
+                        );
+                    } else {
+                        let span = Span::new(expr.span.start as usize, field_span.end as usize);
+                        expr = Expr::new(
+                            ExprKind::Field {
+                                base: Box::new(expr),
+                                field,
+                                field_span,
+                            },
+                            span,
+                        );
+                    }
                 }
                 TokenKind::LBracket => {
                     self.bump();
@@ -872,6 +1070,22 @@ impl<'a> Parser<'a> {
             TokenKind::Int(n) => {
                 self.bump();
                 Ok(Expr::new(ExprKind::Int(*n), tok.span))
+            }
+            TokenKind::SelfValue => {
+                self.bump();
+                Ok(Expr::new(ExprKind::Name("self".into()), tok.span))
+            }
+            TokenKind::Comptime => {
+                self.bump();
+                self.expect(TokenKind::LParen, "`(` after `comptime`")?;
+                let inner = self.parse_expr()?;
+                let end = self.expect(TokenKind::RParen, "`)` after comptime expression")?;
+                Ok(Expr::new(
+                    ExprKind::Comptime {
+                        inner: Box::new(inner),
+                    },
+                    Span::new(tok.span.start as usize, end.end as usize),
+                ))
             }
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::LBracket => self.parse_array_lit(),

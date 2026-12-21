@@ -16,6 +16,11 @@ pub enum TokenKind {
     Mod,
     Pub,
     Extern,
+    Trait,
+    Impl,
+    For,
+    SelfValue,
+    Comptime,
     Ident(String),
     Int(i32),
     /// ABI string, currently only `"C"` is accepted by the parser.
@@ -72,6 +77,11 @@ impl TokenKind {
             TokenKind::Mod => "`mod`".into(),
             TokenKind::Pub => "`pub`".into(),
             TokenKind::Extern => "`extern`".into(),
+            TokenKind::Trait => "`trait`".into(),
+            TokenKind::Impl => "`impl`".into(),
+            TokenKind::For => "`for`".into(),
+            TokenKind::SelfValue => "`self`".into(),
+            TokenKind::Comptime => "`comptime`".into(),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
             TokenKind::Int(n) => format!("integer `{n}`"),
             TokenKind::Str(s) => format!("string `{s}`"),
@@ -107,9 +117,9 @@ impl TokenKind {
 }
 
 const UNSUPPORTED: &[&str] = &[
-    "as", "async", "await", "bool", "box", "break", "const", "comptime", "continue", "crate",
-    "dyn", "false", "for", "i64", "impl", "in", "loop", "macro", "move", "ref", "self",
-    "Self", "static", "str", "super", "trait", "true", "try", "type", "typeof", "u32", "u64",
+    "as", "async", "await", "bool", "box", "break", "const", "continue", "crate",
+    "dyn", "false", "i64", "in", "loop", "macro", "move", "ref",
+    "Self", "static", "str", "super", "true", "try", "type", "typeof", "u32", "u64",
     "union", "unsafe", "use", "usize", "where", "yield",
 ];
 
@@ -374,6 +384,11 @@ impl<'a> Lexer<'a> {
             "mod" => TokenKind::Mod,
             "pub" => TokenKind::Pub,
             "extern" => TokenKind::Extern,
+            "trait" => TokenKind::Trait,
+            "impl" => TokenKind::Impl,
+            "for" => TokenKind::For,
+            "self" => TokenKind::SelfValue,
+            "comptime" => TokenKind::Comptime,
             other if UNSUPPORTED.contains(&other) => TokenKind::Unsupported(other.to_string()),
             other => TokenKind::Ident(other.to_string()),
         };

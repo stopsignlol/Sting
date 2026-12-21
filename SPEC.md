@@ -11,15 +11,18 @@ exit code is `main`'s return value.
 
 ```
 program     := item*
-item        := "pub"? (fn | extern_fn | struct | enum | mod)
-fn          := "fn" ident type_params? "(" params? ")" "->" type "{" stmt* "}"
+item        := "pub"? (fn | extern_fn | struct | enum | mod | trait | impl)
+fn          := "fn" ident fn_type_params? "(" params? ")" "->" type "{" stmt* "}"
 extern_fn   := "extern" "\"C\"" "fn" ident "(" params? ")" "->" type ";"
 struct      := "struct" ident type_params? "{" fields "}"
 type_params := "<" ident ("," ident)* ","? ">"
+fn_type_params := "<" ident (":" ident)? ("," ident (":" ident)?)* ","? ">"
+trait       := "trait" ident "{" "fn" ident "(" "self" ")" "->" type ";" "}"
+impl        := "impl" ident "for" type "{" fn "}"
 enum        := "enum" ident "{" ident ("," ident)* ","? "}"
 mod         := "mod" ident "{" item* "}" | "mod" ident ";"
 params      := param ("," param)*
-param       := ident ":" type
+param       := ident ":" type | "self"
 fields      := ident ":" type ("," ident ":" type)* ","?
 type        := "i32" | "&" type | path type_args? | "[" type ";" int "]" | "[" type "]"
 type_args   := "<" type ("," type)* ","? ">"
@@ -34,8 +37,8 @@ cmp         := add (("==" | "!=" | "<" | "<=" | ">" | ">=") add)*
 add         := mul (("+" | "-") mul)*
 mul         := unary (("*" | "/") unary)*
 unary       := "-" unary | "&" unary | "*" unary | postfix
-postfix     := primary ("." ident | "[" expr "]")*
-primary     := int | path call_or_struct_or_var | "(" expr ")" | "[" expr,* "]" | match
+postfix     := primary ("." ident ("(" args? ")")? | "[" expr "]")*
+primary     := int | "self" | "comptime" "(" expr ")" | path call_or_struct_or_var | "(" expr ")" | "[" expr,* "]" | match
 call        := path turbofish? "(" args? ")"
 struct_lit  := path turbofish? "{" ident ":" expr,* "}"
 turbofish   := "::" type_args
@@ -83,9 +86,16 @@ path        := ident ("::" ident)*
   require a turbofish (`id::<i32>(x)`, `Wrapper::<i32> { value: x }`). Missing
   or wrong type arguments are Sting errors with `file:line:col`. Instantiation
   is **monomorphization** in this slice. That is not the final Sting generics
-  model (dictionary passing vs monomorphization is not decided). `trait`,
-  `impl`, and `comptime` are rejected. Generic `extern "C"` and generic `main`
-  are rejected.
+  model (dictionary passing vs monomorphization is not decided). Generic
+  `extern "C"` and generic `main` are rejected.
+- **Traits (smallest slice; D6 is open):** one `trait` with one method
+  `fn name(self) -> T;`, one `impl Trait for Type` with a matching method,
+  and a call `x.name()` or through a bound `fn f<T: Trait>(x: T)`. A method
+  call on a type with no impl is a Sting error. This is not a traits model.
+- **Comptime:** `comptime(expr)` is folded by the checker to an `i32` constant
+  (`+`, `-`, `*`, `/`, unary `-`, nested `comptime`, integer literals). If the
+  expression cannot be evaluated at compile time, it is a Sting error. The
+  folded value is a runtime constant (printed or returned).
 
 ## Ownership (M6 foundation; D3 is open)
 
@@ -107,13 +117,14 @@ change when D3 is decided.
 
 ## Unsupported (hard error, never ignored)
 
-- `&mut`, lifetimes syntax, `ref`, `self`
-- `impl`, `trait`, `comptime` (not implemented; rejected, never ignored)
-- Enum / struct payloads, tuples, methods, `..` update syntax
+- `&mut`, lifetimes syntax, `ref`
+- Generic traits, multiple methods per trait/impl, trait objects, `dyn`
+- Enum / struct payloads, tuples, `..` update syntax
+- Extra method arguments (only `self` is allowed)
 - Other types (`i64`, `bool`, `str`, raw pointers)
 - String and character literals (except the ABI token `"C"`), hex/binary/float literals
 - Other ABIs (`extern "Rust"`), extern functions with bodies, extern non-`i32` types
-- `for`, `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`
+- `for` loops (the `for` token is only used in `impl Trait for Type`), `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`
 - Logical `!` / `&&` / `||`
 - Implicit returns, omitted types, omitted semicolons
 - Returning a slice (would dangle); slice parameters are allowed. A function
@@ -139,17 +150,17 @@ are dropped. `mod name;` stays a file module; it is not inlined.
 A successful compile writes `<output.exe>.sting-inc` next to the exe. The
 sidecar records:
 
-- cache format `whole-source-v1`
-- compiler id (`CARGO_PKG_VERSION` plus that format string)
+- cache format `whole-source-v2`
+- compiler id: `CARGO_PKG_VERSION` + that format string + FNV-1a of the
+  **running compiler binary** (`current_exe` bytes), as `len:hex`
 - crate-root path
 - FNV-1a of the **bytes** of the crate root and every file loaded by `mod name;`
 
 A later compile of the same root to the same `-o` path reuses the exe (skips
 lex, check, codegen, and `cl.exe`) when those fields still match. A source
 byte change, a missing sidecar/exe, a different root path, or a compiler-id
-change compiles from scratch. This is **not** function-level incremental
-compilation. The compiler id includes a fingerprint of the **running compiler
-binary** (`current_exe` bytes), not only `CARGO_PKG_VERSION`.
+change (including a rebuilt `sting.exe`) compiles from scratch. This is **not**
+function-level incremental compilation. The compiler id is not version-only.
 
 ## Semantics that are still open
 
