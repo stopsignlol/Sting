@@ -794,6 +794,7 @@ fn resolve_type(
 ) -> Result<Ty, CompileError> {
     match kind {
         TypeKind::I32 => Ok(Ty::I32),
+        TypeKind::Str => Ok(Ty::Str),
         TypeKind::SelfType => Err(CompileError::at(
             file,
             src,
@@ -996,6 +997,7 @@ fn subst_kind(kind: &TypeKind, map: &HashMap<String, TypeKind>) -> TypeKind {
             elem: Box::new(subst_kind(elem, map)),
         },
         TypeKind::I32 => TypeKind::I32,
+        TypeKind::Str => TypeKind::Str,
         TypeKind::SelfType => {
             if let Some(repl) = map.get("Self") {
                 return repl.clone();
@@ -1135,6 +1137,7 @@ fn subst_expr(expr: &mut crate::ast::Expr, map: &HashMap<String, TypeKind>) {
 fn ty_to_kind(ty: &Ty) -> TypeKind {
     match ty {
         Ty::I32 => TypeKind::I32,
+        Ty::Str => TypeKind::Str,
         Ty::Struct(p) | Ty::Enum(p) => TypeKind::Named(Path {
             segments: p.clone(),
             span: Span::point(0),
@@ -1156,10 +1159,6 @@ fn ty_to_kind(ty: &Ty) -> TypeKind {
         Ty::Ref { inner } => TypeKind::Ref {
             inner: Box::new(ty_to_kind(inner)),
         },
-        Ty::Str => TypeKind::Named(Path {
-            segments: vec!["str".into()],
-            span: Span::point(0),
-        }),
     }
 }
 
@@ -3052,6 +3051,7 @@ mod tests {
         check_src("fn main() -> i32 { return http_get(\"127.0.0.1\", 1, \"/\"); }").unwrap();
         check_src("fn main() -> i32 { return http_get_byte(\"127.0.0.1\", 1, \"/\", 0); }")
             .unwrap();
+        check_src("fn main() -> i32 { let s: str = \"hi\"; return thread_val(9); }").unwrap();
         check_src("fn main() -> i32 { return thread_val(9); }").unwrap();
     }
 
@@ -3070,6 +3070,24 @@ mod tests {
     fn string_literal_is_not_i32() {
         let err = check_src("fn main() -> i32 { return \"x\"; }").unwrap_err();
         assert!(err.message.contains("str"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn str_let_param_and_return_check() {
+        check_src(
+            "fn wrap(s: str) -> str { return s; } fn main() -> i32 { let s: str = \"hi\"; let t: str = wrap(s); return 11; }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn constant_array_index_oob_is_compile_error() {
+        let err = check_src(
+            "fn main() -> i32 { let a: [i32; 2] = [1, 2]; return a[2]; }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("out of bounds"), "{}", err.message);
         assert!(err.render().contains("t.sting:"));
     }
 }

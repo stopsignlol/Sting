@@ -25,7 +25,7 @@ mod         := "mod" ident "{" item* "}" | "mod" ident ";"
 params      := param ("," param)*
 param       := ident ":" type | "self"
 fields      := ident ":" type ("," ident ":" type)* ","?
-type        := "i32" | "&" type | path type_args? | "[" type ";" int "]" | "[" type "]"
+type        := "i32" | "str" | "&" type | path type_args? | "[" type ";" int "]" | "[" type "]"
 type_args   := "<" type ("," type)* ","? ">"
 stmt        := let | assign | return | if | while | expr ";"
 let         := "let" "mut"? ident ":" type "=" expr ";"
@@ -69,7 +69,10 @@ path        := ident ("::" ident)*
 - `[T; N]` is a fixed array, `N > 0`. `[T]` is a slice (pointer + length). An
   array may be passed where a slice of the same element type is expected.
   Indexing is `a[i]` with an `i32` index. Constant indexes on arrays
-  are bounds-checked at compile time.
+  that are out of range are compile-time Sting errors. Non-constant
+  array and slice indexes are checked at run time: an out-of-range index
+  prints `error: index out of bounds` to stderr and `exit(1)`. It must not
+  read arbitrary memory.
 - `mod name { ... }` is an inline module. `mod name;` loads `name.sting` from the
   directory of the file that contains the `mod` item. Cross-module calls use
   `path::fn`. Items in a submodule are private unless marked `pub`. Crate-root
@@ -81,11 +84,11 @@ path        := ident ("::" ident)*
 - There is no compiler-injected `std` search path. `examples/std.sting` is a
   real Sting file (`pub extern "C" fn putchar` / `abs`) loaded with `mod std;`
   from the same directory.
-- **String literals (narrow):** `"..."` is an expression of type `str` (a
-  pointer to static bytes). Escapes are still rejected. The type name `str` is
-  still an unsupported keyword, so a literal cannot be stored in a `let` (lets
-  require a written type). Literals are arguments to the builtins below. This
-  is not a string type, concatenation, or UTF-8 API.
+- **`str`:** `"..."` is a `str` (pointer to static bytes). Escapes are still
+  rejected. `str` may be used as a local, parameter, or return type
+  (`let s: str = "hi";`). It is Copy. Using `str` where `i32` is required is
+  a Sting error. Builtin path/host/payload arguments still take `str`. This
+  is not concatenation, indexing, or a UTF-8 API.
 - **M12 builtins (crate-root, always in scope):**
   - `file_byte(path, index) -> i32` — open `path` (`str`) as a local file,
     return the byte at `index` (`i32`) as `i32` (0–255). A missing file, a
@@ -94,15 +97,15 @@ path        := ident ("::" ident)*
     does not embed an example filename.
   - `tcp_ask(host, port, msg) -> i32` — TCP connect to `host`:`port`, send
     the bytes of `msg`, read one response byte, return it as `i32`. `host` is
-    a string literal (dotted IPv4). The helper does **not** hardcode
-    127.0.0.1; the program names the host. Empty `host` prints
-    `error: missing tcp host` and `exit(1)`. A string that is not an IPv4
-    address prints `error: invalid tcp host` and `exit(1)` (no DNS lookup).
-    Connection failure prints `error: connection refused` and `exit(1)`.
-    There is no host allowlist, public-internet client, TLS, proxy, scanner,
-    or DNS resolver.
+    a `str`: dotted IPv4 (`inet_pton`) or a hostname resolved with the
+    system resolver (`getaddrinfo`, IPv4 only). The helper does **not**
+    hardcode 127.0.0.1. Empty `host` prints `error: missing tcp host` and
+    `exit(1)`. A name that does not resolve prints `error: host not found`
+    and `exit(1)`. Connection failure prints `error: connection refused`
+    and `exit(1)`. Tests use `localhost` or `127.0.0.1` only.
+    There is no host allowlist, public-internet client, TLS, proxy, or scanner.
   - `http_get(host, port, path) -> i32` — HTTP/1.1 GET on the same TCP connect
-    path as `tcp_ask`. `host` is dotted IPv4, `path` is an origin-form path
+    path as `tcp_ask`. `host` is dotted IPv4 or a resolvable hostname, `path` is an origin-form path
     starting with `/` (empty path means `/`). Sends
     `GET path HTTP/1.1` plus `Host` and `Connection: close`. Returns the
     numeric status code from the status line (`HTTP/1.x NNN`). A response
@@ -157,7 +160,7 @@ path        := ident ("::" ident)*
 This is **not** the final Sting memory model. D3 remains open. The checker can
 change when D3 is decided.
 
-- **Copy:** `i32`, unit enums, and `&T`. Copying does not invalidate the source.
+- **Copy:** `i32`, `str`, unit enums, and `&T`. Copying does not invalidate the source.
 - **Move:** structs, arrays, and slices. Using a moved binding, moving it again,
   or reading a moved field is a Sting error with `file:line:col`. It must not
   reach `cl.exe`.
@@ -176,7 +179,7 @@ change when D3 is decided.
 - Generic traits, multiple methods per trait/impl, trait objects, `dyn`
 - Enum / struct payloads, tuples, `..` update syntax
 - Extra method arguments (only `self` is allowed)
-- Other types (`i64`, `bool`, user-written `str`, raw pointers)
+- Other types (`i64`, `bool`, raw pointers)
 - Character literals, string escapes, hex/binary/float literals
 - `spawn`, `async`, `await` (concurrency besides `thread_val` is not in this slice)
 - Other ABIs (`extern "Rust"`), extern functions with bodies, extern non-`i32` types
@@ -222,6 +225,5 @@ function-level incremental compilation. The compiler id is not version-only.
 
 Division is C11 `int32_t` division (toward zero). Signed overflow in generated C
 is not defined by this spec. Falling off a function without `return` is not
-diagnosed. Non-constant slice/array indexes are not bounds-checked at runtime.
-None of this is the Sting ABI. The C backend is temporary. **D3 (memory model)
-is open.** This ownership checker is a foundation and can change.
+diagnosed. None of this is the Sting ABI. The C backend is temporary. **D3
+(memory model) is open.** This ownership checker is a foundation and can change.

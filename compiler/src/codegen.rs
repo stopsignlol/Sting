@@ -373,6 +373,14 @@ fn collect_fn_tys(f: &Function, arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
 }
 
 const RUNTIME_HELPERS: &str = r#"
+static int32_t sting_check_index(int32_t i, int32_t len) {
+    if (i < 0 || i >= len) {
+        fprintf(stderr, "error: index out of bounds\n");
+        exit(1);
+    }
+    return i;
+}
+
 static int32_t file_byte(char const *path, int32_t index) {
     FILE *f;
     int c;
@@ -420,9 +428,28 @@ static SOCKET sting_tcp_connect(char const *host, int32_t port) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons((unsigned short)port);
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        fprintf(stderr, "error: invalid tcp host\n");
-        WSACleanup();
-        exit(1);
+        struct addrinfo hints;
+        struct addrinfo *res;
+        int err;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        res = NULL;
+        err = getaddrinfo(host, NULL, &hints, &res);
+        if (err != 0 || res == NULL || res->ai_addr == NULL
+            || res->ai_addrlen < sizeof(struct sockaddr_in)) {
+            fprintf(stderr, "error: host not found\n");
+            if (res != NULL) {
+                freeaddrinfo(res);
+            }
+            WSACleanup();
+            exit(1);
+        }
+        memcpy(&addr, res->ai_addr, sizeof(struct sockaddr_in));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((unsigned short)port);
+        freeaddrinfo(res);
     }
     s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) {
@@ -959,13 +986,25 @@ fn emit_expr(expr: &Expr) -> String {
             }
         }
         ExprKind::Index { base, index } => match base.ty.as_ref() {
-            Some(Ty::Array { .. }) => {
-                format!("({}).d[{}]", emit_expr(base), emit_expr(index))
+            Some(Ty::Array { len, .. }) => {
+                format!(
+                    "({}).d[sting_check_index({}, {len})]",
+                    emit_expr(base),
+                    emit_expr(index)
+                )
             }
             Some(Ty::Slice { .. }) => {
-                format!("({}).data[{}]", emit_expr(base), emit_expr(index))
+                let b = emit_expr(base);
+                format!(
+                    "({b}).data[sting_check_index({}, ({b}).len)]",
+                    emit_expr(index)
+                )
             }
-            _ => format!("({})[{}]", emit_expr(base), emit_expr(index)),
+            _ => format!(
+                "({})[sting_check_index({}, 0)]",
+                emit_expr(base),
+                emit_expr(index)
+            ),
         },
         ExprKind::StructLit { fields, qual, .. } => {
             let name = match &expr.ty {
@@ -1069,6 +1108,8 @@ mod tests {
         assert!(c.contains("GET %s HTTP/1.1"), "{c}");
         assert!(c.contains("thread_val("), "{c}");
         assert!(c.contains("inet_pton"), "{c}");
+        assert!(c.contains("getaddrinfo"), "{c}");
+        assert!(c.contains("sting_check_index"), "{c}");
         assert!(!c.contains("0x7F000001"), "{c}");
         assert!(!c.contains("127.0.0.1"), "{c}");
     }

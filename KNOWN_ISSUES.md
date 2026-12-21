@@ -14,8 +14,11 @@
 - `i32::MIN` cannot be written as a decimal literal.
 - Negative `main` return values become unsigned Windows process exit codes.
 - Missing-semicolon diagnostics point at the following token (often `}`).
-- Non-constant array/slice indexes are not bounds-checked at run time. Constant
-  indexes on `[T; N]` are checked in the type checker.
+- Non-constant array/slice indexes abort at run time (`error: index out of
+  bounds`, `exit(1)`). Constant indexes on `[T; N]` that are out of range are
+  compile-time Sting errors. Slice index of a call that is evaluated twice in
+  generated C is a known emission quirk; slice-returning functions remain
+  banned.
 - Slice `[T]` is a fat pointer. A function may not return `[T]`; that is a
   Sting diagnostic. Moving a slice binding invalidates it; array→slice at a
   call consumes the array as a value.
@@ -29,19 +32,18 @@
   blocks. Field assignment (`p.x = 1`) is not implemented (parse treats `p` as
   an expression then expects `;`).
 - D3 (memory model) is open. M6 is a foundation and can change.
-- `extern "C"` is i32-only. No general string type, no struct FFI, no other
-  ABIs. `putchar(10)` goes through the CRT in text mode, so Windows writes
-  CRLF. String literals exist only as `Ty::Str` arguments to builtins; the
-  `str` keyword is still rejected.
+- `extern "C"` is i32-only. No struct FFI, no other ABIs. `putchar(10)` goes
+  through the CRT in text mode, so Windows writes CRLF. `str` is a Copy
+  pointer to static bytes: locals, params, and returns are allowed. No
+  concatenation, indexing, or UTF-8 API.
 - There is no `std` search path and no `std.net` / TLS / HTTP/2 / crypto /
   packet / sandbox. `examples/std.sting` is an ordinary module file. M12
-  `tcp_ask(host, port, msg)` takes the host from the program (dotted IPv4
-  via `inet_pton`; no DNS). `http_get` returns the HTTP/1.1 status.
-  `http_get_byte` returns one body byte from that same GET (Content-Length
-  or connection-close body; no chunked). No cookies, redirects, or TLS.
-  Tests use 127.0.0.1. `file_byte` is one-byte local fread. `thread_val`
-  is one join-thread; D4 automatic parallelism is open. `spawn` is a
-  diagnostic, not a language feature.
+  `tcp_ask` / `http_get` / `http_get_byte` take a host from the program:
+  dotted IPv4 or the system resolver (`getaddrinfo`, IPv4). Tests use
+  `localhost` or `127.0.0.1`. `http_get_byte` is one body byte from that
+  same GET (no chunked). No cookies, redirects, or TLS. `file_byte` is
+  one-byte local fread. `thread_val` is one join-thread; D4 automatic
+  parallelism is open. `spawn` is a diagnostic, not a language feature.
 - `sting fmt` is AST-based: comments and original layout are dropped. It does
   not type-check; a type-incorrect program that still parses will be rewritten.
 - Incremental compile is whole-source-v2 (crate root + `mod name;` files + a

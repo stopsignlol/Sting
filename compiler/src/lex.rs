@@ -124,7 +124,7 @@ const UNSUPPORTED: &[&str] = &[
     "as", "async", "await", "bool", "box", "break", "const", "continue", "crate",
     "dyn", "false", "i64", "in", "loop", "macro", "move", "ref",
     "spawn",
-    "Self", "static", "str", "super", "true", "try", "type", "typeof", "u32", "u64",
+    "Self", "static", "super", "true", "try", "type", "typeof", "u32", "u64",
     "union", "unsafe", "use", "usize", "where", "yield",
 ];
 

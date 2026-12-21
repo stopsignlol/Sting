@@ -684,6 +684,8 @@ impl<'a> Parser<'a> {
         let span = path.span;
         let kind = if path.segments.len() == 1 && path.segments[0] == "i32" {
             TypeKind::I32
+        } else if path.segments.len() == 1 && path.segments[0] == "str" {
+            TypeKind::Str
         } else {
             TypeKind::Named(path)
         };

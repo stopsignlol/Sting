@@ -259,6 +259,7 @@ impl Formatter {
     fn type_kind(&mut self, kind: &TypeKind) {
         match kind {
             TypeKind::I32 => self.write("i32"),
+            TypeKind::Str => self.write("str"),
             TypeKind::Named(p) => self.write(&p.join()),
             TypeKind::App { path, args } => {
                 self.write(&path.join());

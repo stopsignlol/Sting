@@ -1,0 +1,9 @@
+fn wrap(s: str) -> str {
+    return s;
+}
+
+fn main() -> i32 {
+    let s: str = "hi";
+    let t: str = wrap(s);
+    return 11;
+}

@@ -137,6 +137,7 @@ pub struct TypeRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeKind {
     I32,
+    Str,
     Named(Path),
     /// `Wrapper<i32>`. Args are required when the type is generic.
     App { path: Path, args: Vec<TypeKind> },
@@ -160,8 +161,7 @@ pub enum Ty {
     Ref { inner: Box<Ty> },
     /// Generic struct instantiation `Wrapper<i32>`. Provisional (D6 is open).
     Inst { path: Vec<String>, args: Vec<Ty> },
-    /// Narrow string-literal type. Only produced by `"..."` expressions;
-    /// there is no user-written `str` type (that keyword is still rejected).
+    /// String literals and the user-written `str` type (pointer to static bytes).
     Str,
 }
 
@@ -287,7 +287,7 @@ pub struct FieldInit {
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     Int(i32),
-    /// String literal. Type is `Ty::Str`; used as arguments to builtins.
+    /// String literal. Type is `Ty::Str`.
     Str(String),
     Name(String),
     /// `Color::Green` (resolved discriminant filled by checker).

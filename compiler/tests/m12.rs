@@ -273,8 +273,8 @@ fn tcp_invalid_host_is_runtime_error() {
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert_ne!(code, 0, "invalid host must not succeed; stderr:\n{stderr}");
     assert!(
-        stderr.contains("invalid tcp host"),
-        "expected invalid host message, got:\n{stderr}"
+        stderr.contains("invalid tcp host") || stderr.contains("host not found"),
+        "expected invalid/unresolved host message, got:\n{stderr}"
     );
 }
 
