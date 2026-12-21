@@ -12,9 +12,11 @@ M9 generics/traits/comptime remain provisional (D6 open). M10 was an MSVC
 driver fix; remeasured cold compile is overhead removal, not a 10x language
 result. M11 is a **minimal** contract checker, not Lean/SMT/dependent types.
 
-See PROGRESS.md for commands and exit codes. Tests: **117** passed.
-`file_byte` example exits **65**; localhost `tcp_ask` exits **77**;
-`thread_val` exits **9**. Missing file and connection refused exit **1**.
+See PROGRESS.md for commands and exit codes. Tests: **121** passed.
+`file_byte` example exits **65**; localhost `tcp_ask("127.0.0.1", …)`
+exits **77**; `thread_val` exits **9**. Missing file, connection refused,
+empty host, and invalid host exit **1**. The program names the TCP host;
+the helper does not hardcode 127.0.0.1.
 
 ## Commands
 

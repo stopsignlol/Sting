@@ -92,11 +92,15 @@ path        := ident ("::" ident)*
     failed open, or an out-of-range index prints `error: cannot open file` or
     `error: file index out of range` to stderr and `exit(1)`. The compiler
     does not embed an example filename.
-  - `tcp_ask(port, msg) -> i32` — TCP connect to **127.0.0.1:`port` only**
-    (the host is not an argument), send the bytes of `msg`, read one response
-    byte, return it as `i32`. Connection failure prints
-    `error: connection refused` and `exit(1)`. There is no host allowlist,
-    public-internet client, TLS, HTTP, proxy, or scanner.
+  - `tcp_ask(host, port, msg) -> i32` — TCP connect to `host`:`port`, send
+    the bytes of `msg`, read one response byte, return it as `i32`. `host` is
+    a string literal (dotted IPv4). The helper does **not** hardcode
+    127.0.0.1; the program names the host. Empty `host` prints
+    `error: missing tcp host` and `exit(1)`. A string that is not an IPv4
+    address prints `error: invalid tcp host` and `exit(1)` (no DNS lookup).
+    Connection failure prints `error: connection refused` and `exit(1)`.
+    There is no host allowlist, public-internet client, TLS, HTTP, proxy,
+    scanner, or DNS resolver.
   - `thread_val(n) -> i32` — spawn one OS thread that returns `n`, join it,
     return `n`. This is not D4 automatic parallelism. `spawn` is a rejected
     keyword.

@@ -11,6 +11,7 @@ pub fn emit_c(program: &Program) -> String {
     o.push_str("#define WIN32_LEAN_AND_MEAN\n");
     o.push_str("#define _CRT_SECURE_NO_WARNINGS\n");
     o.push_str("#include <winsock2.h>\n");
+    o.push_str("#include <ws2tcpip.h>\n");
     o.push_str("#include <windows.h>\n");
     o.push_str("#include <stdint.h>\n");
     o.push_str("#include <stdio.h>\n");
@@ -399,13 +400,17 @@ static int32_t file_byte(char const *path, int32_t index) {
     return (int32_t)c;
 }
 
-static int32_t tcp_ask(int32_t port, char const *msg) {
+static int32_t tcp_ask(char const *host, int32_t port, char const *msg) {
     WSADATA wsa;
     SOCKET s;
     struct sockaddr_in addr;
     char buf[1];
     int n;
     int r;
+    if (!host || host[0] == '\0') {
+        fprintf(stderr, "error: missing tcp host\n");
+        exit(1);
+    }
     if (port < 1 || port > 65535) {
         fprintf(stderr, "error: invalid tcp port\n");
         exit(1);
@@ -414,16 +419,20 @@ static int32_t tcp_ask(int32_t port, char const *msg) {
         fprintf(stderr, "error: WSAStartup failed\n");
         exit(1);
     }
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        fprintf(stderr, "error: invalid tcp host\n");
+        WSACleanup();
+        exit(1);
+    }
     s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) {
         fprintf(stderr, "error: socket failed\n");
         WSACleanup();
         exit(1);
     }
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((unsigned short)port);
-    addr.sin_addr.s_addr = htonl(0x7F000001u);
     if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         fprintf(stderr, "error: connection refused\n");
         closesocket(s);
@@ -892,6 +901,8 @@ mod tests {
         assert!(c.contains("file_byte("), "{c}");
         assert!(c.contains("tcp_ask("), "{c}");
         assert!(c.contains("thread_val("), "{c}");
-        assert!(c.contains("0x7F000001"), "{c}");
+        assert!(c.contains("inet_pton"), "{c}");
+        assert!(!c.contains("0x7F000001"), "{c}");
+        assert!(!c.contains("127.0.0.1"), "{c}");
     }
 }

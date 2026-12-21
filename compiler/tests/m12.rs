@@ -140,7 +140,9 @@ fn tcp_ask_localhost_roundtrip() {
     let port = addr.port() as i32;
     let src = write_src(
         "tcp_ok",
-        &format!("fn main() -> i32 {{ return tcp_ask({port}, \"hi\"); }}\n"),
+        &format!(
+            "fn main() -> i32 {{ return tcp_ask(\"127.0.0.1\", {port}, \"hi\"); }}\n"
+        ),
     );
     let out = tmp_name("exe", "tcp_ok").with_extension("exe");
     let compiled = compile(&src, &out);
@@ -181,7 +183,9 @@ fn tcp_connection_refused_is_runtime_error() {
     thread::sleep(Duration::from_millis(20));
     let src = write_src(
         "tcp_refused",
-        &format!("fn main() -> i32 {{ return tcp_ask({port}, \"hi\"); }}\n"),
+        &format!(
+            "fn main() -> i32 {{ return tcp_ask(\"127.0.0.1\", {port}, \"hi\"); }}\n"
+        ),
     );
     let out = tmp_name("exe", "tcp_refused").with_extension("exe");
     let compiled = compile(&src, &out);
@@ -222,6 +226,62 @@ fn thread_val_exits_9() {
         .expect("exit code");
     let _ = std::fs::remove_file(&out);
     assert_eq!(code, 9);
+}
+
+#[test]
+fn tcp_empty_host_is_runtime_error() {
+    let src = write_src(
+        "tcp_empty",
+        "fn main() -> i32 { return tcp_ask(\"\", 1, \"hi\"); }\n",
+    );
+    let out = tmp_name("exe", "tcp_empty").with_extension("exe");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on empty-host program:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(&out).output().expect("run");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_ne!(code, 0, "empty host must not succeed; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("missing tcp host") || stderr.contains("invalid tcp host"),
+        "expected missing/invalid host message, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn tcp_invalid_host_is_runtime_error() {
+    let src = write_src(
+        "tcp_badhost",
+        "fn main() -> i32 { return tcp_ask(\"not-a-host\", 1, \"hi\"); }\n",
+    );
+    let out = tmp_name("exe", "tcp_badhost").with_extension("exe");
+    let compiled = compile(&src, &out);
+    assert!(
+        compiled.status.success(),
+        "sting failed on invalid-host program:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(&out).output().expect("run");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&src);
+    let code = run.status.code().expect("exit code");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_ne!(code, 0, "invalid host must not succeed; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("invalid tcp host"),
+        "expected invalid host message, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn tcp_two_arg_form_is_sting_error() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fail/tcp_arity.sting");
+    assert_sting_error(&src, "tcp_arity", "argument");
 }
 
 #[test]

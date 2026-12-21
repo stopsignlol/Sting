@@ -279,8 +279,8 @@ fn register_builtins(tables: &mut Tables) {
         ),
         (
             "tcp_ask",
-            vec![Ty::I32, Ty::Str],
-            vec!["port".into(), "msg".into()],
+            vec![Ty::Str, Ty::I32, Ty::Str],
+            vec!["host".into(), "port".into(), "msg".into()],
         ),
         ("thread_val", vec![Ty::I32], vec!["n".into()]),
     ];
@@ -3038,8 +3038,19 @@ mod tests {
     #[test]
     fn builtins_typecheck() {
         check_src("fn main() -> i32 { return file_byte(\"x\", 0); }").unwrap();
-        check_src("fn main() -> i32 { return tcp_ask(1, \"hi\"); }").unwrap();
+        check_src("fn main() -> i32 { return tcp_ask(\"127.0.0.1\", 1, \"hi\"); }").unwrap();
         check_src("fn main() -> i32 { return thread_val(9); }").unwrap();
+    }
+
+    #[test]
+    fn tcp_ask_requires_host_argument() {
+        let err = check_src("fn main() -> i32 { return tcp_ask(1, \"hi\"); }").unwrap_err();
+        assert!(
+            err.message.contains("argument") || err.message.contains("expected"),
+            "{}",
+            err.message
+        );
+        assert!(err.render().contains("t.sting:"));
     }
 
     #[test]

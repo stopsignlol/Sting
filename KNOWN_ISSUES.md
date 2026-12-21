@@ -35,7 +35,9 @@
   `str` keyword is still rejected.
 - There is no `std` search path and no `std.net` / HTTP / TLS / crypto /
   packet / sandbox. `examples/std.sting` is an ordinary module file. M12
-  `tcp_ask` talks only to 127.0.0.1. `file_byte` is one-byte local fread.
+  `tcp_ask(host, port, msg)` takes the host from the program (dotted IPv4
+  via `inet_pton`; no DNS). Tests use 127.0.0.1. `file_byte` is one-byte
+  local fread.
   `thread_val` is one join-thread; D4 automatic parallelism is open. `spawn`
   is a diagnostic, not a language feature.
 - `sting fmt` is AST-based: comments and original layout are dropped. It does
