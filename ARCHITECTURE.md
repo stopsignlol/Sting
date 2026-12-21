@@ -6,8 +6,8 @@ short pipeline. There is no Cranelift, no LLVM, and no JIT in this crate.
 ```
 .sting source
     -> lexer     (tokens + byte spans)
-    -> parser    (AST)
-    -> checker   (i32-only names and types)
+    -> parser    (AST; `mod name;` loads `name.sting`)
+    -> checker   (types, visibility, match exhaustiveness)
     -> codegen   (C11 text, intermediate only)
     -> cl.exe    (after vcvars64.bat)
     -> .exe

@@ -16,20 +16,38 @@ use diag::CompileError;
 pub fn compile_file(src_path: &Path, out_exe: &Path) -> Result<(), CompileError> {
     let src = fs::read_to_string(src_path).map_err(|e| diag::io_error(src_path, e))?;
     let file = src_path.display().to_string();
-    compile_source(&file, &src, out_exe)
+    let dir = src_path.parent();
+    compile_source_in(&file, &src, out_exe, dir)
 }
 
 pub fn compile_source(file: &str, src: &str, out_exe: &Path) -> Result<(), CompileError> {
-    let program = check_source(file, src)?;
+    compile_source_in(file, src, out_exe, None)
+}
+
+pub fn compile_source_in(
+    file: &str,
+    src: &str,
+    out_exe: &Path,
+    dir: Option<&Path>,
+) -> Result<(), CompileError> {
+    let program = check_source_in(file, src, dir)?;
     let c = codegen::emit_c(&program);
     link::compile_c_to_exe(&c, out_exe)
 }
 
 /// Lex, parse, and type-check. Does not invoke cl.exe.
 pub fn check_source(file: &str, src: &str) -> Result<ast::Program, CompileError> {
+    check_source_in(file, src, None)
+}
+
+pub fn check_source_in(
+    file: &str,
+    src: &str,
+    dir: Option<&Path>,
+) -> Result<ast::Program, CompileError> {
     let tokens = lex::tokenize(src).map_err(|e| lex::retarget(e, file, src))?;
-    let program = parse::parse(file, src, &tokens)?;
-    check::check(file, src, &program)?;
+    let mut program = parse::parse_in(file, src, &tokens, dir)?;
+    check::check(file, src, &mut program)?;
     Ok(program)
 }
 

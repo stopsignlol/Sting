@@ -4,9 +4,10 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0, M1, M2, and M3 passed on 2026-12-21. `sting` compiles a tiny Rust-like
-subset to a native Windows exe by emitting C and invoking `cl.exe`. See
-PROGRESS.md for commands and exit codes.
+M0–M4 passed on 2026-12-21. `sting` compiles a Rust-like subset (functions,
+control flow, structs, unit enums, `match`, arrays, slices, modules) to a native
+Windows exe by emitting C and invoking `cl.exe`. See PROGRESS.md for commands
+and exit codes.
 
 ## Commands
 
@@ -14,26 +15,28 @@ PROGRESS.md for commands and exit codes.
 cd C:\Users\Crusher\Desktop\Sting\compiler
 $env:CARGO_BUILD_JOBS = "1"
 cargo test --jobs 1
-cargo run --jobs 1 -- ..\examples\return_42.sting -o ..\return_42.exe
-..\return_42.exe; echo $LASTEXITCODE
+cargo run --jobs 1 -- ..\examples\struct_point.sting -o ..\struct_point.exe
+..\struct_point.exe; echo $LASTEXITCODE
 ```
 
-Expected: tests all pass; last command prints `42`.
+Expected: tests all pass (38); last command prints `7`.
 
 CLI shape: `sting <input.sting> -o <output.exe>`.
 
+`mod util;` loads `util.sting` next to the file that contains the `mod` item.
+
 ## Next task
 
-Do **not** start structs, enums, ownership, generics, net, proof, or a stdlib
-unless the owner unblocks M4+.
+Do **not** start ownership/borrowing, generics, a stdlib, net, or proof unless
+the owner unblocks them. Do not swap the C backend unless asked (D11 is
+separate; do not wait on it for language work).
 
-The useful next compiler tasks, in order of dependence:
+Reasonable next language work, only if the owner asks:
 
-1. Wait for `experiments/d11/` (other agent) if the question is Cranelift vs C.
-   Then M12: keep C or swap the backend behind the same AST. Frontend should not
-   need a rewrite.
-2. If the owner wants more language: M4 structs, still `i32` and no ownership.
-3. Tighten diagnostics (semicolon span) only if it is blocking someone.
+1. Enum variant payloads / tuples, or field assignment (`p.x = …`).
+2. Runtime bounds checks on non-constant indexes.
+3. M6 ownership, or M9 generics, when unblocked.
+4. M12 backend swap after D11, behind the same AST.
 
 ## File map
 
@@ -43,20 +46,17 @@ The useful next compiler tasks, in order of dependence:
 | `compiler/src/main.rs` | CLI |
 | `compiler/src/lib.rs` | Pipeline |
 | `compiler/src/lex.rs` | Lexer |
-| `compiler/src/parse.rs` | Parser |
+| `compiler/src/parse.rs` | Parser (including `mod name;` file load) |
 | `compiler/src/ast.rs` | AST |
 | `compiler/src/span.rs` | Byte spans, line/col |
 | `compiler/src/diag.rs` | Diagnostics |
-| `compiler/src/check.rs` | i32 checker |
+| `compiler/src/check.rs` | Types, visibility, exhaustiveness |
 | `compiler/src/codegen.rs` | C11 emitter |
 | `compiler/src/link.rs` | vswhere + vcvars + cl.exe |
 | `compiler/tests/m2.rs` | M2 acceptance |
 | `compiler/tests/m3.rs` | M3 acceptance |
+| `compiler/tests/m4.rs` | M4 acceptance |
 | `compiler/tests/fail/` | Negative fixtures |
 | `examples/*.sting` | Programs that must compile |
 
-Do not touch: `PLAN.md`, `experiments/d11/**`, `harness/**`, `docs/audit/**`,
-`docs/prior-art/d11-core-size.md`, `docs/prior-art/phase-1-compiler-skeleton.md`,
-`docs/prior-art/phase-0-benchmark-harness.md`, `docs/experiments/phase-0-baselines.md`,
-`docs/experiments/d1-feature-leverage.md`, `docs/prior-art/d2-packet.md`,
-`docs/experiments/d2-packet.md`, `experiments/d2/**`.
+Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`.

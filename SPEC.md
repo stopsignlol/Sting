@@ -4,17 +4,22 @@ This is the language the seed compiler in `compiler/` actually implements. It is
 Rust-familiar by user override. It is **not** a freeze of Sting's surface syntax
 (D7), generics (D6), traits, ownership, or the memory model (D3).
 
-File extension: `.sting`. Entry point: `fn main() -> i32`. The process exit code
-is `main`'s return value.
+File extension: `.sting`. Entry point: crate-root `fn main() -> i32`. The process
+exit code is `main`'s return value.
 
 ## Implemented
 
 ```
-program     := fn*
+program     := item*
+item        := "pub"? (fn | struct | enum | mod)
 fn          := "fn" ident "(" params? ")" "->" type "{" stmt* "}"
+struct      := "struct" ident "{" fields "}"
+enum        := "enum" ident "{" ident ("," ident)* ","? "}"
+mod         := "mod" ident "{" item* "}" | "mod" ident ";"
 params      := param ("," param)*
 param       := ident ":" type
-type        := "i32"
+fields      := ident ":" type ("," ident ":" type)* ","?
+type        := "i32" | path | "[" type ";" int "]" | "[" type "]"
 stmt        := let | assign | return | if | while | expr ";"
 let         := "let" "mut"? ident ":" type "=" expr ";"
 assign      := ident "=" expr ";"
@@ -25,8 +30,14 @@ expr        := cmp
 cmp         := add (("==" | "!=" | "<" | "<=" | ">" | ">=") add)*
 add         := mul (("+" | "-") mul)*
 mul         := unary (("*" | "/") unary)*
-unary       := "-" unary | primary
-primary     := int | ident ("(" args? ")")? | "(" expr ")"
+unary       := "-" unary | postfix
+postfix     := primary ("." ident | "[" expr "]")*
+primary     := int | path call_or_struct_or_var | "(" expr ")" | "[" expr,* "]" | match
+call        := path "(" args? ")"
+struct_lit  := path "{" ident ":" expr,* "}"
+match       := "match" expr "{" (pat "=>" expr ","?)+ "}"
+pat         := path | "_"
+path        := ident ("::" ident)*
 ```
 
 - Semicolons are required. There is no implicit return from a trailing expression.
@@ -34,23 +45,36 @@ primary     := int | ident ("(" args? ")")? | "(" expr ")"
 - Integer literals are decimal only and must fit in `i32`.
 - Identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`.
 - `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
-- Comparisons yield `0` or `1`.
+- Comparisons yield `0` or `1` and require `i32` operands.
 - `*` binds tighter than `+` / `-`. Unary `-` binds tighter than `*`.
-- Functions may be called before they are defined. `main` takes no parameters.
+- Functions may be called before they are defined. Crate-root `main` takes no
+  parameters and returns `i32`.
 - `let` bindings are immutable unless `let mut`. Assignment to an immutable
   binding is an error. Nested `if` / `while` bodies are new scopes.
+- Structs have one or more fields. Construction is `Name { field: expr, ... }`.
+  All fields required. Field read is `expr.field`.
+- Enums are unit variants only (`Color::Green`). `match` is exhaustive unless
+  an arm is `_`. Arm bodies are expressions.
+- `[T; N]` is a fixed array, `N > 0`. `[T]` is a slice (pointer + length, copied
+  by value). An array may be passed where a slice of the same element type is
+  expected. Indexing is `a[i]` with an `i32` index. Constant indexes on arrays
+  are bounds-checked at compile time.
+- `mod name { ... }` is an inline module. `mod name;` loads `name.sting` from the
+  directory of the file that contains the `mod` item. Cross-module calls use
+  `path::fn`. Items in a submodule are private unless marked `pub`. Crate-root
+  items are visible without `pub`.
 
 ## Unsupported (hard error, never ignored)
 
-Anything not in the grammar above. In particular:
-
-- Other types (`i64`, `bool`, `str`, tuples, arrays, slices, pointers, references)
+- Ownership and borrowing: `&`, `&mut`, lifetimes, `ref`, `self`
+- Generics: `Type<T>`, `impl`, `trait`
+- Enum / struct payloads, tuples, methods, `..` update syntax
+- Other types (`i64`, `bool`, `str`, pointers)
 - String and character literals, hex/binary/float literals
-- `struct`, `enum`, `impl`, `trait`, `use`, `mod`, `pub`, `match`, `for`, `loop`
-- `break`, `continue`, `const`, `static`, `unsafe`, generics, lifetimes
-- Methods, fields, `self`, modules, macros, attributes
-- Logical `!` / `&&` / `||` (use `== 0` and integer values)
+- `for`, `loop`, `break`, `continue`, `const`, `static`, `unsafe`, `use`, `async`
+- Logical `!` / `&&` / `||`
 - Implicit returns, omitted types, omitted semicolons
+- Returning a slice (would dangle); slice parameters are allowed
 
 The lexer and parser reject these with `error:` plus `file:line:col`. The
 compiler does not emit an exe.
@@ -59,4 +83,5 @@ compiler does not emit an exe.
 
 Division is C11 `int32_t` division (toward zero). Signed overflow in generated C
 is not defined by this spec. Falling off a function without `return` is not
-diagnosed; the C compiler's behavior applies. None of this is the Sting ABI.
+diagnosed. Non-constant slice/array indexes are not bounds-checked at runtime.
+None of this is the Sting ABI. The C backend is temporary.

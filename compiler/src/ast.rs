@@ -2,16 +2,65 @@ use crate::span::Span;
 
 #[derive(Debug, Clone)]
 pub struct Program {
-    pub functions: Vec<Function>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Item {
+    Fn(Function),
+    Struct(StructDef),
+    Enum(EnumDef),
+    Mod(ModDef),
 }
 
 #[derive(Debug, Clone)]
 pub struct Function {
+    pub vis_pub: bool,
     pub name: String,
     pub name_span: Span,
     pub params: Vec<Param>,
     pub ret: TypeRef,
     pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDef {
+    pub vis_pub: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub fields: Vec<StructField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructField {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeRef,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDef {
+    pub vis_pub: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModDef {
+    pub vis_pub: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub items: Vec<Item>,
     pub span: Span,
 }
 
@@ -24,8 +73,50 @@ pub struct Param {
 
 #[derive(Debug, Clone)]
 pub struct TypeRef {
-    pub name: String,
+    pub kind: TypeKind,
     pub span: Span,
+    pub resolved: Option<Ty>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeKind {
+    I32,
+    Named(Path),
+    Array { elem: Box<TypeKind>, len: i32 },
+    Slice { elem: Box<TypeKind> },
+}
+
+/// Resolved type, filled by the checker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ty {
+    I32,
+    Struct(Vec<String>),
+    Enum(Vec<String>),
+    Array { elem: Box<Ty>, len: i32 },
+    Slice { elem: Box<Ty> },
+}
+
+impl Ty {
+    pub fn display(&self) -> String {
+        match self {
+            Ty::I32 => "i32".into(),
+            Ty::Struct(p) | Ty::Enum(p) => p.join("::"),
+            Ty::Array { elem, len } => format!("[{}; {len}]", elem.display()),
+            Ty::Slice { elem } => format!("[{}]", elem.display()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Path {
+    pub segments: Vec<String>,
+    pub span: Span,
+}
+
+impl Path {
+    pub fn join(&self) -> String {
+        self.segments.join("::")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +150,11 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: Span,
     },
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     Expr {
         expr: Expr,
         span: Span,
@@ -66,15 +162,51 @@ pub enum Stmt {
 }
 
 #[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pat: Pat,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pat {
+    Variant { path: Path },
+    Wild { span: Span },
+}
+
+#[derive(Debug, Clone)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
+    pub ty: Option<Ty>,
+}
+
+impl Expr {
+    pub fn new(kind: ExprKind, span: Span) -> Self {
+        Self {
+            kind,
+            span,
+            ty: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldInit {
+    pub name: String,
+    pub name_span: Span,
+    pub value: Expr,
 }
 
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     Int(i32),
     Name(String),
+    /// `Color::Green` (resolved discriminant filled by checker).
+    Variant {
+        path: Path,
+        discr: Option<i32>,
+    },
     UnaryNeg(Box<Expr>),
     Binary {
         op: BinOp,
@@ -82,9 +214,33 @@ pub enum ExprKind {
         right: Box<Expr>,
     },
     Call {
-        name: String,
-        name_span: Span,
+        path: Path,
         args: Vec<Expr>,
+        /// Qualified callee path, filled by checker.
+        qual: Option<Vec<String>>,
+        /// Parameter types of the callee, filled by checker.
+        param_tys: Option<Vec<Ty>>,
+    },
+    Field {
+        base: Box<Expr>,
+        field: String,
+        field_span: Span,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    StructLit {
+        path: Path,
+        fields: Vec<FieldInit>,
+        qual: Option<Vec<String>>,
+    },
+    ArrayLit {
+        elems: Vec<Expr>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
     },
 }
 
@@ -116,5 +272,14 @@ impl BinOp {
             BinOp::Gt => ">",
             BinOp::Ge => ">=",
         }
+    }
+}
+
+impl Program {
+    pub fn first_fn(&self) -> Option<&Function> {
+        self.items.iter().find_map(|item| match item {
+            Item::Fn(f) => Some(f),
+            _ => None,
+        })
     }
 }

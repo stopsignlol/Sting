@@ -10,6 +10,11 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    Struct,
+    Enum,
+    Match,
+    Mod,
+    Pub,
     Ident(String),
     Int(i32),
     /// Reserved word that is not in this compiler slice.
@@ -18,8 +23,13 @@ pub enum TokenKind {
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Arrow,
+    FatArrow,
     Colon,
+    ColonColon,
+    Dot,
     Semi,
     Comma,
     Eq,
@@ -52,6 +62,11 @@ impl TokenKind {
             TokenKind::If => "`if`".into(),
             TokenKind::Else => "`else`".into(),
             TokenKind::While => "`while`".into(),
+            TokenKind::Struct => "`struct`".into(),
+            TokenKind::Enum => "`enum`".into(),
+            TokenKind::Match => "`match`".into(),
+            TokenKind::Mod => "`mod`".into(),
+            TokenKind::Pub => "`pub`".into(),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
             TokenKind::Int(n) => format!("integer `{n}`"),
             TokenKind::Unsupported(s) => format!("unsupported `{s}`"),
@@ -59,8 +74,13 @@ impl TokenKind {
             TokenKind::RParen => "`)`".into(),
             TokenKind::LBrace => "`{`".into(),
             TokenKind::RBrace => "`}`".into(),
+            TokenKind::LBracket => "`[`".into(),
+            TokenKind::RBracket => "`]`".into(),
             TokenKind::Arrow => "`->`".into(),
+            TokenKind::FatArrow => "`=>`".into(),
             TokenKind::Colon => "`:`".into(),
+            TokenKind::ColonColon => "`::`".into(),
+            TokenKind::Dot => "`.`".into(),
             TokenKind::Semi => "`;`".into(),
             TokenKind::Comma => "`,`".into(),
             TokenKind::Eq => "`=`".into(),
@@ -81,10 +101,9 @@ impl TokenKind {
 
 const UNSUPPORTED: &[&str] = &[
     "as", "async", "await", "bool", "box", "break", "const", "continue", "crate", "dyn",
-    "enum", "extern", "false", "for", "i64", "impl", "in", "loop", "macro", "match", "mod",
-    "move", "pub", "ref", "self", "Self", "static", "str", "struct", "super", "trait",
-    "true", "try", "type", "typeof", "u32", "u64", "union", "unsafe", "use", "usize",
-    "where", "yield",
+    "extern", "false", "for", "i64", "impl", "in", "loop", "macro", "move", "ref", "self",
+    "Self", "static", "str", "super", "trait", "true", "try", "type", "typeof", "u32", "u64",
+    "union", "unsafe", "use", "usize", "where", "yield",
 ];
 
 struct Lexer<'a> {
@@ -194,7 +213,26 @@ impl<'a> Lexer<'a> {
             ')' => TokenKind::RParen,
             '{' => TokenKind::LBrace,
             '}' => TokenKind::RBrace,
-            ':' => TokenKind::Colon,
+            '[' => TokenKind::LBracket,
+            ']' => TokenKind::RBracket,
+            ':' => {
+                if self.peek() == Some(':') {
+                    self.bump();
+                    TokenKind::ColonColon
+                } else {
+                    TokenKind::Colon
+                }
+            }
+            '.' => {
+                if self.peek() == Some('.') {
+                    return Err(self.error(
+                        start,
+                        self.pos + 1,
+                        "unsupported syntax `..`; ranges and struct-update syntax are not in this compiler slice",
+                    ));
+                }
+                TokenKind::Dot
+            }
             ';' => TokenKind::Semi,
             ',' => TokenKind::Comma,
             '+' => TokenKind::Plus,
@@ -212,6 +250,9 @@ impl<'a> Lexer<'a> {
                 if self.peek() == Some('=') {
                     self.bump();
                     TokenKind::EqEq
+                } else if self.peek() == Some('>') {
+                    self.bump();
+                    TokenKind::FatArrow
                 } else {
                     TokenKind::Eq
                 }
@@ -256,20 +297,6 @@ impl<'a> Lexer<'a> {
                     start,
                     self.pos,
                     "unsupported syntax: character literals are not in this compiler slice",
-                ));
-            }
-            '.' => {
-                return Err(self.error(
-                    start,
-                    self.pos,
-                    "unsupported syntax `.`; fields and methods are not in this compiler slice",
-                ));
-            }
-            '[' | ']' => {
-                return Err(self.error(
-                    start,
-                    self.pos,
-                    "unsupported syntax: slices and arrays are not in this compiler slice",
                 ));
             }
             '&' => {
@@ -318,6 +345,11 @@ impl<'a> Lexer<'a> {
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
+            "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
+            "match" => TokenKind::Match,
+            "mod" => TokenKind::Mod,
+            "pub" => TokenKind::Pub,
             other if UNSUPPORTED.contains(&other) => TokenKind::Unsupported(other.to_string()),
             other => TokenKind::Ident(other.to_string()),
         };

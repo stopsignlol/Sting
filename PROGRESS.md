@@ -4,12 +4,12 @@ Date: 2026-12-21. Host: Windows 10, rustc 1.98.1, MSVC 14.44.35207.
 
 ## Passed
 
-- **M0.** `compiler/` is a Cargo package named `sting`. `cargo test --jobs 1` in
-  that directory builds `sting.exe`.
-- **M1.** Hand-written lexer and recursive-descent parser with byte spans.
-  Diagnostics print `error:` and ` --> file:line:col`.
-- **M2.** Full pipeline to a native exe via emitted C and `cl.exe`.
+- **M0.** `compiler/` is a Cargo package named `sting`.
+- **M1.** Lexer, parser, AST, spans, diagnostics.
+- **M2.** Native exe: `return_42` exits 42, `add` exits 14.
 - **M3.** Variables, extra functions, `if`/`else`, `while`, multiple returns.
+- **M4.** Structs, enums + `match`, arrays, slices, modules. Independently
+  verified M0–M3 still hold.
 
 ## Commands
 
@@ -19,7 +19,8 @@ $env:CARGO_BUILD_JOBS = "1"
 cargo test --jobs 1
 ```
 
-Result: 13 lib unit tests, 6 M2 tests, 6 M3 tests, all passed.
+Result (2026-12-21, after M4): **16** lib unit tests, **6** M2, **6** M3, **10** M4.
+All passed. Total **38**.
 
 From the repo root, using `compiler\target\debug\sting.exe`:
 
@@ -27,20 +28,20 @@ From the repo root, using `compiler\target\debug\sting.exe`:
 |---|---|---|
 | `examples/return_42.sting` | `return_42.exe` | **42** |
 | `examples/add.sting` | `add.exe` | **14** |
-| `examples/vars.sting` | `vars.exe` | **14** |
-| `examples/fn_add.sting` | `fn_add.exe` | **14** |
-| `examples/if_else.sting` | `if_else.exe` | **5** |
-| `examples/while_countdown.sting` | `while_countdown.exe` | **6** |
-| `examples/multi_return.sting` | `multi_return.exe` | **10** |
-| `compiler/tests/fail/missing_semi.sting` | (none) | **1**, diagnostic at `3:1`, no exe |
+| `examples/vars.sting` | (M3 tests) | **14** |
+| `examples/fn_add.sting` | (M3 tests) | **14** |
+| `examples/if_else.sting` | (M3 tests) | **5** |
+| `examples/while_countdown.sting` | (M3 tests) | **6** |
+| `examples/multi_return.sting` | (M3 tests) | **10** |
+| `examples/struct_point.sting` | `struct_point.exe` | **7** |
+| `examples/enum_match.sting` | `enum_match.exe` | **2** |
+| `examples/array_index.sting` | `array_index.exe` | **20** |
+| `examples/slice_index.sting` | `slice_index.exe` | **6** |
+| `examples/modules.sting` (loads `examples/util.sting`) | `modules.exe` | **11** |
 
-Example CLI:
-
-```
-sting examples/return_42.sting -o return_42.exe
-```
+CLI: `sting <input.sting> -o <output.exe>`.
 
 ## Not done
 
-M4–M12. No compiler benchmarks. Cranelift is not in this crate (D11 lives under
-`experiments/d11/`, owned by another agent).
+Ownership/borrowing, generics, enum payloads, methods, runtime index checks,
+Cranelift backend. See KNOWN_ISSUES.md and ROADMAP.md.
