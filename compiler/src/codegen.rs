@@ -720,6 +720,118 @@ static int sting_http_content_length(char const *h, int n) {
     return -1;
 }
 
+static int sting_http_ci_eq(char const *h, int n, int i, char const *lit, int litlen) {
+    int k;
+    if (i < 0 || i + litlen > n) {
+        return 0;
+    }
+    for (k = 0; k < litlen; k++) {
+        char c = h[i + k];
+        char d = lit[k];
+        if (c >= 'A' && c <= 'Z') {
+            c = (char)(c - 'A' + 'a');
+        }
+        if (c != d) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int sting_http_is_chunked(char const *h, int n) {
+    int i;
+    for (i = 0; i + 18 <= n; i++) {
+        if (sting_http_ci_eq(h, n, i, "transfer-encoding:", 18)) {
+            int j = i + 18;
+            while (j < n && h[j] != '\r' && h[j] != '\n') {
+                if (sting_http_ci_eq(h, n, j, "chunked", 7)) {
+                    char next = (j + 7 < n) ? h[j + 7] : '\r';
+                    if (next == '\r' || next == '\n' || next == ',' || next == ' ' || next == '\t' || next == ';') {
+                        return 1;
+                    }
+                }
+                j++;
+            }
+        }
+    }
+    return 0;
+}
+
+static int sting_hex_digit(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static int sting_http_decode_chunked(char *body, int raw_len) {
+    char *src;
+    char *dst;
+    char *end;
+    src = body;
+    dst = body;
+    end = body + raw_len;
+    while (1) {
+        int size;
+        int digits;
+        int d;
+        size = 0;
+        digits = 0;
+        if (src >= end) {
+            fprintf(stderr, "error: invalid http chunk\n");
+            exit(1);
+        }
+        while (src < end) {
+            d = sting_hex_digit(*src);
+            if (d < 0) {
+                break;
+            }
+            digits = 1;
+            if (size > 65536) {
+                fprintf(stderr, "error: invalid http chunk\n");
+                exit(1);
+            }
+            size = size * 16 + d;
+            src++;
+        }
+        if (!digits) {
+            fprintf(stderr, "error: invalid http chunk\n");
+            exit(1);
+        }
+        while (src < end && *src != '\r') {
+            src++;
+        }
+        if (src + 1 >= end || src[0] != '\r' || src[1] != '\n') {
+            fprintf(stderr, "error: invalid http chunk\n");
+            exit(1);
+        }
+        src += 2;
+        if (size == 0) {
+            return (int)(dst - body);
+        }
+        if (src + size + 2 > end) {
+            fprintf(stderr, "error: invalid http chunk\n");
+            exit(1);
+        }
+        if (dst != src) {
+            memmove(dst, src, (size_t)size);
+        }
+        dst += size;
+        src += size;
+        if (src[0] != '\r' || src[1] != '\n') {
+            fprintf(stderr, "error: invalid http chunk\n");
+            exit(1);
+        }
+        src += 2;
+    }
+}
+
 static void sting_http_reject_crlf(char const *s, char const *what) {
     if (!s) {
         return;
@@ -882,9 +994,13 @@ static int sting_http_exchange(
         if (body_len < 0) {
             body_len = 0;
         }
-        cl = sting_http_content_length(resp, header_len);
-        if (cl >= 0 && cl < body_len) {
-            body_len = cl;
+        if (sting_http_is_chunked(resp, header_len)) {
+            body_len = sting_http_decode_chunked(*body_out, body_len);
+        } else {
+            cl = sting_http_content_length(resp, header_len);
+            if (cl >= 0 && cl < body_len) {
+                body_len = cl;
+            }
         }
     }
     *status_out = status;
@@ -1545,6 +1661,8 @@ mod tests {
         assert!(c.contains("GET %s HTTP/1.1"), "{c}");
         assert!(c.contains("POST %s HTTP/1.1"), "{c}");
         assert!(c.contains("Content-Length: %u"), "{c}");
+        assert!(c.contains("sting_http_decode_chunked"), "{c}");
+        assert!(c.contains("invalid http chunk"), "{c}");
         assert!(c.contains("thread_val("), "{c}");
         assert!(c.contains("inet_pton"), "{c}");
         assert!(c.contains("getaddrinfo"), "{c}");

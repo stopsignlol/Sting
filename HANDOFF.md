@@ -4,18 +4,21 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M20 passed (2026-12-21). This pass added string escapes `\n` `\r` `\t`
-`\\` `\"`, and closed the HTTP header-injection gap: after decoding,
-`http_get_header` / `http_post_header` reject CR or LF in the name or value
-with `error: invalid http header` and do not send the request.
+M0–M21 passed (2026-12-21). This pass added HTTP/1.1 chunked transfer
+decoding for GET and POST response bodies. `http_get_byte` and
+`http_post_byte` see the decoded bytes. A malformed chunk size or
+truncated chunk is `error: invalid http chunk` and `exit(1)`, not a
+partial byte. `Content-Length` bodies still work. Tests use `127.0.0.1`
+only.
 
-Tests: **201** passed. A compiled header value `"abc\r\nX-Inject: 1"` exits
-**1** (`error: invalid http header`); no request was sent. A normal
-`X-Sting: yes` GET still exits **200**. `return_42` still **42**.
+Tests: **207** passed. Local chunked body `"Hi"` index 0 exits **72**.
+Truncated chunk exits **1**. `Content-Length` `"Hi!"` index 0 still **72**.
+`return_42` still **42**.
 
 M9 generics/traits/comptime remain provisional (D6 open). Bounded M12/M13
 I/O and DNS remain; not `std.net`, not TLS. Field assign / `&mut T` remain
-(D3 open). Enum payloads, `file_write`, POST, and extra headers remain.
+(D3 open). Enum payloads, `file_write`, POST, headers, and string escapes
+remain.
 
 See PROGRESS.md for commands and exit codes.
 
@@ -48,10 +51,9 @@ Reasonable next language work, only if the owner asks:
 
 | Path | Role |
 |---|---|
+| `compiler/src/codegen.rs` | HTTP GET/POST; chunked decode; CR/LF header reject |
+| `compiler/tests/m22.rs` | Chunked `"Hi"` → 72; truncated chunk; Content-Length still 72 |
 | `compiler/src/lex.rs` | String escapes `\n` `\r` `\t` `\\` `\"` |
-| `compiler/src/codegen.rs` | HTTP extra header; CR/LF reject on decoded bytes before send |
-| `compiler/tests/m21.rs` | Decoded `\r\n` header rejected, no request; `\n` is byte 10 |
-| `compiler/tests/m20.rs` | Same injection check; `X-Sting: yes` still observed |
 | `compiler/src/inc.rs` | Whole-source-v2 cache; compiler binary fingerprint |
 
 Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`,

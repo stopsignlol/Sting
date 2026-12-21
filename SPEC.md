@@ -148,11 +148,13 @@ path        := ident ("::" ident)*
   - `http_get_byte(host, port, path, index) -> i32` — same HTTP/1.1 GET as
     `http_get`: one response supplies both the status line and the body.
     After `\r\n\r\n`, the body is the remaining bytes, truncated by
-    `Content-Length` when that header is present. Returns body[`index`] as
-    `i32` (0–255). An index `< 0` or past the body prints
+    `Content-Length` when that header is present. If `Transfer-Encoding`
+    is `chunked`, the body is the decoded chunk payload instead. A
+    malformed chunk size or truncated chunk is `error: invalid http chunk`
+    and `exit(1)` — not a partial byte. Returns body[`index`] as `i32`
+    (0–255). An index `< 0` or past the body prints
     `error: http body index out of range` and `exit(1)` — not a silent 0.
-    The body is not invented. No TLS, HTTP/2, cookies, redirects, chunked
-    decoding, or browser.
+    The body is not invented. No TLS, HTTP/2, cookies, redirects, or browser.
   - `http_post(host, port, path, body) -> i32` — HTTP/1.1 POST on the same
     TCP connect path as `http_get`. Sends `POST path HTTP/1.1`, `Host`,
     `Connection: close`, and `Content-Length` equal to the byte length of
@@ -162,9 +164,10 @@ path        := ident ("::" ident)*
     chunked encoding. Tests use `127.0.0.1` only.
   - `http_post_byte(host, port, path, body, index) -> i32` — same HTTP/1.1
     POST as `http_post`. One response supplies both the status line and the
-    body. Returns body[`index`] as `i32` (0–255). An index `< 0` or past the
-    body prints `error: http body index out of range` and `exit(1)` — not a
-    silent 0. No TLS, HTTP/2, cookies, redirects, or chunked encoding.
+    body. Chunked `Transfer-Encoding` is decoded the same way as
+    `http_get_byte`. Returns body[`index`] as `i32` (0–255). An index `< 0`
+    or past the body prints `error: http body index out of range` and
+    `exit(1)` — not a silent 0. No TLS, HTTP/2, cookies, or redirects.
   - `http_get_header(host, port, path, name, value) -> i32` — same GET as
     `http_get`, plus one extra request header `name: value`. Name and value
     come from the program (`str`). After string-escape decoding, a name or

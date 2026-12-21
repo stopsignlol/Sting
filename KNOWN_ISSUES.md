@@ -51,9 +51,11 @@
   `tcp_ask` / `http_get` / `http_get_byte` / `http_post` / `http_post_byte` take a host from the program:
   dotted IPv4 or the system resolver (`getaddrinfo`, IPv4). Tests use
   `localhost` or `127.0.0.1`. `http_get_byte` is one body byte from that
-  same GET (no chunked). `http_post` is one POST with `Content-Length` and
-  a `str` body; `http_post_byte` is one body byte from that same POST
-  (no chunked). `http_get_header` / `http_post_header` add one caller-supplied
+  same GET. `http_post` is one POST with `Content-Length` and a `str` body;
+  `http_post_byte` is one body byte from that same POST. Response bodies
+  with `Transfer-Encoding: chunked` are decoded; malformed or truncated
+  chunks are `exit(1)`, not a partial byte. `Content-Length` bodies still
+  work. `http_get_header` / `http_post_header` add one caller-supplied
   request header. After decoding, CR/LF in the name or value is a runtime
   `invalid http header` and the request is not sent. String literals decode
   `\n` `\r` `\t` `\\` `\"`; other escapes are Sting errors.
