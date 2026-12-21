@@ -118,6 +118,13 @@ path        := ident ("::" ident)*
     failed open, or an out-of-range index prints `error: cannot open file` or
     `error: file index out of range` to stderr and `exit(1)`. The compiler
     does not embed an example filename.
+  - `file_write(path, data) -> i32` — create or truncate the local file at
+    `path` (`str`) and write the bytes of `data` (`str`). Returns `0` on
+    success. An empty path, a failed open, or a failed write prints
+    `error: cannot open file` or `error: cannot write file` to stderr and
+    `exit(1)` — not silent success. The compiler does not embed an example
+    filename. Tests pass a temp path. This is not append, mkdir, or a
+    directory API.
   - `tcp_ask(host, port, msg) -> i32` — TCP connect to `host`:`port`, send
     the bytes of `msg`, read one response byte, return it as `i32`. `host` is
     a `str`: dotted IPv4 (`inet_pton`) or a hostname resolved with the

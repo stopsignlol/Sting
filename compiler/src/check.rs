@@ -287,11 +287,16 @@ fn claim_name(
 
 fn register_builtins(tables: &mut Tables) {
     let span = Span::point(0);
-    let builtins: [(&str, Vec<Ty>, Vec<String>); 5] = [
+    let builtins: [(&str, Vec<Ty>, Vec<String>); 6] = [
         (
             "file_byte",
             vec![Ty::Str, Ty::I32],
             vec!["path".into(), "index".into()],
+        ),
+        (
+            "file_write",
+            vec![Ty::Str, Ty::Str],
+            vec!["path".into(), "data".into()],
         ),
         (
             "tcp_ask",
@@ -4045,6 +4050,7 @@ mod tests {
     #[test]
     fn builtins_typecheck() {
         check_src("fn main() -> i32 { return file_byte(\"x\", 0); }").unwrap();
+        check_src("fn main() -> i32 { return file_write(\"x\", \"A\"); }").unwrap();
         check_src("fn main() -> i32 { return tcp_ask(\"127.0.0.1\", 1, \"hi\"); }").unwrap();
         check_src("fn main() -> i32 { return http_get(\"127.0.0.1\", 1, \"/\"); }").unwrap();
         check_src("fn main() -> i32 { return http_get_byte(\"127.0.0.1\", 1, \"/\", 0); }")

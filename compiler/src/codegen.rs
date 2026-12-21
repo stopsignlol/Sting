@@ -565,6 +565,36 @@ static int32_t file_byte(char const *path, int32_t index) {
     return (int32_t)c;
 }
 
+static int32_t file_write(char const *path, char const *data) {
+    FILE *f;
+    size_t n;
+    size_t w;
+    if (!path || path[0] == '\0') {
+        fprintf(stderr, "error: cannot open file\n");
+        exit(1);
+    }
+    if (!data) {
+        data = "";
+    }
+    f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "error: cannot open file\n");
+        exit(1);
+    }
+    n = strlen(data);
+    w = fwrite(data, 1, n, f);
+    if (w != n || fflush(f) != 0) {
+        fclose(f);
+        fprintf(stderr, "error: cannot write file\n");
+        exit(1);
+    }
+    if (fclose(f) != 0) {
+        fprintf(stderr, "error: cannot write file\n");
+        exit(1);
+    }
+    return 0;
+}
+
 static SOCKET sting_tcp_connect(char const *host, int32_t port) {
     WSADATA wsa;
     SOCKET s;
@@ -1349,6 +1379,7 @@ mod tests {
         let c = c_for("fn main() -> i32 { return file_byte(\"x\", 0); }");
         assert!(c.contains("fopen"), "{c}");
         assert!(c.contains("file_byte("), "{c}");
+        assert!(c.contains("file_write("), "{c}");
         assert!(c.contains("tcp_ask("), "{c}");
         assert!(c.contains("http_get("), "{c}");
         assert!(c.contains("http_get_byte("), "{c}");

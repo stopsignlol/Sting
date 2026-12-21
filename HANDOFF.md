@@ -4,20 +4,19 @@ For a fresh agent picking up the seed compiler.
 
 ## Status
 
-M0–M15 passed (2026-12-21). This pass added enum variant payloads: tuple
-`A(i32)` / `Dot(Point)` and struct `B { x: i32 }`. `match` binds the payload
-and can return it. Non-exhaustive matches and wrong payload shapes are
-compile errors with no exe. Unit enums still work.
+M0–M16 passed (2026-12-21). This pass added `file_write(path, data)`:
+create or truncate a local file and write the bytes of a `str`. Read-back
+is `file_byte`. Failed open or write is `exit(1)`, not silent success.
+Tests use a temp path. No example filename is compiled into the helper.
 
-Tests: **172** passed. `examples/enum_payload.sting` exits **11**.
-`examples/enum_payload_struct.sting` exits **6**. `examples/enum_match.sting`
-exits **2**. `field_assign` still exits **7**. `return_42` still exits **42**.
-Non-exhaustive and wrong-shape payload matches are sting **1**, no exe.
+Tests: **177** passed. Write `"X"` then read index 0 exits **88**. Write to
+a missing directory exits **1**. `enum_payload` still exits **11**.
+`return_42` still exits **42**.
 
 M9 generics/traits/comptime remain provisional (D6 open). M10 was an MSVC
 driver fix. M11 is a minimal contract checker. Bounded M12/M13 I/O and
 DNS remain; not `std.net`, not TLS. Field assign / conservative `&mut T`
-remain (D3 open).
+remain (D3 open). Enum payloads remain.
 
 See PROGRESS.md for commands and exit codes.
 
@@ -50,13 +49,10 @@ Reasonable next language work, only if the owner asks:
 
 | Path | Role |
 |---|---|
-| `compiler/src/check.rs` | Types, moves, `&`/`&mut`, field assign, enum payloads, contracts, builtins |
-| `compiler/src/codegen.rs` | C11 tagged-union enums + bounds/overflow/div helpers + file/TCP/HTTP |
-| `compiler/src/parse.rs` | Variant payloads, payload patterns, `p.x = …`, `&mut T` |
-| `compiler/tests/m16.rs` | Payload construct/match, non-exhaustive, wrong shape, regressions |
-| `examples/enum_payload.sting` | `Msg::Num` + `Msg::Pair { x }`, exits 11 |
-| `examples/enum_payload_struct.sting` | `Shape::Dot(Point)`, exits 6 |
-| `examples/enum_match.sting` | unit `Color::Green`, exits 2 |
+| `compiler/src/check.rs` | Types, moves, builtins including `file_write` |
+| `compiler/src/codegen.rs` | C11 `file_write` create/truncate + existing helpers |
+| `compiler/tests/m17.rs` | Write+read 88, invalid path, empty path, regressions |
+| `examples/enum_payload.sting` | payload match, exits 11 |
 | `compiler/src/inc.rs` | Whole-source-v2 cache; compiler binary fingerprint |
 
 Do not touch: `PLAN.md`, `experiments/**`, `harness/**`, `docs/audit/**`,

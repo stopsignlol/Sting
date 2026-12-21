@@ -52,7 +52,9 @@
   dotted IPv4 or the system resolver (`getaddrinfo`, IPv4). Tests use
   `localhost` or `127.0.0.1`. `http_get_byte` is one body byte from that
   same GET (no chunked). No cookies, redirects, or TLS. `file_byte` is
-  one-byte local fread. `thread_val` is one join-thread; D4 automatic
+  one-byte local fread. `file_write` creates or truncates a local file and
+  writes a `str` as bytes; it does not append, mkdir, or list directories.
+  Failed open or write is `exit(1)`, not silent success. `thread_val` is one join-thread; D4 automatic
   parallelism is open. `spawn` is a diagnostic, not a language feature.
 - `sting fmt` is AST-based: comments and original layout are dropped. It does
   not type-check; a type-incorrect program that still parses will be rewritten.
