@@ -89,9 +89,10 @@
   `name::function` calls) with `let` / `let mut` of `i32`, `i32`-field
   structs, or enums (unit and `i32`/struct payloads), assignment (including
   `let mut` field assign), `return`, `if` / `else`, `while`, comparisons,
-  struct literals, field reads, variant construction, and `match` that
-  binds payloads and yields `i32`. Runtime overflow and `/ 0` abort with
-  the same messages as C. It still rejects traits, methods, I/O, `spawn`,
-  nested/non-`i32` struct fields, struct params/returns, and the rest.
-  Unsupported syntax is a Sting diagnostic and no exe; there is no silent
-  C fallback. LLVM is not used. This is not a production backend swap.
+  struct literals, field reads, variant construction, `match` that binds
+  payloads and yields `i32`, and `file_byte` / `file_write` (same open/write
+  errors as C). Runtime overflow and `/ 0` abort with the same messages as
+  C. It still rejects traits, methods, HTTP, TLS, `spawn`, nested/non-`i32`
+  struct fields, struct params/returns, and the rest. Unsupported syntax is
+  a Sting diagnostic and no exe; there is no silent C fallback. LLVM is not
+  used. This is not a production backend swap.

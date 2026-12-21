@@ -2,16 +2,17 @@
 //!
 //! Supported subset (after a successful check):
 //! - crate-root and `mod name;` / `mod name { }` functions `fn name(i32...) -> i32`
-//!   (no generics, contracts, `extern "C"`, traits, or impls)
+//!   (no generics, contracts, traits, or impls)
 //! - `struct` with `i32` fields only
 //! - `enum` with unit variants and payloads of `i32` or those structs
 //! - body: `let` / `let mut` of `i32`, those structs, or those enums; assignment
 //!   to an `i32` local or an `i32` field of `let mut`; `return`; `if` / `else`;
-//!   `while`
-//! - `<expr>`: decimal `i32` literals, local/parameter names, unary `-`,
-//!   binary `+` `-` `*` `/`, comparisons, struct literals, field reads,
-//!   enum variant construction, `match` that binds payloads and yields `i32`,
-//!   calls to those functions (`name` or `mod::name`)
+//!   `while`; expression statements
+//! - `<expr>`: decimal `i32` literals, string literals (as `file_byte` /
+//!   `file_write` args), local/parameter names, unary `-`, binary `+` `-` `*`
+//!   `/`, comparisons, struct literals, field reads, enum variant construction,
+//!   `match` that binds payloads and yields `i32`, calls to those functions
+//!   (`name` or `mod::name`), and `file_byte` / `file_write`
 //!
 //! `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
 //! Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
@@ -22,7 +23,8 @@ use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    types, AbiParam, FuncRef, InstBuilder, TrapCode, UserFuncName, Value,
+    types, AbiParam, FuncRef, GlobalValue, InstBuilder, MemFlagsData, TrapCode, UserFuncName,
+    Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -58,6 +60,12 @@ use std::path::Path;
 
 const OVERFLOW_MSG: &[u8] = b"error: arithmetic overflow\n\0";
 const DIV0_MSG: &[u8] = b"error: division by zero\n\0";
+const OPEN_MSG: &[u8] = b"error: cannot open file\n\0";
+const INDEX_MSG: &[u8] = b"error: file index out of range\n\0";
+const WRITE_MSG: &[u8] = b"error: cannot write file\n\0";
+const MODE_RB: &[u8] = b"rb\0";
+const MODE_WB: &[u8] = b"wb\0";
+const EMPTY_CSTR: &[u8] = b"\0";
 
 #[derive(Clone)]
 enum SlotLayout {
@@ -365,6 +373,7 @@ fn check_stmts(
                 check_expr(file, src, cond, fn_names)?;
                 check_stmts(file, src, body, structs, enums, fn_names)?;
             }
+            Stmt::Expr { expr, .. } => check_expr(file, src, expr, fn_names)?,
             other => {
                 return Err(unsupported(file, src, stmt_span(other), stmt_name(other)));
             }
@@ -422,7 +431,7 @@ fn check_expr(
             check_expr(file, src, left, fn_names)?;
             check_expr(file, src, right, fn_names)
         }
-        ExprKind::Str(_) => Err(unsupported(file, src, expr.span, "string literals")),
+        ExprKind::Str(_) => Ok(()),
         ExprKind::Call {
             path,
             args,
@@ -431,9 +440,6 @@ fn check_expr(
             type_args,
             ..
         } => {
-            if *extern_c {
-                return Err(unsupported(file, src, expr.span, "`extern \"C\"` calls"));
-            }
             if !type_args.is_empty() {
                 return Err(unsupported(file, src, expr.span, "generic function calls"));
             }
@@ -441,7 +447,11 @@ fn check_expr(
                 Some(q) => fn_key(q),
                 None => path.segments.join("::"),
             };
-            if !fn_names.contains(&key) {
+            let builtin = key == "file_byte" || key == "file_write";
+            if *extern_c && !builtin {
+                return Err(unsupported(file, src, expr.span, "`extern \"C\"` calls"));
+            }
+            if !builtin && !fn_names.contains(&key) {
                 return Err(unsupported(file, src, expr.span, "this call"));
             }
             for a in args {
@@ -526,6 +536,14 @@ fn unsupported(
 struct AbortIds {
     overflow: FuncId,
     div0: FuncId,
+    cannot_open: FuncId,
+    index_oob: FuncId,
+    cannot_write: FuncId,
+}
+
+struct FileRt {
+    file_byte: FuncId,
+    file_write: FuncId,
 }
 
 #[derive(Clone)]
@@ -571,7 +589,10 @@ enum PayloadRval {
 struct LowerEnv<'a> {
     overflow: FuncRef,
     div0: FuncRef,
+    file_byte: FuncRef,
+    file_write: FuncRef,
     funcs: &'a HashMap<String, FuncRef>,
+    strings: &'a HashMap<String, GlobalValue>,
     enums: &'a HashMap<String, EnumLayout>,
 }
 
@@ -591,6 +612,8 @@ fn emit_object(fns: &[CollectedFn], enums: &HashMap<String, EnumLayout>) -> Resu
     let mut module = ObjectModule::new(builder);
 
     let abort = define_abort_helpers(&mut module)?;
+    let files = define_file_helpers(&mut module, &abort)?;
+    let string_ids = intern_strings(&mut module, fns)?;
 
     let mut declared: Vec<(FuncId, cranelift_codegen::ir::Signature)> = Vec::new();
     for f in fns {
@@ -613,15 +636,24 @@ fn emit_object(fns: &[CollectedFn], enums: &HashMap<String, EnumLayout>) -> Resu
         ctx.func.name = UserFuncName::user(0, id.as_u32());
         let overflow_ref = module.declare_func_in_func(abort.overflow, &mut ctx.func);
         let div0_ref = module.declare_func_in_func(abort.div0, &mut ctx.func);
+        let file_byte_ref = module.declare_func_in_func(files.file_byte, &mut ctx.func);
+        let file_write_ref = module.declare_func_in_func(files.file_write, &mut ctx.func);
         let mut funcs: HashMap<String, FuncRef> = HashMap::new();
         for (g, (gid, _)) in fns.iter().zip(declared.iter()) {
             let r = module.declare_func_in_func(*gid, &mut ctx.func);
             funcs.insert(fn_key(&g.qual), r);
         }
+        let mut strings: HashMap<String, GlobalValue> = HashMap::new();
+        for (s, id) in &string_ids {
+            strings.insert(s.clone(), module.declare_data_in_func(*id, &mut ctx.func));
+        }
         let env = LowerEnv {
             overflow: overflow_ref,
             div0: div0_ref,
+            file_byte: file_byte_ref,
+            file_write: file_write_ref,
             funcs: &funcs,
+            strings: &strings,
             enums,
         };
         {
@@ -707,9 +739,31 @@ fn define_abort_helpers(module: &mut ObjectModule) -> Result<AbortIds, String> {
         .declare_function("sting_clif_div0", Linkage::Local, &abort_sig)
         .map_err(|e| format!("declare div0 abort: {e}"))?;
 
+    let open_data = define_data(module, "sting_open_msg", OPEN_MSG)?;
+    let index_data = define_data(module, "sting_index_msg", INDEX_MSG)?;
+    let write_data = define_data(module, "sting_write_msg", WRITE_MSG)?;
+    let cannot_open = module
+        .declare_function("sting_clif_cannot_open", Linkage::Local, &abort_sig)
+        .map_err(|e| format!("declare cannot_open abort: {e}"))?;
+    let index_oob = module
+        .declare_function("sting_clif_index_oob", Linkage::Local, &abort_sig)
+        .map_err(|e| format!("declare index_oob abort: {e}"))?;
+    let cannot_write = module
+        .declare_function("sting_clif_cannot_write", Linkage::Local, &abort_sig)
+        .map_err(|e| format!("declare cannot_write abort: {e}"))?;
+
     define_abort_fn(module, overflow, overflow_data, iob_id, fputs_id, exit_id)?;
     define_abort_fn(module, div0, div0_data, iob_id, fputs_id, exit_id)?;
-    Ok(AbortIds { overflow, div0 })
+    define_abort_fn(module, cannot_open, open_data, iob_id, fputs_id, exit_id)?;
+    define_abort_fn(module, index_oob, index_data, iob_id, fputs_id, exit_id)?;
+    define_abort_fn(module, cannot_write, write_data, iob_id, fputs_id, exit_id)?;
+    Ok(AbortIds {
+        overflow,
+        div0,
+        cannot_open,
+        index_oob,
+        cannot_write,
+    })
 }
 
 fn define_abort_fn(
@@ -748,6 +802,357 @@ fn define_abort_fn(
         .define_function(id, &mut ctx)
         .map_err(|e| format!("define abort helper: {e}"))?;
     Ok(())
+}
+
+fn intern_strings(
+    module: &mut ObjectModule,
+    fns: &[CollectedFn],
+) -> Result<HashMap<String, DataId>, String> {
+    let mut seen = HashSet::new();
+    let mut list = Vec::new();
+    for f in fns {
+        collect_strings_stmts(&f.func.body, &mut seen, &mut list);
+    }
+    let mut map = HashMap::new();
+    for (i, s) in list.iter().enumerate() {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        let id = define_data(module, &format!("sting_s{i}"), &bytes)?;
+        map.insert(s.clone(), id);
+    }
+    Ok(map)
+}
+
+fn collect_strings_stmts(stmts: &[Stmt], seen: &mut HashSet<String>, list: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+                collect_strings_expr(value, seen, list);
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_strings_expr(target, seen, list);
+                collect_strings_expr(value, seen, list);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_strings_expr(cond, seen, list);
+                collect_strings_stmts(then_body, seen, list);
+                if let Some(e) = else_body {
+                    collect_strings_stmts(e, seen, list);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_strings_expr(cond, seen, list);
+                collect_strings_stmts(body, seen, list);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                collect_strings_expr(scrutinee, seen, list);
+                for arm in arms {
+                    collect_strings_expr(&arm.body, seen, list);
+                }
+            }
+        }
+    }
+}
+
+fn collect_strings_expr(expr: &Expr, seen: &mut HashSet<String>, list: &mut Vec<String>) {
+    if let ExprKind::Str(s) = &expr.kind {
+        if seen.insert(s.clone()) {
+            list.push(s.clone());
+        }
+    }
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Spawn { .. } => {}
+        ExprKind::UnaryNeg(inner)
+        | ExprKind::Comptime { inner, .. }
+        | ExprKind::Borrow { inner, .. }
+        | ExprKind::Deref { inner }
+        | ExprKind::Field { base: inner, .. } => {
+            collect_strings_expr(inner, seen, list);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_strings_expr(left, seen, list);
+            collect_strings_expr(right, seen, list);
+        }
+        ExprKind::Call { args, .. } | ExprKind::ArrayLit { elems: args } => {
+            for a in args {
+                collect_strings_expr(a, seen, list);
+            }
+        }
+        ExprKind::MethodCall { base, args, .. } => {
+            collect_strings_expr(base, seen, list);
+            for a in args {
+                collect_strings_expr(a, seen, list);
+            }
+        }
+        ExprKind::Index { base, index } => {
+            collect_strings_expr(base, seen, list);
+            collect_strings_expr(index, seen, list);
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                collect_strings_expr(&f.value, seen, list);
+            }
+        }
+        ExprKind::Variant { args, fields, .. } => {
+            for a in args {
+                collect_strings_expr(a, seen, list);
+            }
+            for f in fields {
+                collect_strings_expr(&f.value, seen, list);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_strings_expr(scrutinee, seen, list);
+            for arm in arms {
+                collect_strings_expr(&arm.body, seen, list);
+            }
+        }
+    }
+}
+
+fn import_fn(
+    module: &mut ObjectModule,
+    name: &str,
+    params: &[cranelift_codegen::ir::Type],
+    ret: Option<cranelift_codegen::ir::Type>,
+) -> Result<FuncId, String> {
+    let mut sig = module.make_signature();
+    for &ty in params {
+        sig.params.push(AbiParam::new(ty));
+    }
+    if let Some(ty) = ret {
+        sig.returns.push(AbiParam::new(ty));
+    }
+    module
+        .declare_function(name, Linkage::Import, &sig)
+        .map_err(|e| format!("declare {name}: {e}"))
+}
+
+fn define_file_helpers(module: &mut ObjectModule, abort: &AbortIds) -> Result<FileRt, String> {
+    let fopen = import_fn(module, "fopen", &[types::I64, types::I64], Some(types::I64))?;
+    let fclose = import_fn(module, "fclose", &[types::I64], Some(types::I32))?;
+    let fseek = import_fn(
+        module,
+        "fseek",
+        &[types::I64, types::I32, types::I32],
+        Some(types::I32),
+    )?;
+    let fgetc = import_fn(module, "fgetc", &[types::I64], Some(types::I32))?;
+    let fwrite = import_fn(
+        module,
+        "fwrite",
+        &[types::I64, types::I64, types::I64, types::I64],
+        Some(types::I64),
+    )?;
+    let fflush = import_fn(module, "fflush", &[types::I64], Some(types::I32))?;
+    let strlen = import_fn(module, "strlen", &[types::I64], Some(types::I64))?;
+    let mode_rb = define_data(module, "sting_mode_rb", MODE_RB)?;
+    let mode_wb = define_data(module, "sting_mode_wb", MODE_WB)?;
+    let empty = define_data(module, "sting_empty", EMPTY_CSTR)?;
+
+    let mut byte_sig = module.make_signature();
+    byte_sig.params.push(AbiParam::new(types::I64));
+    byte_sig.params.push(AbiParam::new(types::I32));
+    byte_sig.returns.push(AbiParam::new(types::I32));
+    let file_byte = module
+        .declare_function("sting_clif_file_byte", Linkage::Local, &byte_sig)
+        .map_err(|e| format!("declare file_byte: {e}"))?;
+
+    let mut write_sig = module.make_signature();
+    write_sig.params.push(AbiParam::new(types::I64));
+    write_sig.params.push(AbiParam::new(types::I64));
+    write_sig.returns.push(AbiParam::new(types::I32));
+    let file_write = module
+        .declare_function("sting_clif_file_write", Linkage::Local, &write_sig)
+        .map_err(|e| format!("declare file_write: {e}"))?;
+
+    define_file_byte(
+        module, file_byte, fopen, fclose, fseek, fgetc, mode_rb, abort,
+    )?;
+    define_file_write(
+        module, file_write, fopen, fclose, fwrite, fflush, strlen, mode_wb, empty, abort,
+    )?;
+    Ok(FileRt {
+        file_byte,
+        file_write,
+    })
+}
+
+fn define_file_byte(
+    module: &mut ObjectModule,
+    id: FuncId,
+    fopen: FuncId,
+    fclose: FuncId,
+    fseek: FuncId,
+    fgetc: FuncId,
+    mode_rb: DataId,
+    abort: &AbortIds,
+) -> Result<(), String> {
+    let mut ctx = module.make_context();
+    ctx.func.signature = {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I32));
+        sig
+    };
+    ctx.func.name = UserFuncName::user(0, id.as_u32());
+    let fopen_r = module.declare_func_in_func(fopen, &mut ctx.func);
+    let fclose_r = module.declare_func_in_func(fclose, &mut ctx.func);
+    let fseek_r = module.declare_func_in_func(fseek, &mut ctx.func);
+    let fgetc_r = module.declare_func_in_func(fgetc, &mut ctx.func);
+    let open_r = module.declare_func_in_func(abort.cannot_open, &mut ctx.func);
+    let oob_r = module.declare_func_in_func(abort.index_oob, &mut ctx.func);
+    let rb = module.declare_data_in_func(mode_rb, &mut ctx.func);
+    let mut func_ctx = FunctionBuilderContext::new();
+    {
+        let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+        let entry = bcx.create_block();
+        bcx.switch_to_block(entry);
+        bcx.append_block_params_for_function_params(entry);
+        let params = bcx.block_params(entry).to_vec();
+        let path = params[0];
+        let index = params[1];
+        let mode = bcx.ins().symbol_value(types::I64, rb);
+        let call = bcx.ins().call(fopen_r, &[path, mode]);
+        let f = bcx.inst_results(call)[0];
+        let is_null = bcx.ins().icmp_imm_u(IntCC::Equal, f, 0);
+        abort_if(&mut bcx, is_null, open_r);
+        let neg = bcx.ins().icmp_imm_s(IntCC::SignedLessThan, index, 0);
+        fclose_abort_if(&mut bcx, neg, f, fclose_r, oob_r);
+        let origin = bcx.ins().iconst(types::I32, 0);
+        let seek = bcx.ins().call(fseek_r, &[f, index, origin]);
+        let seek_v = bcx.inst_results(seek)[0];
+        let seek_fail = bcx.ins().icmp_imm_s(IntCC::NotEqual, seek_v, 0);
+        fclose_abort_if(&mut bcx, seek_fail, f, fclose_r, oob_r);
+        let getc = bcx.ins().call(fgetc_r, &[f]);
+        let c = bcx.inst_results(getc)[0];
+        bcx.ins().call(fclose_r, &[f]);
+        let eof = bcx.ins().icmp_imm_s(IntCC::Equal, c, -1);
+        abort_if(&mut bcx, eof, oob_r);
+        bcx.ins().return_(&[c]);
+        bcx.seal_all_blocks();
+        bcx.finalize(module.target_config());
+    }
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| format!("define file_byte: {e}"))?;
+    Ok(())
+}
+
+fn define_file_write(
+    module: &mut ObjectModule,
+    id: FuncId,
+    fopen: FuncId,
+    fclose: FuncId,
+    fwrite: FuncId,
+    fflush: FuncId,
+    strlen: FuncId,
+    mode_wb: DataId,
+    empty: DataId,
+    abort: &AbortIds,
+) -> Result<(), String> {
+    let mut ctx = module.make_context();
+    ctx.func.signature = {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I32));
+        sig
+    };
+    ctx.func.name = UserFuncName::user(0, id.as_u32());
+    let fopen_r = module.declare_func_in_func(fopen, &mut ctx.func);
+    let fclose_r = module.declare_func_in_func(fclose, &mut ctx.func);
+    let fwrite_r = module.declare_func_in_func(fwrite, &mut ctx.func);
+    let fflush_r = module.declare_func_in_func(fflush, &mut ctx.func);
+    let strlen_r = module.declare_func_in_func(strlen, &mut ctx.func);
+    let open_r = module.declare_func_in_func(abort.cannot_open, &mut ctx.func);
+    let write_r = module.declare_func_in_func(abort.cannot_write, &mut ctx.func);
+    let wb = module.declare_data_in_func(mode_wb, &mut ctx.func);
+    let empty_gv = module.declare_data_in_func(empty, &mut ctx.func);
+    let mut func_ctx = FunctionBuilderContext::new();
+    {
+        let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+        let entry = bcx.create_block();
+        bcx.switch_to_block(entry);
+        bcx.append_block_params_for_function_params(entry);
+        let params = bcx.block_params(entry).to_vec();
+        let path = params[0];
+        let data_in = params[1];
+        let path_null = bcx.ins().icmp_imm_u(IntCC::Equal, path, 0);
+        abort_if(&mut bcx, path_null, open_r);
+        let first = bcx.ins().uload8(types::I32, MemFlagsData::new(), path, 0);
+        let empty_path = bcx.ins().icmp_imm_u(IntCC::Equal, first, 0);
+        abort_if(&mut bcx, empty_path, open_r);
+
+        let data_var = bcx.declare_var(types::I64);
+        bcx.def_var(data_var, data_in);
+        let data_null = bcx.ins().icmp_imm_u(IntCC::Equal, data_in, 0);
+        let yes = bcx.create_block();
+        let no = bcx.create_block();
+        bcx.ins().brif(data_null, yes, &[], no, &[]);
+        bcx.switch_to_block(yes);
+        let empty_ptr = bcx.ins().symbol_value(types::I64, empty_gv);
+        bcx.def_var(data_var, empty_ptr);
+        bcx.ins().jump(no, &[]);
+        bcx.switch_to_block(no);
+
+        let data = bcx.use_var(data_var);
+        let mode = bcx.ins().symbol_value(types::I64, wb);
+        let call = bcx.ins().call(fopen_r, &[path, mode]);
+        let f = bcx.inst_results(call)[0];
+        let is_null = bcx.ins().icmp_imm_u(IntCC::Equal, f, 0);
+        abort_if(&mut bcx, is_null, open_r);
+        let ncall = bcx.ins().call(strlen_r, &[data]);
+        let n = bcx.inst_results(ncall)[0];
+        let one = bcx.ins().iconst(types::I64, 1);
+        let wcall = bcx.ins().call(fwrite_r, &[data, one, n, f]);
+        let w = bcx.inst_results(wcall)[0];
+        let bad_w = bcx.ins().icmp(IntCC::NotEqual, w, n);
+        fclose_abort_if(&mut bcx, bad_w, f, fclose_r, write_r);
+        let fl = bcx.ins().call(fflush_r, &[f]);
+        let flv = bcx.inst_results(fl)[0];
+        let bad_fl = bcx.ins().icmp_imm_s(IntCC::NotEqual, flv, 0);
+        fclose_abort_if(&mut bcx, bad_fl, f, fclose_r, write_r);
+        let cl = bcx.ins().call(fclose_r, &[f]);
+        let clv = bcx.inst_results(cl)[0];
+        let bad_cl = bcx.ins().icmp_imm_s(IntCC::NotEqual, clv, 0);
+        abort_if(&mut bcx, bad_cl, write_r);
+        let zero = bcx.ins().iconst(types::I32, 0);
+        bcx.ins().return_(&[zero]);
+        bcx.seal_all_blocks();
+        bcx.finalize(module.target_config());
+    }
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| format!("define file_write: {e}"))?;
+    Ok(())
+}
+
+fn fclose_abort_if(
+    bcx: &mut FunctionBuilder,
+    cond: Value,
+    file: Value,
+    fclose: FuncRef,
+    abort: FuncRef,
+) {
+    let yes = bcx.create_block();
+    let no = bcx.create_block();
+    bcx.ins().brif(cond, yes, &[], no, &[]);
+    bcx.switch_to_block(yes);
+    bcx.seal_block(yes);
+    bcx.ins().call(fclose, &[file]);
+    bcx.ins().call(abort, &[]);
+    bcx.ins().trap(TrapCode::unwrap_user(1));
+    bcx.switch_to_block(no);
+    bcx.seal_block(no);
 }
 
 fn zero_slot(bcx: &mut FunctionBuilder, slot: &SlotLayout) -> Rval {
@@ -958,6 +1363,9 @@ fn lower_stmts(
             Stmt::While { cond, body, .. } => {
                 lower_while(bcx, cond, body, vars, env);
             }
+            Stmt::Expr { expr, .. } => {
+                let _ = lower_rval(bcx, expr, vars, env);
+            }
             _ => unreachable!("subset check rejects other statements"),
         }
     }
@@ -1123,12 +1531,22 @@ fn lower_rval(
                 Some(q) => fn_key(q),
                 None => path.segments.join("::"),
             };
-            let callee = *env.funcs.get(&key).expect("checker binds callees");
-            let argv: Vec<Value> = args
-                .iter()
-                .map(|a| lower_i32(bcx, a, vars, env))
-                .collect();
-            let inst = bcx.ins().call(callee, &argv);
+            let inst = if key == "file_byte" {
+                let path = lower_str(bcx, &args[0], env);
+                let index = lower_i32(bcx, &args[1], vars, env);
+                bcx.ins().call(env.file_byte, &[path, index])
+            } else if key == "file_write" {
+                let path = lower_str(bcx, &args[0], env);
+                let data = lower_str(bcx, &args[1], env);
+                bcx.ins().call(env.file_write, &[path, data])
+            } else {
+                let callee = *env.funcs.get(&key).expect("checker binds callees");
+                let argv: Vec<Value> = args
+                    .iter()
+                    .map(|a| lower_i32(bcx, a, vars, env))
+                    .collect();
+                bcx.ins().call(callee, &argv)
+            };
             Rval::I32(bcx.inst_results(inst)[0])
         }
         ExprKind::Field { base, field, .. } => {
@@ -1323,6 +1741,14 @@ fn bind_pat(
         }
         _ => unreachable!("checker matches payload form"),
     }
+}
+
+fn lower_str(bcx: &mut FunctionBuilder, expr: &Expr, env: &LowerEnv) -> Value {
+    let ExprKind::Str(s) = &expr.kind else {
+        unreachable!("file builtins take string literals");
+    };
+    let gv = *env.strings.get(s).expect("interned string");
+    bcx.ins().symbol_value(types::I64, gv)
 }
 
 fn abort_if(bcx: &mut FunctionBuilder, cond: Value, abort: FuncRef) {

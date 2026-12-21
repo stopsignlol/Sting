@@ -290,19 +290,21 @@ Cranelift accepts only:
   `name::function` calls
 - `struct` with `i32` fields only (no generics)
 - `enum` with unit variants and payloads of `i32` or those structs
-- no contracts or `extern "C"`
+- `file_byte` and `file_write` (same runtime errors as C)
+- no contracts, HTTP, TLS, or other `extern "C"`
 - no `trait` or `impl`
 - body: `let` / `let mut` of `i32`, those structs, or those enums; assignment
   to an `i32` local or an `i32` field of `let mut`; `return`; `if` / `else`;
-  `while`
-- `<expr>`: decimal `i32` literals, local/parameter names, unary `-`,
+  `while`; expression statements
+- `<expr>`: decimal `i32` literals, string literals as `file_byte` /
+  `file_write` arguments, local/parameter names, unary `-`,
   binary `+` `-` `*` `/`, comparisons (`==` `!=` `<` `<=` `>` `>=`),
   struct literals, field reads, enum variant construction, `match` that binds
   payloads and yields `i32`, calls to those functions
 
 `if` / `while` conditions are `i32`: `0` is false, nonzero is true (same as C).
-Non-exhaustive `match` remains a checker error (no exe). Anything else (I/O,
-methods, nested/non-`i32` struct fields, …) is
+Non-exhaustive `match` remains a checker error (no exe). Anything else
+(HTTP, methods, nested/non-`i32` struct fields, …) is
 `error: cranelift backend does not yet support …` with `file:line:col` and no
 exe. Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
 and `exit(1)`. Runtime `/ 0` prints `error: division by zero` and `exit(1)`.

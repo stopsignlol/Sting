@@ -87,8 +87,8 @@ fn cranelift_return_42_still_exits_42() {
 }
 
 #[test]
-fn cranelift_rejects_io_no_exe() {
-    let src = repo_root().join("examples/file_byte.sting");
+fn cranelift_rejects_traits_no_exe() {
+    let src = repo_root().join("examples/trait_answer.sting");
     let out = tmp_name("exe", "io").with_extension("exe");
     let output = compile_backend(&src, &out, "cranelift");
     let stderr = String::from_utf8_lossy(&output.stderr);
