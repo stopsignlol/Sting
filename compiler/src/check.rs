@@ -82,6 +82,7 @@ struct Loan {
     target: u32,
     holder: Option<u32>,
     level: u32,
+    mutable: bool,
 }
 
 #[derive(Clone)]
@@ -760,7 +761,13 @@ fn ty_path_seg(ty: &Ty) -> String {
         }
         Ty::Array { elem, len } => format!("a_{}_{len}", ty_path_seg(elem)),
         Ty::Slice { elem } => format!("s_{}", ty_path_seg(elem)),
-        Ty::Ref { inner } => format!("r_{}", ty_path_seg(inner)),
+        Ty::Ref { inner, mutable } => {
+            if *mutable {
+                format!("m_{}", ty_path_seg(inner))
+            } else {
+                format!("r_{}", ty_path_seg(inner))
+            }
+        }
         Ty::Str => "str".into(),
     }
 }
@@ -801,8 +808,9 @@ fn resolve_type(
             span,
             "`self`/`Self` is only valid in an `impl` method (after substitution)",
         )),
-        TypeKind::Ref { inner } => Ok(Ty::Ref {
+        TypeKind::Ref { inner, mutable } => Ok(Ty::Ref {
             inner: Box::new(resolve_type(file, src, prefix, inner, span, tables)?),
+            mutable: *mutable,
         }),
         TypeKind::Array { elem, len } => {
             if *len <= 0 {
@@ -986,8 +994,9 @@ fn subst_kind(kind: &TypeKind, map: &HashMap<String, TypeKind>) -> TypeKind {
             path: path.clone(),
             args: args.iter().map(|a| subst_kind(a, map)).collect(),
         },
-        TypeKind::Ref { inner } => TypeKind::Ref {
+        TypeKind::Ref { inner, mutable } => TypeKind::Ref {
             inner: Box::new(subst_kind(inner, map)),
+            mutable: *mutable,
         },
         TypeKind::Array { elem, len } => TypeKind::Array {
             elem: Box::new(subst_kind(elem, map)),
@@ -1049,7 +1058,11 @@ fn subst_stmts(stmts: &mut [Stmt], map: &HashMap<String, TypeKind>) {
                 subst_typeref(ty, map);
                 subst_expr(value, map);
             }
-            Stmt::Assign { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+            Stmt::Assign { target, value, .. } => {
+                subst_expr(target, map);
+                subst_expr(value, map);
+            }
+            Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
                 subst_expr(value, map);
             }
             Stmt::If {
@@ -1081,7 +1094,7 @@ fn subst_stmts(stmts: &mut [Stmt], map: &HashMap<String, TypeKind>) {
 fn subst_expr(expr: &mut crate::ast::Expr, map: &HashMap<String, TypeKind>) {
     match &mut expr.kind {
         ExprKind::UnaryNeg(inner)
-        | ExprKind::Borrow { inner }
+        | ExprKind::Borrow { inner, .. }
         | ExprKind::Deref { inner } => subst_expr(inner, map),
         ExprKind::Binary { left, right, .. } => {
             subst_expr(left, map);
@@ -1156,8 +1169,9 @@ fn ty_to_kind(ty: &Ty) -> TypeKind {
         Ty::Slice { elem } => TypeKind::Slice {
             elem: Box::new(ty_to_kind(elem)),
         },
-        Ty::Ref { inner } => TypeKind::Ref {
+        Ty::Ref { inner, mutable } => TypeKind::Ref {
             inner: Box::new(ty_to_kind(inner)),
+            mutable: *mutable,
         },
     }
 }
@@ -1491,6 +1505,10 @@ impl<'a> Cx<'a> {
         self.loans.iter().any(|l| l.target == id)
     }
 
+    fn is_mutably_borrowed(&self, id: u32) -> bool {
+        self.loans.iter().any(|l| l.target == id && l.mutable)
+    }
+
     fn drop_temps(&mut self) {
         self.loans.retain(|l| l.holder.is_some());
     }
@@ -1606,6 +1624,7 @@ impl<'a> Cx<'a> {
                 target: place.var_id,
                 holder: Some(holder),
                 level: 0,
+                mutable: matches!(info.ty, Ty::Ref { mutable: true, .. }),
             });
             return Ok(Some(place.lifetime));
         }
@@ -1636,6 +1655,135 @@ impl<'a> Cx<'a> {
             span,
             "cannot borrow a temporary; a reference must not outlive its referent",
         ))
+    }
+
+    fn check_assign_target(&mut self, target: &mut Expr) -> Result<Ty, CompileError> {
+        match &mut target.kind {
+            ExprKind::Name(name) => {
+                let var = self.lookup(name).ok_or_else(|| {
+                    self.error(target.span, format!("undefined variable `{name}`"))
+                })?;
+                if !var.mutable {
+                    return Err(self.error(
+                        target.span,
+                        format!("cannot assign to immutable variable `{name}`; use `let mut`"),
+                    ));
+                }
+                let var_id = var.id;
+                let want = var.ty.clone();
+                let place = Place {
+                    var_id,
+                    name: name.clone(),
+                    field: None,
+                    lifetime: var.scope_depth,
+                };
+                self.check_live(&place, target.span)?;
+                if self.is_borrowed(var_id) {
+                    return Err(self.error(
+                        target.span,
+                        format!("cannot assign to `{name}` because it is borrowed"),
+                    ));
+                }
+                target.ty = Some(want.clone());
+                Ok(want)
+            }
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => {
+                let (base_ty, writable, root_id, root_name) =
+                    self.check_place_writable(base, target.span)?;
+                if !writable {
+                    return Err(self.error(
+                        target.span,
+                        format!(
+                            "cannot assign to field `{field}` of immutable binding `{root_name}`; use `let mut` or `&mut`"
+                        ),
+                    ));
+                }
+                let (peeled, through_mut) = peel_ref(&base_ty);
+                if matches!(through_mut, Some(false)) {
+                    return Err(self.error(
+                        target.span,
+                        format!("cannot assign to field `{field}` through a shared reference"),
+                    ));
+                }
+                if through_mut.is_none() && self.is_borrowed(root_id) {
+                    return Err(self.error(
+                        target.span,
+                        format!("cannot assign to `{root_name}` because it is borrowed"),
+                    ));
+                }
+                let field_ty = struct_field_ty(
+                    self.file,
+                    self.src,
+                    self.prefix,
+                    self.tables,
+                    &peeled,
+                    field,
+                    *field_span,
+                )?;
+                target.ty = Some(field_ty.clone());
+                Ok(field_ty)
+            }
+            _ => Err(self.error(target.span, "invalid assignment target")),
+        }
+    }
+
+    fn check_place_writable(
+        &mut self,
+        expr: &mut Expr,
+        span: Span,
+    ) -> Result<(Ty, bool, u32, String), CompileError> {
+        match &mut expr.kind {
+            ExprKind::Name(name) => {
+                let var = self.lookup(name).ok_or_else(|| {
+                    self.error(span, format!("undefined variable `{name}`"))
+                })?;
+                if self.is_mutably_borrowed(var.id) {
+                    return Err(self.error(
+                        span,
+                        format!("use of mutably borrowed `{name}`"),
+                    ));
+                }
+                let place = Place {
+                    var_id: var.id,
+                    name: name.clone(),
+                    field: None,
+                    lifetime: var.scope_depth,
+                };
+                self.check_live(&place, span)?;
+                let ty = var.ty.clone();
+                let writable = var.mutable
+                    || matches!(ty, Ty::Ref { mutable: true, .. });
+                let id = var.id;
+                expr.ty = Some(ty.clone());
+                Ok((ty, writable, id, name.clone()))
+            }
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => {
+                let (base_ty, writable, root_id, root_name) =
+                    self.check_place_writable(base, span)?;
+                let (peeled, through_mut) = peel_ref(&base_ty);
+                let writable = writable && through_mut != Some(false);
+                let field_ty = struct_field_ty(
+                    self.file,
+                    self.src,
+                    self.prefix,
+                    self.tables,
+                    &peeled,
+                    field,
+                    *field_span,
+                )?;
+                expr.ty = Some(field_ty.clone());
+                Ok((field_ty, writable, root_id, root_name))
+            }
+            _ => Err(self.error(span, "invalid assignment target")),
+        }
     }
 
     fn check_stmts(&mut self, stmts: &mut [Stmt], fn_ret: &Ty) -> Result<(), CompileError> {
@@ -1702,30 +1850,8 @@ impl<'a> Cx<'a> {
                 self.drop_temps();
                 Ok(())
             }
-            Stmt::Assign {
-                name,
-                name_span,
-                value,
-                ..
-            } => {
-                let var = self.lookup(name).ok_or_else(|| {
-                    self.error(*name_span, format!("undefined variable `{name}`"))
-                })?;
-                if !var.mutable {
-                    return Err(self.error(
-                        *name_span,
-                        format!("cannot assign to immutable variable `{name}`; use `let mut`"),
-                    ));
-                }
-                let var_id = var.id;
-                let want = var.ty.clone();
-                let holder_depth = var.scope_depth;
-                if self.is_borrowed(var_id) {
-                    return Err(self.error(
-                        *name_span,
-                        format!("cannot assign to `{name}` because it is borrowed"),
-                    ));
-                }
+            Stmt::Assign { target, value, .. } => {
+                let want = self.check_assign_target(target)?;
                 let info = self.check_expr(value, Some(&want), Access::Value)?;
                 if !assignable(&want, &info.ty) {
                     return Err(self.error(
@@ -1737,15 +1863,25 @@ impl<'a> Cx<'a> {
                         ),
                     ));
                 }
-                self.loans.retain(|l| l.holder != Some(var_id));
-                let mut new_lt = None;
-                if matches!(want, Ty::Ref { .. }) {
-                    new_lt = self.bind_ref(var_id, &info, holder_depth, value.span)?;
-                }
-                if let Some(var) = self.lookup_mut(name) {
-                    var.moved = false;
-                    var.moved_fields.clear();
-                    var.ref_lifetime = new_lt;
+                if let ExprKind::Name(name) = &target.kind {
+                    let var_id = self.lookup(name).unwrap().id;
+                    let holder_depth = self.lookup(name).unwrap().scope_depth;
+                    self.loans.retain(|l| l.holder != Some(var_id));
+                    let mut new_lt = None;
+                    if matches!(want, Ty::Ref { .. }) {
+                        new_lt = self.bind_ref(var_id, &info, holder_depth, value.span)?;
+                    }
+                    if let Some(var) = self.lookup_mut(name) {
+                        var.moved = false;
+                        var.moved_fields.clear();
+                        var.ref_lifetime = new_lt;
+                    }
+                } else if let ExprKind::Field { field, .. } = &target.kind {
+                    if let Some(root) = assign_root_name(target) {
+                        if let Some(var) = self.lookup_mut(&root) {
+                            var.moved_fields.remove(field);
+                        }
+                    }
                 }
                 self.drop_temps();
                 Ok(())
@@ -1870,6 +2006,12 @@ impl<'a> Cx<'a> {
                 let var = self.lookup(name).ok_or_else(|| {
                     self.error(expr.span, format!("undefined variable `{name}`"))
                 })?;
+                if self.is_mutably_borrowed(var.id) {
+                    return Err(self.error(
+                        expr.span,
+                        format!("use of mutably borrowed `{name}`"),
+                    ));
+                }
                 let place = Place {
                     var_id: var.id,
                     name: name.clone(),
@@ -1918,17 +2060,56 @@ impl<'a> Cx<'a> {
                 }
                 ExprInfo::of(Ty::I32)
             }
-            ExprKind::Borrow { inner } => {
+            ExprKind::Borrow { inner, mutable } => {
                 let inner_info = self.check_expr(inner, None, Access::Read)?;
+                if matches!(inner_info.ty, Ty::Ref { .. }) {
+                    return Err(self.error(
+                        expr.span,
+                        "cannot borrow a reference; reborrows are not in this compiler slice",
+                    ));
+                }
                 let ty = Ty::Ref {
                     inner: Box::new(inner_info.ty.clone()),
+                    mutable: *mutable,
                 };
                 if let Some(place) = &inner_info.place {
                     self.check_live(place, expr.span)?;
+                    if *mutable {
+                        let var = self.lookup_id(place.var_id).ok_or_else(|| {
+                            self.error(expr.span, format!("undefined variable `{}`", place.name))
+                        })?;
+                        if !var.mutable {
+                            return Err(self.error(
+                                expr.span,
+                                format!(
+                                    "cannot borrow `{}` as `&mut`, it is not `let mut`",
+                                    place.name
+                                ),
+                            ));
+                        }
+                        if self.is_borrowed(place.var_id) {
+                            return Err(self.error(
+                                expr.span,
+                                format!(
+                                    "cannot borrow `{}` as `&mut` because it is already borrowed",
+                                    place.name
+                                ),
+                            ));
+                        }
+                    } else if self.is_mutably_borrowed(place.var_id) {
+                        return Err(self.error(
+                            expr.span,
+                            format!(
+                                "cannot borrow `{}` because it is mutably borrowed",
+                                place.name
+                            ),
+                        ));
+                    }
                     self.loans.push(Loan {
                         target: place.var_id,
                         holder: None,
                         level: self.temp_level,
+                        mutable: *mutable,
                     });
                     ExprInfo {
                         ty,
@@ -1948,11 +2129,15 @@ impl<'a> Cx<'a> {
             ExprKind::Deref { inner } => {
                 let inner_info = self.check_expr(inner, None, Access::Value)?;
                 match inner_info.ty {
-                    Ty::Ref { inner: t } => {
+                    Ty::Ref { inner: t, mutable } => {
                         if access == Access::Value && !t.is_copy() {
                             return Err(self.error(
                                 expr.span,
-                                "cannot move out of a shared reference",
+                                if mutable {
+                                    "cannot move out of a mutable reference"
+                                } else {
+                                    "cannot move out of a shared reference"
+                                },
                             ));
                         }
                         ExprInfo::of(*t)
@@ -2201,7 +2386,7 @@ impl<'a> Cx<'a> {
                 let base_info = self.check_expr(base, None, Access::Read)?;
                 let mut bt = base_info.ty.clone();
                 let mut through_ref = false;
-                if let Ty::Ref { inner } = bt {
+                if let Ty::Ref { inner, .. } = bt {
                     through_ref = true;
                     bt = *inner;
                 }
@@ -2282,10 +2467,17 @@ impl<'a> Cx<'a> {
                         *elem.clone()
                     }
                     Ty::Slice { elem } => *elem.clone(),
-                    Ty::Ref { inner } => {
+                    Ty::Ref { inner, mutable } => {
                         return Err(self.error(
                             base.span,
-                            format!("cannot index `{}`", Ty::Ref { inner: inner.clone() }.display()),
+                            format!(
+                                "cannot index `{}`",
+                                Ty::Ref {
+                                    inner: inner.clone(),
+                                    mutable: *mutable,
+                                }
+                                .display()
+                            ),
                         ));
                     }
                     other => {
@@ -2599,6 +2791,64 @@ impl<'a> Cx<'a> {
             }
         }
         arm_ty.ok_or_else(|| self.error(scrutinee.span, "cannot infer type of `match`"))
+    }
+}
+
+fn peel_ref(ty: &Ty) -> (Ty, Option<bool>) {
+    match ty {
+        Ty::Ref { inner, mutable } => ((**inner).clone(), Some(*mutable)),
+        other => (other.clone(), None),
+    }
+}
+
+fn assign_root_name(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Name(n) => Some(n.clone()),
+        ExprKind::Field { base, .. } => assign_root_name(base),
+        _ => None,
+    }
+}
+
+fn struct_field_ty(
+    file: &str,
+    src: &str,
+    prefix: &[String],
+    tables: &Tables,
+    ty: &Ty,
+    field: &str,
+    field_span: Span,
+) -> Result<Ty, CompileError> {
+    match ty {
+        Ty::Struct(qual) | Ty::Inst { path: qual, .. } => {
+            let info = tables.structs.get(&key(qual)).ok_or_else(|| {
+                CompileError::at(
+                    file,
+                    src,
+                    field_span,
+                    format!("no field `{field}` on type `{}`", ty.display()),
+                )
+            })?;
+            let inst_args: Vec<Ty> = match ty {
+                Ty::Inst { args, .. } => args.clone(),
+                _ => Vec::new(),
+            };
+            let fields = inst_fields(file, src, prefix, info, &inst_args, tables)?;
+            match fields.iter().find(|(n, _, _)| n == field) {
+                Some((_, fty, _)) => Ok(fty.clone()),
+                None => Err(CompileError::at(
+                    file,
+                    src,
+                    field_span,
+                    format!("no field `{field}` on struct `{}`", qual.join("::")),
+                )),
+            }
+        }
+        other => Err(CompileError::at(
+            file,
+            src,
+            field_span,
+            format!("cannot assign field `{field}` on `{}`", other.display()),
+        )),
     }
 }
 
@@ -3018,10 +3268,69 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mut_ref() {
+    fn rejects_mut_borrow_of_immutable() {
         let err = check_src("fn main() -> i32 { let x: i32 = 1; let r: &mut i32 = &mut x; return 0; }")
             .unwrap_err();
-        assert!(err.message.contains("&mut"), "{}", err.message);
+        assert!(
+            err.message.contains("&mut") || err.message.contains("let mut"),
+            "{}",
+            err.message
+        );
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn accepts_field_assign_on_mut_struct() {
+        check_src(
+            "struct Point { x: i32, y: i32 } fn main() -> i32 { let mut p: Point = Point { x: 1, y: 2 }; p.x = 7; return p.x; }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_field_assign_on_immutable_struct() {
+        let err = check_src(
+            "struct Point { x: i32, y: i32 } fn main() -> i32 { let p: Point = Point { x: 1, y: 2 }; p.x = 7; return p.x; }",
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("immutable") || err.message.contains("let mut"),
+            "{}",
+            err.message
+        );
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn accepts_mut_ref_field_assign() {
+        check_src(
+            "struct Point { x: i32, y: i32 } fn set_x(p: &mut Point) -> i32 { p.x = 7; return p.x; } fn main() -> i32 { let mut p: Point = Point { x: 1, y: 2 }; return set_x(&mut p); }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_overlapping_shared_and_mut() {
+        let err = check_src(
+            "struct Point { x: i32, y: i32 } fn main() -> i32 { let mut p: Point = Point { x: 1, y: 2 }; let r: &Point = &p; let m: &mut Point = &mut p; return r.x; }",
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("borrow") || err.message.contains("&mut"),
+            "{}",
+            err.message
+        );
+        assert!(err.render().contains("t.sting:"));
+    }
+
+    #[test]
+    fn rejects_use_while_mutably_borrowed() {
+        let err = check_src(
+            "struct Point { x: i32, y: i32 } fn main() -> i32 { let mut p: Point = Point { x: 1, y: 2 }; let m: &mut Point = &mut p; return p.x; }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("mutably borrowed"), "{}", err.message);
+        assert!(err.render().contains("t.sting:"));
     }
 
     #[test]

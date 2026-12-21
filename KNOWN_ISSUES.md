@@ -27,15 +27,16 @@
 - Slice `[T]` is a fat pointer. A function may not return `[T]`; that is a
   Sting diagnostic. Moving a slice binding invalidates it; array→slice at a
   call consumes the array as a value.
-- `&mut T` is a hard error (not implemented). Returning `&T`, reference fields,
-  and arrays/slices of references are rejected because this checker cannot prove
-  they do not dangle.
-- The M6 checker does not implement non-lexical lifetimes, two-phase borrows,
-  reborrows, or a full borrow stack. Scope-depth lifetimes are conservative:
-  if it cannot prove a reference is safe, it rejects.
+- `&mut T` is implemented for locals and parameters (field assign through the
+  reference). Returning `&T`/`&mut T`, reference fields, and arrays/slices of
+  references are rejected because this checker cannot prove they do not dangle.
+- The borrow checker is scope-depth and whole-variable. It does not implement
+  NLL, two-phase borrows, reborrows (`&mut T` as `&T`), field-level loans, or
+  `*r = expr`. Overlapping `&` and `&mut` is a compile error. Use of a binding
+  while it is mutably borrowed is a compile error. If it cannot prove a case,
+  it rejects. **D3 is open; this checker can change.**
 - Enum variants have no payloads. `match` arms are expressions, not statement
-  blocks. Field assignment (`p.x = 1`) is not implemented (parse treats `p` as
-  an expression then expects `;`).
+  blocks.
 - D3 (memory model) is open. M6 is a foundation and can change.
 - `extern "C"` is i32-only. No struct FFI, no other ABIs. `putchar(10)` goes
   through the CRT in text mode, so Windows writes CRLF. `str` is a Copy

@@ -143,8 +143,8 @@ pub enum TypeKind {
     App { path: Path, args: Vec<TypeKind> },
     Array { elem: Box<TypeKind>, len: i32 },
     Slice { elem: Box<TypeKind> },
-    /// Shared reference `&T`. `&mut T` is parsed and rejected.
-    Ref { inner: Box<TypeKind> },
+    /// `&T` or `&mut T`.
+    Ref { inner: Box<TypeKind>, mutable: bool },
     /// Receiver type in `fn get(self)`. Resolved in an `impl`.
     SelfType,
 }
@@ -157,8 +157,8 @@ pub enum Ty {
     Enum(Vec<String>),
     Array { elem: Box<Ty>, len: i32 },
     Slice { elem: Box<Ty> },
-    /// Shared reference. Lifetime is tracked by the checker, not this type.
-    Ref { inner: Box<Ty> },
+    /// Shared or mutable reference. Lifetime is tracked by the checker, not this type.
+    Ref { inner: Box<Ty>, mutable: bool },
     /// Generic struct instantiation `Wrapper<i32>`. Provisional (D6 is open).
     Inst { path: Vec<String>, args: Vec<Ty> },
     /// String literals and the user-written `str` type (pointer to static bytes).
@@ -172,7 +172,13 @@ impl Ty {
             Ty::Struct(p) | Ty::Enum(p) => p.join("::"),
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.display()),
             Ty::Slice { elem } => format!("[{}]", elem.display()),
-            Ty::Ref { inner } => format!("&{}", inner.display()),
+            Ty::Ref { inner, mutable } => {
+                if *mutable {
+                    format!("&mut {}", inner.display())
+                } else {
+                    format!("&{}", inner.display())
+                }
+            }
             Ty::Inst { path, args } => {
                 let a = args
                     .iter()
@@ -187,7 +193,8 @@ impl Ty {
 
     pub fn is_copy(&self) -> bool {
         match self {
-            Ty::I32 | Ty::Enum(_) | Ty::Ref { .. } | Ty::Str => true,
+            Ty::I32 | Ty::Enum(_) | Ty::Str => true,
+            Ty::Ref { mutable, .. } => !mutable,
             Ty::Struct(_) | Ty::Array { .. } | Ty::Slice { .. } | Ty::Inst { .. } => false,
         }
     }
@@ -216,8 +223,7 @@ pub enum Stmt {
         span: Span,
     },
     Assign {
-        name: String,
-        name_span: Span,
+        target: Expr,
         value: Expr,
         span: Span,
     },
@@ -351,9 +357,10 @@ pub enum ExprKind {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
     },
-    /// Shared borrow `&expr`.
+    /// Borrow `&expr` or `&mut expr`.
     Borrow {
         inner: Box<Expr>,
+        mutable: bool,
     },
     /// Dereference `*expr`.
     Deref {

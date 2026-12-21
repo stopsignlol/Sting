@@ -284,8 +284,11 @@ impl Formatter {
                 self.type_kind(elem);
                 self.write("]");
             }
-            TypeKind::Ref { inner } => {
+            TypeKind::Ref { inner, mutable } => {
                 self.write("&");
+                if *mutable {
+                    self.write("mut ");
+                }
                 self.type_kind(inner);
             }
             TypeKind::SelfType => self.write("Self"),
@@ -312,8 +315,8 @@ impl Formatter {
                 self.expr(value, 0);
                 self.write(";");
             }
-            Stmt::Assign { name, value, .. } => {
-                self.write(name);
+            Stmt::Assign { target, value, .. } => {
+                self.expr(target, 0);
                 self.write(" = ");
                 self.expr(value, 0);
                 self.write(";");
@@ -435,9 +438,12 @@ impl Formatter {
                     this.expr(inner, 4);
                 });
             }
-            ExprKind::Borrow { inner } => {
+            ExprKind::Borrow { inner, mutable } => {
                 self.wrap(parent, 4, |this| {
                     this.write("&");
+                    if *mutable {
+                        this.write("mut ");
+                    }
                     this.expr(inner, 4);
                 });
             }

@@ -25,11 +25,11 @@ mod         := "mod" ident "{" item* "}" | "mod" ident ";"
 params      := param ("," param)*
 param       := ident ":" type | "self"
 fields      := ident ":" type ("," ident ":" type)* ","?
-type        := "i32" | "str" | "&" type | path type_args? | "[" type ";" int "]" | "[" type "]"
+type        := "i32" | "str" | "&" "mut"? type | path type_args? | "[" type ";" int "]" | "[" type "]"
 type_args   := "<" type ("," type)* ","? ">"
 stmt        := let | assign | return | if | while | expr ";"
 let         := "let" "mut"? ident ":" type "=" expr ";"
-assign      := ident "=" expr ";"
+assign      := ident ("." ident)* "=" expr ";"
 return      := "return" expr ";"
 if          := "if" expr "{" stmt* "}" ("else" (if | "{" stmt* "}"))?
 while       := "while" expr "{" stmt* "}"
@@ -74,7 +74,9 @@ path        := ident ("::" ident)*
   binding is an error. Nested `if` / `while` bodies are new scopes.
 - Structs have one or more fields. Construction is `Name { field: expr, ... }`.
   All fields required. Field read is `expr.field`. Auto-deref applies to
-  `r.field` when `r` is `&T`.
+  `r.field` when `r` is `&T` or `&mut T`. Field assignment is `p.x = expr;`
+  on a `let mut` struct, or `r.x = expr;` when `r` is `&mut T`. Assignment
+  through an immutable binding is a Sting error.
 - Enums are unit variants only (`Color::Green`). `match` is exhaustive unless
   an arm is `_`. Arm bodies are expressions. A non-exhaustive `match`
   diagnostic points at the `match` expression, not at the enum definition.
@@ -172,22 +174,31 @@ path        := ident ("::" ident)*
 This is **not** the final Sting memory model. D3 remains open. The checker can
 change when D3 is decided.
 
-- **Copy:** `i32`, `str`, unit enums, and `&T`. Copying does not invalidate the source.
-- **Move:** structs, arrays, and slices. Using a moved binding, moving it again,
-  or reading a moved field is a Sting error with `file:line:col`. It must not
-  reach `cl.exe`.
+- **Copy:** `i32`, `str`, unit enums, and `&T`. `&mut T` is not Copy.
+- **Move:** structs, arrays, slices, and `&mut T`. Using a moved binding, moving
+  it again, or reading a moved field is a Sting error with `file:line:col`.
+  It must not reach `cl.exe`.
 - **`&T`:** shared references to locals and parameters. Field read through `&T`
   is allowed for Copy fields. `*r` is allowed when `T` is Copy.
-- **`&mut T`:** rejected with a diagnostic. Not implemented.
+- **`&mut T`:** mutable references to locals and parameters, enough to assign a
+  field through the reference (`p.x = 7` with `p: &mut Point`). A mutable
+  borrow that overlaps a live shared borrow is a Sting error. Use of the
+  original binding while it is mutably borrowed is a Sting error. `&mut` of
+  an immutable binding is a Sting error. If this checker cannot prove a
+  case, it rejects; it does not silently accept aliasing.
+- This borrow checker is **scope-depth and whole-variable**. It does not
+  implement NLL, reborrows (`&mut T` as `&T`), field-level loans, two-phase
+  borrows, or `*r = expr` assignment. Loans last until the holder binding
+  ends, not until last use.
 - A reference must not outlive its referent in the cases this checker accepts.
-  If it cannot prove a case, it rejects: no returning `&T`, no reference fields,
-  no arrays/slices of references, no `let` of a reference to a temporary, no
-  storing a shorter-lived borrow in a longer-lived binding.
+  If it cannot prove a case, it rejects: no returning `&T` or `&mut T`, no
+  reference fields, no arrays/slices of references, no `let` of a reference
+  to a temporary, no storing a shorter-lived borrow in a longer-lived binding.
 - Moving a value while it is borrowed is an error.
 
 ## Unsupported (hard error, never ignored)
 
-- `&mut`, lifetimes syntax, `ref`
+- lifetimes syntax, `ref`
 - Generic traits, multiple methods per trait/impl, trait objects, `dyn`
 - Enum / struct payloads, tuples, `..` update syntax
 - Extra method arguments (only `self` is allowed)

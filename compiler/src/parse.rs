@@ -604,17 +604,18 @@ impl<'a> Parser<'a> {
         let start = self.peek().span;
         if matches!(self.peek_kind(), TokenKind::Ampersand) {
             self.bump();
-            if matches!(self.peek_kind(), TokenKind::Mut) {
-                return Err(self.error(
-                    self.peek().span,
-                    "mutable references `&mut T` are not in this compiler slice",
-                ));
-            }
+            let mutable = if matches!(self.peek_kind(), TokenKind::Mut) {
+                self.bump();
+                true
+            } else {
+                false
+            };
             let inner = self.parse_type()?;
             return Ok(TypeRef {
                 span: Span::new(start.start as usize, inner.span.end as usize),
                 kind: TypeKind::Ref {
                     inner: Box::new(inner.kind),
+                    mutable,
                 },
                 resolved: None,
             });
@@ -811,7 +812,7 @@ impl<'a> Parser<'a> {
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
             TokenKind::Ident(_) => {
-                if matches!(self.lookahead(1), TokenKind::Eq) {
+                if self.looks_like_place_assign() {
                     self.parse_assign()
                 } else {
                     self.parse_expr_stmt()
@@ -856,16 +857,36 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn looks_like_place_assign(&self) -> bool {
+        if !matches!(self.peek_kind(), TokenKind::Ident(_)) {
+            return false;
+        }
+        let mut i = 1;
+        loop {
+            match self.lookahead(i) {
+                TokenKind::Eq => return true,
+                TokenKind::Dot => {
+                    i += 1;
+                    match self.lookahead(i) {
+                        TokenKind::Ident(_) => i += 1,
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn parse_assign(&mut self) -> Result<Stmt, CompileError> {
-        let (name, name_span) = self.expect_ident()?;
+        let target = self.parse_postfix()?;
+        let start = target.span.start as usize;
         self.expect(TokenKind::Eq, "`=`")?;
         let value = self.parse_expr()?;
         let end = self.expect_semi("after assignment")?;
         Ok(Stmt::Assign {
-            name,
-            name_span,
+            target,
             value,
-            span: Span::new(name_span.start as usize, end.end as usize),
+            span: Span::new(start, end.end as usize),
         })
     }
 
@@ -1008,15 +1029,21 @@ impl<'a> Parser<'a> {
         }
         if matches!(self.peek_kind(), TokenKind::Ampersand) {
             let start = self.bump().span;
-            if matches!(self.peek_kind(), TokenKind::Mut) {
-                return Err(self.error(
-                    self.peek().span,
-                    "mutable references `&mut T` are not in this compiler slice",
-                ));
-            }
+            let mutable = if matches!(self.peek_kind(), TokenKind::Mut) {
+                self.bump();
+                true
+            } else {
+                false
+            };
             let expr = self.parse_unary()?;
             let span = Span::new(start.start as usize, expr.span.end as usize);
-            return Ok(Expr::new(ExprKind::Borrow { inner: Box::new(expr) }, span));
+            return Ok(Expr::new(
+                ExprKind::Borrow {
+                    inner: Box::new(expr),
+                    mutable,
+                },
+                span,
+            ));
         }
         if matches!(self.peek_kind(), TokenKind::Star) {
             let start = self.bump().span;

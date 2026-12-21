@@ -40,14 +40,19 @@ Unsupported syntax is a hard error.
 
 ## Ownership (M6 foundation; D3 still open)
 
-**Choice:** a Rust-like move/`&T` checker for this slice. `i32` and unit enums
-are Copy. Structs, arrays, and slices move. Shared `&T` to locals and
-parameters is checked with function-scope lifetimes (scope depth). `&mut T` is
-rejected until it can be implemented correctly.
+**Choice:** a Rust-like move/`&T`/`&mut T` checker for this slice. `i32`, unit
+enums, `str`, and `&T` are Copy. Structs, arrays, slices, and `&mut T` move.
+Shared `&T` and mutable `&mut T` to locals and parameters are checked with
+function-scope lifetimes (scope depth) and whole-variable loans. Field
+assignment is allowed on `let mut` structs and through `&mut T`. Overlapping
+`&` and `&mut`, and use of a binding while it is mutably borrowed, are
+rejected. Cases this checker cannot prove are rejected; it does not silently
+accept aliasing.
 
 **This is not D3.** The memory model is still an open PLAN.md hypothesis. This
 checker is allowed to change when D3 is decided. It does not introduce a GC,
-does not freeze aliasing rules, and does not claim a final safety proof.
+does not freeze aliasing rules, and does not claim a final safety proof. It
+does not implement NLL, reborrows, or field-level loans.
 
 ## Diagnostics
 

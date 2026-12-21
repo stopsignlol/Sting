@@ -106,7 +106,13 @@ fn c_ty(ty: &Ty) -> String {
         Ty::Struct(p) | Ty::Enum(p) => c_ident(p),
         Ty::Array { elem, len } => format!("sting_a_{}_{len}", ty_tag(elem)),
         Ty::Slice { elem } => format!("sting_s_{}", ty_tag(elem)),
-        Ty::Ref { inner } => format!("{} const*", c_ty(inner)),
+        Ty::Ref { inner, mutable } => {
+            if *mutable {
+                format!("{}*", c_ty(inner))
+            } else {
+                format!("{} const*", c_ty(inner))
+            }
+        }
         Ty::Inst { path, args } => mono_c_name(path, args),
         Ty::Str => "char const*".into(),
     }
@@ -118,7 +124,13 @@ fn ty_tag(ty: &Ty) -> String {
         Ty::Struct(p) | Ty::Enum(p) => p.join("_"),
         Ty::Array { elem, len } => format!("a_{}_{len}", ty_tag(elem)),
         Ty::Slice { elem } => format!("s_{}", ty_tag(elem)),
-        Ty::Ref { inner } => format!("r_{}", ty_tag(inner)),
+        Ty::Ref { inner, mutable } => {
+            if *mutable {
+                format!("m_{}", ty_tag(inner))
+            } else {
+                format!("r_{}", ty_tag(inner))
+            }
+        }
         Ty::Inst { path, args } => {
             let mut s = path.join("_");
             for a in args {
@@ -252,7 +264,10 @@ fn walk_stmts(stmts: &[Stmt], arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
                 }
                 walk_expr(value, arrays, slices);
             }
-            Stmt::Assign { value, .. } => walk_expr(value, arrays, slices),
+            Stmt::Assign { target, value, .. } => {
+                walk_expr(target, arrays, slices);
+                walk_expr(value, arrays, slices);
+            }
             Stmt::Return { value, .. } => walk_expr(value, arrays, slices),
             Stmt::If {
                 cond,
@@ -286,7 +301,7 @@ fn walk_expr(expr: &Expr, arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
         push_ty(ty, arrays, slices);
     }
     match &expr.kind {
-        ExprKind::UnaryNeg(e) | ExprKind::Borrow { inner: e } | ExprKind::Deref { inner: e } => {
+        ExprKind::UnaryNeg(e) | ExprKind::Borrow { inner: e, .. } | ExprKind::Deref { inner: e } => {
             walk_expr(e, arrays, slices)
         }
         ExprKind::Binary { left, right, .. } => {
@@ -344,7 +359,7 @@ fn push_ty(ty: &Ty, arrays: &mut Vec<Ty>, slices: &mut Vec<Ty>) {
                 slices.push(ty.clone());
             }
         }
-        Ty::Ref { inner } => push_ty(inner, arrays, slices),
+        Ty::Ref { inner, .. } => push_ty(inner, arrays, slices),
         Ty::Inst { args, .. } => {
             for a in args {
                 push_ty(a, arrays, slices);
@@ -885,8 +900,8 @@ fn emit_stmt(o: &mut String, stmt: &Stmt, indent: usize, ensures: Option<&Expr>)
                 emit_as(value, want)
             ));
         }
-        Stmt::Assign { name, value, .. } => {
-            o.push_str(&format!("{p}{} = {};\n", c_var(name), emit_expr(value)));
+        Stmt::Assign { target, value, .. } => {
+            o.push_str(&format!("{p}{} = {};\n", emit_expr(target), emit_expr(value)));
         }
         Stmt::Return { value, .. } => {
             if let Some(ens) = ensures {
@@ -970,7 +985,7 @@ fn emit_expr(expr: &Expr) -> String {
         ExprKind::Name(name) => c_var(name),
         ExprKind::Variant { discr, .. } => discr.expect("variant discriminant").to_string(),
         ExprKind::UnaryNeg(inner) => format!("sting_rt_neg(({}))", emit_expr(inner)),
-        ExprKind::Borrow { inner } => format!("(&({}))", emit_expr(inner)),
+        ExprKind::Borrow { inner, .. } => format!("(&({}))", emit_expr(inner)),
         ExprKind::Deref { inner } => format!("(*({}))", emit_expr(inner)),
         ExprKind::Binary { op, left, right } => {
             let l = emit_expr(left);
