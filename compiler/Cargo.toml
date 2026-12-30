@@ -3,7 +3,7 @@ name = "sting"
 version = "1.0.0"
 edition = "2021"
 description = "Sting compiler (seed, C backend; optional incomplete Cranelift)"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 publish = false
 
 [[bin]]

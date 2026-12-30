@@ -6474,6 +6474,7 @@ static inline int32_t http_respond(int32_t conn, int32_t status, char const *cty
  * Each worker owns a heap-allocated context and stack-local StingHttpReq
  * (zero shared mutable global request slots), enforces body_limit with 413,
  * applies 5s socket timeouts, and joins every worker before returning. */
+#ifdef STING_BUF_THREADED
 #ifdef _WIN32
 typedef struct StingHttpWorkerCtx {
     SOCKET sock;
@@ -6638,6 +6639,7 @@ static inline int32_t sting_http_serve_impl(int32_t listener, int32_t max_reques
 static inline int32_t http_serve_concurrent(int32_t listener, int32_t requests, int32_t workers, char const *body) {
     return sting_http_serve_impl(listener, requests, workers, body, NULL);
 }
+#endif
 "#;
 
 fn emit_inst_struct(o: &mut String, ty: &Ty, fields: &[(String, Ty)]) {

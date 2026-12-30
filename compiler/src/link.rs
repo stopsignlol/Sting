@@ -516,7 +516,6 @@ pub fn link_objs_to_exe(
     }
 }
 
-#[cfg(not(windows))]
 /// Kind of WebAssembly artifact produced by `compile_c_to_wasm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WasmKind {
