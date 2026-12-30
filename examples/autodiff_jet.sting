@@ -1,0 +1,211 @@
+// examples/autodiff_jet.sting
+// Exact forward-mode automatic differentiation: 1st-order `Dual` & 2nd-order `Jet2`.
+// Exercises: `copy struct`, inherent `impl`, `Result<T, i32>` domain guards
+// (div-by-zero, non-positive sqrt/log), `f64_sin`/`f64_cos`/`f64_exp`/`f64_log`/
+// `f64_sqrt`/`f64_abs`, analytical + central finite-difference verification,
+// and a 100-point stress sweep.
+// Error codes: 1 = div by zero, 2 = non-positive sqrt domain, 3 = non-positive log domain.
+// Note: keeps `&self` receivers bound to locals (M81-safe without rvalue `&self` fix).
+
+copy struct Dual {
+    v: f64,
+    d: f64,
+}
+
+copy struct Jet2 {
+    v: f64,
+    d1: f64,
+    d2: f64,
+}
+
+fn must_d(r: Result<Dual, i32>) -> Dual {
+    assert(r.is_ok());
+    r.unwrap_or(Dual { v: 0.0, d: 0.0 })
+}
+
+fn err_d(r: Result<Dual, i32>) -> i32 {
+    match r { Ok(_) => 0, Err(e) => e }
+}
+
+fn must_j(r: Result<Jet2, i32>) -> Jet2 {
+    assert(r.is_ok());
+    r.unwrap_or(Jet2 { v: 0.0, d1: 0.0, d2: 0.0 })
+}
+
+fn err_j(r: Result<Jet2, i32>) -> i32 {
+    match r { Ok(_) => 0, Err(e) => e }
+}
+
+impl Dual {
+    fn var(x: f64) -> Self { Self { v: x, d: 1.0 } }
+    fn konst(c: f64) -> Self { Self { v: c, d: 0.0 } }
+    fn add(&self, o: Dual) -> Self { Self { v: self.v + o.v, d: self.d + o.d } }
+    fn sub(&self, o: Dual) -> Self { Self { v: self.v - o.v, d: self.d - o.d } }
+    fn mul(&self, o: Dual) -> Self {
+        Self { v: self.v * o.v, d: self.d * o.v + self.v * o.d }
+    }
+    fn div(&self, o: Dual) -> Result<Dual, i32> {
+        if f64_abs(o.v) <= 0.000000000001 { return Err(1); }
+        let inv = 1.0 / o.v;
+        Ok(Self { v: self.v * inv, d: (self.d * o.v - self.v * o.d) * inv * inv })
+    }
+    fn sin(&self) -> Self { Self { v: f64_sin(self.v), d: f64_cos(self.v) * self.d } }
+    fn cos(&self) -> Self { Self { v: f64_cos(self.v), d: (0.0 - f64_sin(self.v)) * self.d } }
+    fn exp(&self) -> Self {
+        let ev = f64_exp(self.v);
+        Self { v: ev, d: ev * self.d }
+    }
+    fn sqrt(&self) -> Result<Dual, i32> {
+        if self.v <= 0.0 { return Err(2); }
+        let s = f64_sqrt(self.v);
+        Ok(Self { v: s, d: self.d / (2.0 * s) })
+    }
+    fn log(&self) -> Result<Dual, i32> {
+        if self.v <= 0.0 { return Err(3); }
+        Ok(Self { v: f64_log(self.v), d: self.d / self.v })
+    }
+}
+
+impl Jet2 {
+    fn var(x: f64) -> Self { Self { v: x, d1: 1.0, d2: 0.0 } }
+    fn konst(c: f64) -> Self { Self { v: c, d1: 0.0, d2: 0.0 } }
+    fn add(&self, o: Jet2) -> Self {
+        Self { v: self.v + o.v, d1: self.d1 + o.d1, d2: self.d2 + o.d2 }
+    }
+    fn sub(&self, o: Jet2) -> Self {
+        Self { v: self.v - o.v, d1: self.d1 - o.d1, d2: self.d2 - o.d2 }
+    }
+    fn mul(&self, o: Jet2) -> Self {
+        Self {
+            v: self.v * o.v,
+            d1: self.d1 * o.v + self.v * o.d1,
+            d2: self.d2 * o.v + 2.0 * self.d1 * o.d1 + self.v * o.d2,
+        }
+    }
+    fn div(&self, o: Jet2) -> Result<Jet2, i32> {
+        if f64_abs(o.v) <= 0.000000000001 { return Err(1); }
+        let q = self.v / o.v;
+        let d1 = (self.d1 - q * o.d1) / o.v;
+        let d2 = (self.d2 - 2.0 * d1 * o.d1 - q * o.d2) / o.v;
+        Ok(Self { v: q, d1: d1, d2: d2 })
+    }
+    fn sin(&self) -> Self {
+        let s = f64_sin(self.v);
+        let c = f64_cos(self.v);
+        Self { v: s, d1: c * self.d1, d2: (0.0 - s) * self.d1 * self.d1 + c * self.d2 }
+    }
+    fn cos(&self) -> Self {
+        let s = f64_sin(self.v);
+        let c = f64_cos(self.v);
+        Self { v: c, d1: (0.0 - s) * self.d1, d2: (0.0 - c) * self.d1 * self.d1 - s * self.d2 }
+    }
+    fn exp(&self) -> Self {
+        let ev = f64_exp(self.v);
+        Self { v: ev, d1: ev * self.d1, d2: ev * self.d1 * self.d1 + ev * self.d2 }
+    }
+    fn sqrt(&self) -> Result<Jet2, i32> {
+        if self.v <= 0.0 { return Err(2); }
+        let s = f64_sqrt(self.v);
+        let gp = 1.0 / (2.0 * s);
+        let gpp = (0.0 - 1.0) / (4.0 * s * self.v);
+        Ok(Self { v: s, d1: gp * self.d1, d2: gpp * self.d1 * self.d1 + gp * self.d2 })
+    }
+    fn log(&self) -> Result<Jet2, i32> {
+        if self.v <= 0.0 { return Err(3); }
+        let gp = 1.0 / self.v;
+        let gpp = (0.0 - 1.0) / (self.v * self.v);
+        Ok(Self { v: f64_log(self.v), d1: gp * self.d1, d2: gpp * self.d1 * self.d1 + gp * self.d2 })
+    }
+}
+
+// Composite test function: f(x) = exp(sin(x)) + log(x^2 + 1) / sqrt(x + 2)
+fn eval_f(x: f64) -> f64 {
+    f64_exp(f64_sin(x)) + f64_log(x * x + 1.0) / f64_sqrt(x + 2.0)
+}
+
+fn eval_dual(x: f64) -> Result<Dual, i32> {
+    let xd = Dual::var(x);
+    let sx = xd.sin();
+    let t1 = sx.exp();
+    let x2 = xd.mul(xd);
+    let x2p1 = x2.add(Dual::konst(1.0));
+    let num = x2p1.log()?;
+    let xp2 = xd.add(Dual::konst(2.0));
+    let den = xp2.sqrt()?;
+    let t2 = num.div(den)?;
+    Ok(t1.add(t2))
+}
+
+fn eval_jet(x: f64) -> Result<Jet2, i32> {
+    let xj = Jet2::var(x);
+    let sx = xj.sin();
+    let t1 = sx.exp();
+    let x2 = xj.mul(xj);
+    let x2p1 = x2.add(Jet2::konst(1.0));
+    let num = x2p1.log()?;
+    let xp2 = xj.add(Jet2::konst(2.0));
+    let den = xp2.sqrt()?;
+    let t2 = num.div(den)?;
+    Ok(t1.add(t2))
+}
+
+fn main() -> i32 {
+    let eps = 0.000000001; // 1e-9
+
+    // Exact analytical check on p(x) = x^3 - 2*x + cos(x) at x = 0.5.
+    let xj = Jet2::var(0.5);
+    let x2 = xj.mul(xj);
+    let x3 = x2.mul(xj);
+    let tx = xj.mul(Jet2::konst(2.0));
+    let cx = xj.cos();
+    let d1 = x3.sub(tx);
+    let pj = d1.add(cx);
+    let want_v = 0.125 - 1.0 + f64_cos(0.5);
+    let want_d1 = 3.0 * 0.25 - 2.0 - f64_sin(0.5);
+    let want_d2 = 6.0 * 0.5 - f64_cos(0.5);
+    assert(f64_abs(pj.v - want_v) <= eps);
+    assert(f64_abs(pj.d1 - want_d1) <= eps);
+    assert(f64_abs(pj.d2 - want_d2) <= eps);
+
+    // Exact domain errors for both Dual and Jet2.
+    let zd = Dual::konst(0.0);
+    let nd = Dual::konst(-1.0);
+    let od = Dual::konst(1.0);
+    assert(err_d(od.div(zd)) == 1);
+    assert(err_d(zd.sqrt()) == 2);
+    assert(err_d(nd.sqrt()) == 2);
+    assert(err_d(zd.log()) == 3);
+    assert(err_d(nd.log()) == 3);
+
+    let zj = Jet2::konst(0.0);
+    let nj = Jet2::konst(-2.0);
+    let oj = Jet2::konst(1.0);
+    assert(err_j(oj.div(zj)) == 1);
+    assert(err_j(zj.sqrt()) == 2);
+    assert(err_j(nj.sqrt()) == 2);
+    assert(err_j(zj.log()) == 3);
+    assert(err_j(nj.log()) == 3);
+
+    // 100-point sweep: verify Dual == Jet2 exactly AND match central finite diffs.
+    let h = 0.0001;
+    let fd1_eps = 0.00001;
+    let fd2_eps = 0.001;
+    for i in 0..100 {
+        let x = 0.2 + (i as f64) * 0.04;
+        let dv = must_d(eval_dual(x));
+        let jv = must_j(eval_jet(x));
+        let fx = eval_f(x);
+        let fp = eval_f(x + h);
+        let fm = eval_f(x - h);
+        let fd1 = (fp - fm) / (2.0 * h);
+        let fd2 = (fp - 2.0 * fx + fm) / (h * h);
+        assert(f64_abs(dv.v - fx) <= eps);
+        assert(f64_abs(jv.v - fx) <= eps);
+        assert(f64_abs(dv.d - jv.d1) <= eps);
+        assert(f64_abs(dv.d - fd1) <= fd1_eps);
+        assert(f64_abs(jv.d2 - fd2) <= fd2_eps);
+    }
+
+    print_str("AUTODIFF_JET PASS\n");
+    0
+}

@@ -1,0 +1,264 @@
+// stdlib/sha256.sting
+// Pure-Sting FIPS 180-4 SHA-256 hash (native u32 via u32_wrapping_add & u32_rotr).
+// Zero dependencies. Pure M80/M81 baseline (no M83 builtins required).
+// Supports streaming (`sha256_init` / `sha256_update_*` / `sha256_finish_*`) and
+// one-shot (`sha256_hex` / `sha256_buf_hex`). `finish_*` operates on a copy so
+// streaming state remains reusable after finalizing.
+//
+// Error codes (`Result<_, i32>`):
+//   4 = ERR_BAD_RANGE  (NULL str, negative index, end < start, or end > len)
+//   5 = ERR_BUF_FAILED (invalid/stale Buf handle, negative read, or capacity exceeded)
+
+pub fn err_bad_range() -> i32 { 4 }
+pub fn err_buf_failed() -> i32 { 5 }
+
+pub copy struct Sha256 {
+    h: [u32; 8],
+    block: [i32; 64],
+    block_len: i32,
+    total_bytes: u64,
+}
+
+fn sha256_k(i: i32) -> u32 {
+    match i {
+        0 => 0x428a2f98 as u32,  1 => 0x71374491 as u32,  2 => 0xb5c0fbcf as u32,  3 => 0xe9b5dba5 as u32,
+        4 => 0x3956c25b as u32,  5 => 0x59f111f1 as u32,  6 => 0x923f82a4 as u32,  7 => 0xab1c5ed5 as u32,
+        8 => 0xd807aa98 as u32,  9 => 0x12835b01 as u32, 10 => 0x243185be as u32, 11 => 0x550c7dc3 as u32,
+       12 => 0x72be5d74 as u32, 13 => 0x80deb1fe as u32, 14 => 0x9bdc06a7 as u32, 15 => 0xc19bf174 as u32,
+       16 => 0xe49b69c1 as u32, 17 => 0xefbe4786 as u32, 18 => 0x0fc19dc6 as u32, 19 => 0x240ca1cc as u32,
+       20 => 0x2de92c6f as u32, 21 => 0x4a7484aa as u32, 22 => 0x5cb0a9dc as u32, 23 => 0x76f988da as u32,
+       24 => 0x983e5152 as u32, 25 => 0xa831c66d as u32, 26 => 0xb00327c8 as u32, 27 => 0xbf597fc7 as u32,
+       28 => 0xc6e00bf3 as u32, 29 => 0xd5a79147 as u32, 30 => 0x06ca6351 as u32, 31 => 0x14292967 as u32,
+       32 => 0x27b70a85 as u32, 33 => 0x2e1b2138 as u32, 34 => 0x4d2c6dfc as u32, 35 => 0x53380d13 as u32,
+       36 => 0x650a7354 as u32, 37 => 0x766a0abb as u32, 38 => 0x81c2c92e as u32, 39 => 0x92722c85 as u32,
+       40 => 0xa2bfe8a1 as u32, 41 => 0xa81a664b as u32, 42 => 0xc24b8b70 as u32, 43 => 0xc76c51a3 as u32,
+       44 => 0xd192e819 as u32, 45 => 0xd6990624 as u32, 46 => 0xf40e3585 as u32, 47 => 0x106aa070 as u32,
+       48 => 0x19a4c116 as u32, 49 => 0x1e376c08 as u32, 50 => 0x2748774c as u32, 51 => 0x34b0bcb5 as u32,
+       52 => 0x391c0cb3 as u32, 53 => 0x4ed8aa4a as u32, 54 => 0x5b9cca4f as u32, 55 => 0x682e6ff3 as u32,
+       56 => 0x748f82ee as u32, 57 => 0x78a5636f as u32, 58 => 0x84c87814 as u32, 59 => 0x8cc70208 as u32,
+       60 => 0x90befffa as u32, 61 => 0xa4506ceb as u32, 62 => 0xbef9a3f7 as u32,  _ => 0xc67178f2 as u32,
+    }
+}
+
+fn hex_char_lower(n: i32) -> i32 {
+    if n < 10 { return 48 + n; } // '0'..'9'
+    97 + (n - 10)                // 'a'..'f'
+}
+
+fn compress(st: &mut Sha256) {
+    let zero: u32 = 0;
+    let mask8: u32 = 0xFF;
+    let mask_all: u32 = 0xFFFFFFFF;
+    let s2: u32 = 2;
+    let s3: u32 = 3;
+    let s6: u32 = 6;
+    let s7: u32 = 7;
+    let s8: u32 = 8;
+    let s10: u32 = 10;
+    let s11: u32 = 11;
+    let s13: u32 = 13;
+    let s16: u32 = 16;
+    let s17: u32 = 17;
+    let s18: u32 = 18;
+    let s19: u32 = 19;
+    let s22: u32 = 22;
+    let s24: u32 = 24;
+    let s25: u32 = 25;
+
+    let mut w: [u32; 64] = [zero; 64];
+    for i in 0..16 {
+        let j = i * 4;
+        let b0 = (st.block[j] as u32) & mask8;
+        let b1 = (st.block[j + 1] as u32) & mask8;
+        let b2 = (st.block[j + 2] as u32) & mask8;
+        let b3 = (st.block[j + 3] as u32) & mask8;
+        w[i] = (b0 << s24) | (b1 << s16) | (b2 << s8) | b3;
+    }
+    for i in 16..64 {
+        let x15 = w[i - 15];
+        let s0 = u32_rotr(x15, s7) ^ u32_rotr(x15, s18) ^ (x15 >> s3);
+        let x2 = w[i - 2];
+        let s1 = u32_rotr(x2, s17) ^ u32_rotr(x2, s19) ^ (x2 >> s10);
+        w[i] = u32_wrapping_add(u32_wrapping_add(w[i - 16], s0), u32_wrapping_add(w[i - 7], s1));
+    }
+
+    let mut a = st.h[0];
+    let mut b = st.h[1];
+    let mut c = st.h[2];
+    let mut d = st.h[3];
+    let mut e = st.h[4];
+    let mut f = st.h[5];
+    let mut g = st.h[6];
+    let mut h = st.h[7];
+
+    for i in 0..64 {
+        let big_s1 = u32_rotr(e, s6) ^ u32_rotr(e, s11) ^ u32_rotr(e, s25);
+        let ch = (e & f) ^ ((e ^ mask_all) & g);
+        let t1 = u32_wrapping_add(
+            u32_wrapping_add(u32_wrapping_add(h, big_s1), u32_wrapping_add(ch, sha256_k(i))),
+            w[i],
+        );
+        let big_s0 = u32_rotr(a, s2) ^ u32_rotr(a, s13) ^ u32_rotr(a, s22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = u32_wrapping_add(big_s0, maj);
+        h = g;
+        g = f;
+        f = e;
+        e = u32_wrapping_add(d, t1);
+        d = c;
+        c = b;
+        b = a;
+        a = u32_wrapping_add(t1, t2);
+    }
+
+    st.h[0] = u32_wrapping_add(st.h[0], a);
+    st.h[1] = u32_wrapping_add(st.h[1], b);
+    st.h[2] = u32_wrapping_add(st.h[2], c);
+    st.h[3] = u32_wrapping_add(st.h[3], d);
+    st.h[4] = u32_wrapping_add(st.h[4], e);
+    st.h[5] = u32_wrapping_add(st.h[5], f);
+    st.h[6] = u32_wrapping_add(st.h[6], g);
+    st.h[7] = u32_wrapping_add(st.h[7], h);
+}
+
+// Creates a fresh FIPS 180-4 SHA-256 streaming state.
+pub fn sha256_init() -> Sha256 {
+    Sha256 {
+        h: [
+            0x6a09e667 as u32,
+            0xbb67ae85 as u32,
+            0x3c6ef372 as u32,
+            0xa54ff53a as u32,
+            0x510e527f as u32,
+            0x9b05688c as u32,
+            0x1f83d9ab as u32,
+            0x5be0cd19 as u32,
+        ],
+        block: [0; 64],
+        block_len: 0,
+        total_bytes: 0 as u64,
+    }
+}
+
+// Absorbs the low 8 bits of `byte`.
+pub fn sha256_update_byte(st: &mut Sha256, byte: i32) {
+    let idx = st.block_len;
+    st.block[idx] = byte & 255;
+    st.block_len = idx + 1;
+    st.total_bytes = u64_wrapping_add(st.total_bytes, 1 as u64);
+    if st.block_len == 64 {
+        compress(st);
+        st.block_len = 0;
+    }
+}
+
+// Absorbs all bytes of NUL-terminated `src` (no-op if `src` is NULL).
+pub fn sha256_update_str(st: &mut Sha256, src: str) {
+    let n = str_len(src);
+    if n < 0 { return (); }
+    for i in 0..n {
+        let b = str_byte(src, i);
+        if b < 0 { return (); }
+        sha256_update_byte(st, b);
+    }
+}
+
+// Absorbs half-open byte slice `src[start..end]`.
+pub fn sha256_update_str_range(st: &mut Sha256, src: str, start: i32, end: i32) -> Result<(), i32> {
+    let n = str_len(src);
+    if n < 0 || start < 0 || end < start || end > n { return Err(4); }
+    for i in start..end {
+        let b = str_byte(src, i);
+        if b < 0 { return Err(4); }
+        sha256_update_byte(st, b);
+    }
+    Ok(())
+}
+
+// Absorbs all bytes of binary-safe `src`.
+pub fn sha256_update_buf(st: &mut Sha256, src: Buf) -> Result<(), i32> {
+    let n = src.len();
+    if n < 0 { return Err(5); }
+    for i in 0..n {
+        let b = src.get(i);
+        if b < 0 { return Err(5); }
+        sha256_update_byte(st, b);
+    }
+    Ok(())
+}
+
+fn finalize_copy(st: &Sha256) -> Sha256 {
+    let mut tmp = Sha256 {
+        h: st.h,
+        block: st.block,
+        block_len: st.block_len,
+        total_bytes: st.total_bytes,
+    };
+    let bit_len: u64 = tmp.total_bytes << (3 as u64);
+    sha256_update_byte(&mut tmp, 128); // 0x80
+    while tmp.block_len != 56 {
+        sha256_update_byte(&mut tmp, 0);
+    }
+    let mask8_64: u64 = 0xFF;
+    let mut shift = 56;
+    while shift >= 0 {
+        let b = ((bit_len >> (shift as u64)) & mask8_64) as i32;
+        sha256_update_byte(&mut tmp, b);
+        shift -= 8;
+    }
+    tmp
+}
+
+// Appends the 32-byte raw big-endian digest of `st` to `out` (non-destructive).
+pub fn sha256_finish_buf(st: &Sha256, out: Buf) -> Result<(), i32> {
+    if out.len() < 0 { return Err(5); }
+    let fin = finalize_copy(st);
+    let mask8: u32 = 0xFF;
+    for i in 0..8 {
+        let word = fin.h[i];
+        let mut shift = 24;
+        while shift >= 0 {
+            let b = ((word >> (shift as u32)) & mask8) as i32;
+            if out.push(b) < 0 { return Err(5); }
+            shift -= 8;
+        }
+    }
+    Ok(())
+}
+
+// Appends the 64-char lowercase hex digest of `st` to `out` (non-destructive).
+pub fn sha256_finish_hex_into(st: &Sha256, out: &mut String) {
+    let fin = finalize_copy(st);
+    let mask8: u32 = 0xFF;
+    for i in 0..8 {
+        let word = fin.h[i];
+        let mut shift = 24;
+        while shift >= 0 {
+            let b = ((word >> (shift as u32)) & mask8) as i32;
+            out.push_byte(hex_char_lower((b >> 4) & 15));
+            out.push_byte(hex_char_lower(b & 15));
+            shift -= 8;
+        }
+    }
+}
+
+// Returns the 64-char lowercase hex digest of `st` as a `String` (non-destructive).
+pub fn sha256_finish(st: &Sha256) -> String {
+    let mut out = String::new();
+    sha256_finish_hex_into(st, &mut out);
+    out
+}
+
+// One-shot SHA-256 returning the 64-char lowercase hex digest of `src`.
+pub fn sha256_hex(src: str) -> String {
+    let mut st = sha256_init();
+    sha256_update_str(&mut st, src);
+    sha256_finish(&st)
+}
+
+// One-shot SHA-256 over binary-safe `src`, returning 64-char lowercase hex.
+pub fn sha256_buf_hex(src: Buf) -> Result<String, i32> {
+    let mut st = sha256_init();
+    sha256_update_buf(&mut st, src)?;
+    Ok(sha256_finish(&st))
+}

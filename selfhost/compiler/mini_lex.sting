@@ -1,0 +1,532 @@
+// Compact in-memory lexer for the self-hosted Sting compiler.
+//
+// Directly tokenizes raw source bytes in `src[src_start..src_end)` into the
+// packed 24-byte little-endian token format used by tok_reader.sting:
+//   [tag, start, end, val, line, col]
+// where `start` and `end` are byte offsets into `src` (so multiple modules
+// can share a single source buffer without copying or offset patching).
+//
+// Matches the exact TokenKind tag table of compiler/src/lex.rs and
+// selfhost/lexer/lexer.sting (tags 0..=64).
+//
+// Return codes for lex_slice:
+//   0  success (ends in Eof tag 60)
+//   1  lexical error
+//   4  output token buffer capacity exceeded
+
+mod tok_reader;
+
+struct MiniLex {
+    src: Buf,
+    src_end: i32,
+    out: Buf,
+    pos: i32,
+    line: i32,
+    col: i32,
+}
+
+fn peek_at(src: Buf, src_end: i32, p: i32) -> i32 {
+    if p < 0 || p >= src_end {
+        return -1;
+    }
+    return buf_get(src, p);
+}
+
+fn is_space(b: i32) -> i32 {
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_alpha(b: i32) -> i32 {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_digit(b: i32) -> i32 {
+    if b >= 48 && b <= 57 {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_ident_start(b: i32) -> i32 {
+    if is_alpha(b) == 1 || b == 95 {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_ident_cont(b: i32) -> i32 {
+    if is_ident_start(b) == 1 || is_digit(b) == 1 {
+        return 1;
+    }
+    return 0;
+}
+
+fn classify_word(src: Buf, s: i32, e: i32) -> i32 {
+    let len: i32 = e - s;
+    if len >= 2 && len <= 8 {
+        if tok_reader::slice_eq_lit(src, s, e, "fn") == 1 { return 0; }
+        if tok_reader::slice_eq_lit(src, s, e, "let") == 1 { return 1; }
+        if tok_reader::slice_eq_lit(src, s, e, "mut") == 1 { return 2; }
+        if tok_reader::slice_eq_lit(src, s, e, "return") == 1 { return 3; }
+        if tok_reader::slice_eq_lit(src, s, e, "if") == 1 { return 4; }
+        if tok_reader::slice_eq_lit(src, s, e, "else") == 1 { return 5; }
+        if tok_reader::slice_eq_lit(src, s, e, "while") == 1 { return 6; }
+        if tok_reader::slice_eq_lit(src, s, e, "struct") == 1 { return 7; }
+        if tok_reader::slice_eq_lit(src, s, e, "enum") == 1 { return 8; }
+        if tok_reader::slice_eq_lit(src, s, e, "match") == 1 { return 9; }
+        if tok_reader::slice_eq_lit(src, s, e, "mod") == 1 { return 10; }
+        if tok_reader::slice_eq_lit(src, s, e, "pub") == 1 { return 11; }
+        if tok_reader::slice_eq_lit(src, s, e, "extern") == 1 { return 12; }
+        if tok_reader::slice_eq_lit(src, s, e, "trait") == 1 { return 13; }
+        if tok_reader::slice_eq_lit(src, s, e, "impl") == 1 { return 14; }
+        if tok_reader::slice_eq_lit(src, s, e, "for") == 1 { return 15; }
+        if tok_reader::slice_eq_lit(src, s, e, "self") == 1 { return 16; }
+        if tok_reader::slice_eq_lit(src, s, e, "comptime") == 1 { return 17; }
+        if tok_reader::slice_eq_lit(src, s, e, "spawn") == 1 { return 18; }
+        if tok_reader::slice_eq_lit(src, s, e, "requires") == 1 { return 19; }
+        if tok_reader::slice_eq_lit(src, s, e, "ensures") == 1 { return 20; }
+        if tok_reader::slice_eq_lit(src, s, e, "break") == 1 { return 53; }
+        if tok_reader::slice_eq_lit(src, s, e, "continue") == 1 { return 54; }
+        if tok_reader::slice_eq_lit(src, s, e, "bool") == 1 { return 56; }
+        if tok_reader::slice_eq_lit(src, s, e, "true") == 1 { return 57; }
+        if tok_reader::slice_eq_lit(src, s, e, "false") == 1 { return 58; }
+        if tok_reader::slice_eq_lit(src, s, e, "in") == 1 { return 64; }
+        if tok_reader::slice_eq_lit(src, s, e, "as") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "async") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "await") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "box") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "const") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "crate") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "dyn") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "f64") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "i64") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "loop") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "macro") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "move") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "ref") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "Self") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "static") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "super") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "try") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "type") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "typeof") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "u32") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "u64") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "union") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "unsafe") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "use") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "usize") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "where") == 1 { return 24; }
+        if tok_reader::slice_eq_lit(src, s, e, "yield") == 1 { return 24; }
+    }
+    return 21;
+}
+
+fn track(lx: &mut MiniLex, b: i32) -> i32 {
+    if b == 10 {
+        lx.line = lx.line + 1;
+        lx.col = 1;
+    } else if b != 13 {
+        lx.col = lx.col + 1;
+    }
+    return 0;
+}
+
+fn bump(lx: &mut MiniLex) -> i32 {
+    let b: i32 = buf_get(lx.src, lx.pos);
+    lx.pos = lx.pos + 1;
+    track(lx, b);
+    return b;
+}
+
+fn emit(lx: &mut MiniLex, tag: i32, start: i32, end: i32, val: i32, line: i32, col: i32) -> i32 {
+    return tok_reader::push_record(lx.out, tag, start, end, val, line, col);
+}
+
+fn skip_trivia(lx: &mut MiniLex) -> i32 {
+    let src: Buf = lx.src;
+    let src_end: i32 = lx.src_end;
+    let mut again: i32 = 1;
+    while again != 0 {
+        again = 0;
+        while is_space(peek_at(src, src_end, lx.pos)) == 1 {
+            bump(lx);
+        }
+        let a: i32 = peek_at(src, src_end, lx.pos);
+        let b: i32 = peek_at(src, src_end, lx.pos + 1);
+        if a == 47 && b == 47 {
+            bump(lx);
+            bump(lx);
+            let mut go: i32 = 1;
+            while go == 1 {
+                let d: i32 = peek_at(src, src_end, lx.pos);
+                if d < 0 {
+                    go = 0;
+                } else {
+                    bump(lx);
+                    if d == 10 {
+                        go = 0;
+                    }
+                }
+            }
+            again = 1;
+        } else if a == 47 && b == 42 {
+            bump(lx);
+            bump(lx);
+            let mut depth: i32 = 1;
+            while depth > 0 {
+                let p: i32 = peek_at(src, src_end, lx.pos);
+                if p < 0 {
+                    return 1;
+                }
+                let q: i32 = peek_at(src, src_end, lx.pos + 1);
+                if p == 47 && q == 42 {
+                    bump(lx);
+                    bump(lx);
+                    depth = depth + 1;
+                } else if p == 42 && q == 47 {
+                    bump(lx);
+                    bump(lx);
+                    depth = depth - 1;
+                } else {
+                    bump(lx);
+                }
+            }
+            again = 1;
+        }
+    }
+    return 0;
+}
+
+fn lex_ident(lx: &mut MiniLex) -> i32 {
+    let start: i32 = lx.pos;
+    let sl: i32 = lx.line;
+    let sc: i32 = lx.col;
+    while is_ident_cont(peek_at(lx.src, lx.src_end, lx.pos)) == 1 {
+        bump(lx);
+    }
+    let end: i32 = lx.pos;
+    let tag: i32 = classify_word(lx.src, start, end);
+    return emit(lx, tag, start, end, 0, sl, sc);
+}
+
+fn digit_val_radix(b: i32, radix: i32) -> i32 {
+    let mut d: i32 = -1;
+    if b >= 48 && b <= 57 {
+        d = b - 48;
+    } else if b >= 97 && b <= 102 {
+        d = b - 87;
+    } else if b >= 65 && b <= 70 {
+        d = b - 55;
+    }
+    if d >= 0 && d < radix {
+        return d;
+    }
+    return -1;
+}
+
+fn lex_number(lx: &mut MiniLex) -> i32 {
+    let start: i32 = lx.pos;
+    let sl: i32 = lx.line;
+    let sc: i32 = lx.col;
+    let mut radix: i32 = 10;
+    let mut digits_start: i32 = start;
+    if buf_get(lx.src, start) == 48 {
+        let pfx: i32 = peek_at(lx.src, lx.src_end, start + 1);
+        if pfx == 120 || pfx == 88 {
+            radix = 16;
+            bump(lx);
+            bump(lx);
+            digits_start = lx.pos;
+        } else if pfx == 98 || pfx == 66 {
+            radix = 2;
+            bump(lx);
+            bump(lx);
+            digits_start = lx.pos;
+        } else if pfx == 111 || pfx == 79 {
+            radix = 8;
+            bump(lx);
+            bump(lx);
+            digits_start = lx.pos;
+        }
+    }
+    let mut has_digit: i32 = 0;
+    while 1 == 1 {
+        let b: i32 = peek_at(lx.src, lx.src_end, lx.pos);
+        if b == 95 {
+            bump(lx);
+        } else if digit_val_radix(b, radix) >= 0 {
+            has_digit = 1;
+            bump(lx);
+        } else {
+            break;
+        }
+    }
+    let end: i32 = lx.pos;
+    let c: i32 = peek_at(lx.src, lx.src_end, end);
+    // Float literal (tag 65, frontend-only per M61; selfhost/lexer/ stays locked at 0..=64).
+    if radix == 10 && has_digit == 1 && c == 46 {
+        let nc: i32 = peek_at(lx.src, lx.src_end, end + 1);
+        if nc >= 48 && nc <= 57 {
+            bump(lx);
+            let mut has_frac: i32 = 0;
+            while 1 == 1 {
+                let fb: i32 = peek_at(lx.src, lx.src_end, lx.pos);
+                if fb == 95 {
+                    bump(lx);
+                } else if fb >= 48 && fb <= 57 {
+                    has_frac = 1;
+                    bump(lx);
+                } else {
+                    break;
+                }
+            }
+            if has_frac == 0 {
+                return 1;
+            }
+            let ec: i32 = peek_at(lx.src, lx.src_end, lx.pos);
+            if ec == 101 || ec == 69 {
+                bump(lx);
+                let sc2: i32 = peek_at(lx.src, lx.src_end, lx.pos);
+                if sc2 == 43 || sc2 == 45 {
+                    bump(lx);
+                }
+                let mut has_exp: i32 = 0;
+                while 1 == 1 {
+                    let eb: i32 = peek_at(lx.src, lx.src_end, lx.pos);
+                    if eb == 95 {
+                        bump(lx);
+                    } else if eb >= 48 && eb <= 57 {
+                        has_exp = 1;
+                        bump(lx);
+                    } else {
+                        break;
+                    }
+                }
+                if has_exp == 0 {
+                    return 1;
+                }
+            }
+            let fend: i32 = lx.pos;
+            let fc: i32 = peek_at(lx.src, lx.src_end, fend);
+            if fc >= 0 {
+                if is_alpha(fc) == 1 || fc == 95 {
+                    return 1;
+                }
+                if fc == 46 && peek_at(lx.src, lx.src_end, fend + 1) != 46 {
+                    return 1;
+                }
+            }
+            return emit(lx, 65, start, fend, 0, sl, sc);
+        }
+    }
+    if c >= 0 {
+        if is_alpha(c) == 1 || c == 95 {
+            return 1;
+        }
+        if c == 46 && peek_at(lx.src, lx.src_end, end + 1) != 46 {
+            return 1;
+        }
+    }
+    if has_digit == 0 {
+        return 1;
+    }
+    // Accumulate magnitude in three base-10^8 i32 limbs (max step: 99999999*16+15
+    // = 1599999999 < INT32_MAX) up to 18446744073709551615 (u64::MAX).
+    // Values > i32::MAX emit val=0 in the 24-byte token record; codegen.sting
+    // re-parses the exact magnitude directly from src[start..end).
+    let mut a0: i32 = 0;
+    let mut a1: i32 = 0;
+    let mut a2: i32 = 0;
+    let mut p: i32 = digits_start;
+    while p < end {
+        let b: i32 = buf_get(lx.src, p);
+        if b != 95 {
+            let d: i32 = digit_val_radix(b, radix);
+            let t0: i32 = a0 * radix + d;
+            let c0: i32 = t0 / 100000000;
+            a0 = t0 - c0 * 100000000;
+            let t1: i32 = a1 * radix + c0;
+            let c1: i32 = t1 / 100000000;
+            a1 = t1 - c1 * 100000000;
+            a2 = a2 * radix + c1;
+            if a2 > 1844 || (a2 == 1844 && (a1 > 67440737 || (a1 == 67440737 && a0 > 9551615))) {
+                return 1;
+            }
+        }
+        p = p + 1;
+    }
+    let mut v: i32 = 0;
+    if a2 == 0 && (a1 < 21 || (a1 == 21 && a0 <= 47483647)) {
+        v = a1 * 100000000 + a0;
+    }
+    return emit(lx, 22, start, end, v, sl, sc);
+}
+
+fn lex_string(lx: &mut MiniLex, start: i32, sl: i32, sc: i32) -> i32 {
+    while 1 == 1 {
+        let b: i32 = peek_at(lx.src, lx.src_end, lx.pos);
+        if b < 0 || b == 10 || b == 13 {
+            return 1;
+        }
+        if b == 92 {
+            bump(lx);
+            let e: i32 = peek_at(lx.src, lx.src_end, lx.pos);
+            if e == 110 || e == 114 || e == 116 || e == 92 || e == 34 {
+                bump(lx);
+            } else {
+                return 1;
+            }
+        } else if b == 34 {
+            bump(lx);
+            return emit(lx, 23, start, lx.pos, 0, sl, sc);
+        } else {
+            bump(lx);
+        }
+    }
+    return 1;
+}
+
+fn lex_punct(lx: &mut MiniLex) -> i32 {
+    let start: i32 = lx.pos;
+    let sl: i32 = lx.line;
+    let sc: i32 = lx.col;
+    let c: i32 = buf_get(lx.src, start);
+    lx.pos = start + 1;
+    track(lx, c);
+    let mut tag: i32 = 0;
+    if c == 40 { tag = 25; }
+    else if c == 41 { tag = 26; }
+    else if c == 123 { tag = 27; }
+    else if c == 125 { tag = 28; }
+    else if c == 91 { tag = 29; }
+    else if c == 93 { tag = 30; }
+    else if c == 59 { tag = 36; }
+    else if c == 44 { tag = 37; }
+    else if c == 43 { tag = 45; }
+    else if c == 47 { tag = 48; }
+    else if c == 42 { tag = 47; }
+    else if c == 37 { tag = 55; }
+    else if c == 63 { tag = 59; }
+    else if c == 58 {
+        if peek_at(lx.src, lx.src_end, lx.pos) == 58 {
+            bump(lx);
+            tag = 34;
+        } else {
+            tag = 33;
+        }
+    } else if c == 46 {
+        if peek_at(lx.src, lx.src_end, lx.pos) == 46 {
+            bump(lx);
+            tag = 63;
+        } else {
+            tag = 35;
+        }
+    } else if c == 45 {
+        if peek_at(lx.src, lx.src_end, lx.pos) == 62 {
+            bump(lx);
+            tag = 31;
+        } else {
+            tag = 46;
+        }
+    } else if c == 61 {
+        let n: i32 = peek_at(lx.src, lx.src_end, lx.pos);
+        if n == 61 {
+            bump(lx);
+            tag = 39;
+        } else if n == 62 {
+            bump(lx);
+            tag = 32;
+        } else {
+            tag = 38;
+        }
+    } else if c == 33 {
+        if peek_at(lx.src, lx.src_end, lx.pos) == 61 {
+            bump(lx);
+            tag = 40;
+        } else {
+            tag = 52;
+        }
+    } else if c == 60 {
+        if peek_at(lx.src, lx.src_end, lx.pos) == 61 {
+            bump(lx);
+            tag = 42;
+        } else {
+            tag = 41;
+        }
+    } else if c == 62 {
+        if peek_at(lx.src, lx.src_end, lx.pos) == 61 {
+            bump(lx);
+            tag = 44;
+        } else {
+            tag = 43;
+        }
+    } else if c == 38 {
+        if peek_at(lx.src, lx.src_end, lx.pos) == 38 {
+            bump(lx);
+            tag = 50;
+        } else {
+            tag = 49;
+        }
+    } else if c == 124 {
+        if peek_at(lx.src, lx.src_end, lx.pos) == 124 {
+            bump(lx);
+            tag = 51;
+        } else {
+            tag = 61;
+        }
+    } else if c == 94 {
+        tag = 62;
+    } else if c == 34 {
+        return lex_string(lx, start, sl, sc);
+    } else if c == 35 && peek_at(lx.src, lx.src_end, lx.pos) == 91 {
+        tag = 24;
+    } else {
+        return 1;
+    }
+    return emit(lx, tag, start, lx.pos, 0, sl, sc);
+}
+
+pub fn lex_slice(src: Buf, src_start: i32, src_end: i32, out_toks: Buf) -> i32 {
+    let mut lx: MiniLex = MiniLex {
+        src: src,
+        src_end: src_end,
+        out: out_toks,
+        pos: src_start,
+        line: 1,
+        col: 1,
+    };
+    while 1 == 1 {
+        if skip_trivia(&mut lx) != 0 {
+            return 1;
+        }
+        let b: i32 = peek_at(lx.src, lx.src_end, lx.pos);
+        if b < 0 {
+            let epos: i32 = lx.pos;
+            let eline: i32 = lx.line;
+            let ecol: i32 = lx.col;
+            return emit(&mut lx, 60, epos, epos, 0, eline, ecol);
+        }
+        if b > 127 {
+            return 1;
+        }
+        let mut r: i32 = 0;
+        if is_ident_start(b) == 1 {
+            r = lex_ident(&mut lx);
+        } else if is_digit(b) == 1 {
+            r = lex_number(&mut lx);
+        } else {
+            r = lex_punct(&mut lx);
+        }
+        if r != 0 {
+            return r;
+        }
+    }
+    return 0;
+}

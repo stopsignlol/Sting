@@ -1,0 +1,182 @@
+// examples/ringbuf.sting
+// Bounded fixed-capacity ring buffer over `[i64; 16]`.
+// Exercises: `copy struct`, fixed `[i64; 16]` array indexing/assignment, inherent
+// `impl`, `Result<(), i32>` (Err(1) = full), `Option<i64>` (None = empty),
+// explicit wrap-around seam test, 500-cycle differential test vs a `Vec<i64>`
+// shadow oracle, and 500 cycles pinned at full capacity.
+// Pre-graduation snapshot (`app-ringbuf-checked`, autodev_ringbuf.sting, attempt 3):
+//   check=4.57ms, build=152.6ms, run_med=1.384ms, stripped=18,568B, loc=191, nbnc=156.
+
+copy struct Ring {
+    data: [i64; 16],
+    head: i32,
+    tail: i32,
+    n: i32,
+}
+
+impl Ring {
+    fn new() -> Self {
+        Self {
+            data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            head: 0,
+            tail: 0,
+            n: 0,
+        }
+    }
+
+    fn len(&self) -> i32 { self.n }
+    fn is_empty(&self) -> i32 { if self.n == 0 { 1 } else { 0 } }
+    fn is_full(&self) -> i32 { if self.n == 16 { 1 } else { 0 } }
+
+    fn push(&mut self, v: i64) -> Result<(), i32> {
+        if self.n == 16 { return Err(1); }
+        self.data[self.head] = v;
+        self.head = (self.head + 1) % 16;
+        self.n += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<i64> {
+        if self.n == 0 { return None; }
+        let v = self.data[self.tail];
+        self.tail = (self.tail + 1) % 16;
+        self.n -= 1;
+        Some(v)
+    }
+
+    fn peek(&self) -> Option<i64> {
+        if self.n == 0 { return None; }
+        Some(self.data[self.tail])
+    }
+}
+
+fn main() -> i32 {
+    let miss: i64 = -1;
+
+    // (A) Empty ring + signed negative value round-trip (sentinel != value).
+    let mut e = Ring::new();
+    assert(e.is_empty() == 1);
+    assert(e.is_full() == 0);
+    assert(e.len() == 0);
+    assert(e.pop().is_none());
+    assert(e.peek().is_none());
+    assert(e.push(-1 as i64).is_ok());
+    assert(e.is_empty() == 0);
+    assert(e.len() == 1);
+    let pk = e.peek();
+    assert(pk.is_some());
+    assert(pk.unwrap_or(0 as i64) == -1 as i64);
+    let pp = e.pop();
+    assert(pp.is_some());
+    assert(pp.unwrap_or(0 as i64) == -1 as i64);
+    assert(e.pop().is_none());
+    assert(e.is_empty() == 1);
+
+    // (B) Saturation: 17th push rejected without clobbering slot 0.
+    let mut r = Ring::new();
+    for i in 0..16 { assert(r.push(i as i64).is_ok()); }
+    assert(r.is_full() == 1);
+    assert(r.len() == 16);
+    assert(r.push(99 as i64).is_err());
+    assert(r.len() == 16);
+    assert(r.peek().unwrap_or(miss) == 0 as i64);
+
+    // (C) Explicit 15 -> 0 wrap seam, verifying both peek() and pop() values.
+    for i in 0..5 {
+        let pv = r.pop();
+        assert(pv.is_some());
+        assert(pv.unwrap_or(miss) == i as i64);
+        assert(r.peek().unwrap_or(miss) == (i + 1) as i64);
+    }
+    assert(r.len() == 11);
+    for i in 100..105 { assert(r.push(i as i64).is_ok()); }
+    assert(r.is_full() == 1);
+    assert(r.push(999 as i64).is_err());
+    assert(r.len() == 16);
+    assert(r.head == 5);
+    assert(r.tail == 5);
+    assert(r.peek().unwrap_or(miss) == 5 as i64);
+    for i in 0..16 {
+        let want = if i < 11 { (i + 5) as i64 } else { (i + 89) as i64 };
+        assert(r.peek().unwrap_or(miss) == want);
+        let pv = r.pop();
+        assert(pv.is_some());
+        assert(pv.unwrap_or(miss) == want);
+    }
+    assert(r.is_empty() == 1);
+    assert(r.len() == 0);
+    assert(r.pop().is_none());
+    assert(r.peek().is_none());
+
+    // (D) 500 mixed cycles vs an independent shadow Vec<i64> FIFO oracle.
+    let mut ring = Ring::new();
+    let mut want = Vec::new::<i64>();
+    let mut seed: i64 = 12345;
+    for _ in 0..500 {
+        seed = (seed * (1103515245 as i64) + (12345 as i64)) % (2147483647 as i64);
+        let v = seed * (1000 as i64);
+        if seed % (3 as i64) != (0 as i64) && ring.is_full() == 0 {
+            assert(ring.push(v).is_ok());
+            want.push(v);
+        }
+        if seed % (3 as i64) == (0 as i64) && ring.is_empty() == 0 {
+            let front = want[0];
+            let pv = ring.pop();
+            assert(pv.is_some());
+            assert(pv.unwrap_or(miss) == front);
+            let mut keep = Vec::new::<i64>();
+            for j in 1..want.len() { keep.push(want[j]); }
+            want = keep;
+        }
+        assert(ring.len() == want.len());
+        if want.len() == 0 {
+            assert(ring.is_empty() == 1);
+            assert(ring.peek().is_none());
+        } else {
+            assert(ring.is_empty() == 0);
+            assert(ring.peek().unwrap_or(miss) == want[0]);
+        }
+        if want.len() == 16 {
+            assert(ring.is_full() == 1);
+            assert(ring.push(miss).is_err());
+        }
+    }
+
+    let mut k = 0;
+    while k < want.len() {
+        let pv = ring.pop();
+        assert(pv.is_some());
+        assert(pv.unwrap_or(miss) == want[k]);
+        k += 1;
+    }
+    assert(ring.is_empty() == 1);
+    assert(ring.len() == 0);
+    assert(ring.pop().is_none());
+
+    // (E) 500 cycles pinned at full capacity: continuous wrap, zero drift.
+    let mut q = Ring::new();
+    for i in 0..500 {
+        assert(q.push(i as i64).is_ok());
+        if i >= 15 {
+            assert(q.is_full() == 1);
+            assert(q.push(miss).is_err());
+            assert(q.len() == 16);
+            assert(q.peek().unwrap_or(miss) == (i - 15) as i64);
+            let pv = q.pop();
+            assert(pv.is_some());
+            assert(pv.unwrap_or(miss) == (i - 15) as i64);
+            assert(q.len() == 15);
+        }
+    }
+    assert(q.len() == 15);
+    for j in 0..15 {
+        let pv = q.pop();
+        assert(pv.is_some());
+        assert(pv.unwrap_or(miss) == (485 + j) as i64);
+    }
+    assert(q.is_empty() == 1);
+    assert(q.pop().is_none());
+
+    print_str("RINGBUF PASS\n");
+    0
+}

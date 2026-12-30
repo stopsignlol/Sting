@@ -1,0 +1,26 @@
+type Count = i32;
+
+wire Packet {
+    magic: u16le = 0xCAFE,
+    len: u16le where <= 64,
+}
+
+fn borrow(p: &Packet) -> &Packet needs() { p }
+
+fn describe(p: &Packet) -> (Count, String) needs() {
+    let size: Count = Packet::wire_size();
+    let len = borrow(p).len as i32;
+    let message = f"Packet {{len={len}, bytes={size}}}";
+    return (size, message);
+}
+
+fn main() -> i32 needs(io) {
+    let p = Packet { magic: 0xCAFE, len: 12 };
+    let bytes = buf_new(4);
+    let encoded: Result<(), i32> = p.encode(bytes);
+    if !encoded.is_ok() { return 1; }
+    let decoded = Packet::decode(bytes, 0).unwrap();
+    let (size, message) = describe(&decoded);
+    println(message.as_str());
+    return size - 4;
+}

@@ -1,0 +1,172 @@
+// stdlib/sort_test.sting
+// Test harness for stdlib/sort.sting (iterative heapsort, is_sorted, binary_search, dedup).
+mod sort;
+
+fn is_some_i32(o: Option<i32>, want: i32) -> bool {
+    match o {
+        Some(v) => if v == want { true } else { false },
+        None => false,
+    }
+}
+
+fn run_stress_i32(seed0: i32) {
+    let mut s = sort::SortI32::new();
+    let mut state: u32 = ((seed0 + 1) as u32);
+    let mul: u32 = 1664525;
+    let inc: u32 = 1013904223;
+    let mask: u32 = 0x7F;
+    let mut sum_before: i64 = 0;
+    for _ in 0..32 {
+        state = u32_wrapping_add(u32_wrapping_mul(state, mul), inc);
+        let v = ((state >> (16 as u32)) & mask) as i32 - 64;
+        sum_before = sum_before + (v as i64);
+        s.push(v);
+    }
+    s.sort();
+    assert(s.is_sorted());
+    let mut sum_after: i64 = 0;
+    for i in 0..s.len() {
+        let v = s.get(i);
+        sum_after = sum_after + (v as i64);
+        match s.binary_search(v) {
+            Some(idx) => { assert(s.get(idx) == v); },
+            None => { assert(false); },
+        };
+    }
+    assert(sum_after == sum_before);
+    let new_n = s.dedup();
+    assert(s.len() == new_n);
+    for i in 1..new_n {
+        assert(s.get(i) > s.get(i - 1));
+    }
+}
+
+fn run_stress_i64(seed0: i32) {
+    let mut s = sort::SortI64::new();
+    let mut state: u64 = (seed0 + 17) as u64;
+    let mul: u64 = 6364136223846793005;
+    let inc: u64 = 1442695040888963407;
+    let mask: u64 = 0x1FF;
+    let mut sum_before: i64 = 0;
+    for _ in 0..32 {
+        state = u64_wrapping_add(u64_wrapping_mul(state, mul), inc);
+        let v = ((state >> (24 as u64)) & mask) as i64 - (256 as i64);
+        sum_before = sum_before + v;
+        s.push(v);
+    }
+    s.sort();
+    assert(s.is_sorted());
+    let mut sum_after: i64 = 0;
+    for i in 0..s.len() {
+        let v = s.get(i);
+        sum_after = sum_after + v;
+        match s.binary_search(v) {
+            Some(idx) => { assert(s.get(idx) == v); },
+            None => { assert(false); },
+        };
+    }
+    assert(sum_after == sum_before);
+    let new_n = s.dedup();
+    assert(s.len() == new_n);
+    for i in 1..new_n {
+        assert(s.get(i) > s.get(i - 1));
+    }
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let i32_min: i32 = -2147483647 - 1;
+    let i32_max: i32 = 2147483647;
+    let i64_min: i64 = -9223372036854775808;
+    let i64_max: i64 = 9223372036854775807;
+
+    // 1. Empty and 1-element edge cases.
+    let mut empty32 = sort::SortI32::new();
+    empty32.sort();
+    assert(empty32.is_sorted());
+    assert(empty32.binary_search(0).is_none());
+    assert(empty32.dedup() == 0);
+
+    let mut one32 = sort::SortI32::new();
+    one32.push(42);
+    one32.sort();
+    assert(one32.is_sorted());
+    assert(is_some_i32(one32.binary_search(42), 0));
+    assert(one32.binary_search(41).is_none());
+    assert(one32.dedup() == 1 && one32.get(0) == 42);
+    passed += 2;
+
+    // 2. Reversed, all-equal, duplicates, and i32::MIN / i32::MAX extremes.
+    let mut rev = sort::SortI32::new();
+    rev.push(i32_max); rev.push(5); rev.push(0); rev.push(-3); rev.push(i32_min);
+    assert(!rev.is_sorted());
+    rev.sort();
+    assert(rev.is_sorted());
+    assert(rev.get(0) == i32_min && rev.get(1) == -3 && rev.get(2) == 0 && rev.get(3) == 5 && rev.get(4) == i32_max);
+    assert(is_some_i32(rev.binary_search(i32_min), 0));
+    assert(is_some_i32(rev.binary_search(0), 2));
+    assert(is_some_i32(rev.binary_search(i32_max), 4));
+    assert(rev.binary_search(4).is_none());
+
+    let mut eq = sort::SortI32::new();
+    eq.push(7); eq.push(7); eq.push(7); eq.push(7);
+    eq.sort();
+    assert(eq.is_sorted());
+    assert(eq.dedup() == 1 && eq.len() == 1 && eq.get(0) == 7);
+
+    let mut dups = sort::SortI32::new();
+    dups.push(3); dups.push(1); dups.push(2); dups.push(1); dups.push(3); dups.push(3); dups.push(2);
+    dups.sort();
+    assert(dups.dedup() == 3);
+    assert(dups.get(0) == 1 && dups.get(1) == 2 && dups.get(2) == 3);
+    passed += 3;
+
+    // 3. SortI64 with i64::MIN / i64::MAX, duplicates, binary_search, dedup.
+    let mut s64 = sort::SortI64::new();
+    s64.push(i64_max);
+    s64.push(0 as i64);
+    s64.push(i64_min);
+    s64.push(i64_max);
+    s64.push(-1 as i64);
+    s64.push(i64_min);
+    assert(!s64.is_sorted());
+    s64.sort();
+    assert(s64.is_sorted());
+    assert(s64.get(0) == i64_min && s64.get(1) == i64_min);
+    assert(s64.get(2) == (-1 as i64) && s64.get(3) == (0 as i64));
+    assert(s64.get(4) == i64_max && s64.get(5) == i64_max);
+    assert(s64.dedup() == 4);
+    assert(is_some_i32(s64.binary_search(i64_min), 0));
+    assert(is_some_i32(s64.binary_search(-1 as i64), 1));
+    assert(is_some_i32(s64.binary_search(0 as i64), 2));
+    assert(is_some_i32(s64.binary_search(i64_max), 3));
+    assert(s64.binary_search(1 as i64).is_none());
+    passed += 2;
+
+    // 4. Free read-only helpers over &Vec<i32> and &Vec<i64>.
+    let mut v32 = Vec::new::<i32>();
+    v32.push(-10); v32.push(0); v32.push(10); v32.push(20);
+    assert(sort::vec_is_sorted_i32(&v32));
+    assert(is_some_i32(sort::vec_binary_search_i32(&v32, 10), 2));
+    assert(sort::vec_binary_search_i32(&v32, 99).is_none());
+    assert(sort::vec_binary_search_i32(&v32, -99).is_none());
+
+    let mut v64 = Vec::new::<i64>();
+    v64.push(i64_min); v64.push(0 as i64); v64.push(i64_max);
+    assert(sort::vec_is_sorted_i64(&v64));
+    assert(is_some_i32(sort::vec_binary_search_i64(&v64, i64_max), 2));
+    assert(sort::vec_binary_search_i64(&v64, 1 as i64).is_none());
+    passed += 2;
+
+    // 5. 100-iteration auto-Drop stress loops (SortI32 + SortI64).
+    for i in 0..100 {
+        run_stress_i32(i);
+        run_stress_i64(i);
+    }
+    passed += 2;
+
+    print_str("sort_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

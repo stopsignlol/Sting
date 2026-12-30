@@ -81,8 +81,15 @@ fn generic_id_exits_10() {
 
 #[test]
 fn missing_type_arg_is_sting_error() {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fail/missing_type_arg.sting");
+    // M100 added turbofish-free generic inference; verify uninferred type params still fail.
+    let src = tmp_exe("missing_type_arg_uninferred").with_extension("sting");
+    std::fs::write(
+        &src,
+        "fn make<T>() -> i32 {\n    return 0;\n}\n\nfn main() -> i32 {\n    return make();\n}\n",
+    )
+    .unwrap();
     assert_sting_error(&src, "missing_type_arg", "missing type argument");
+    let _ = std::fs::remove_file(&src);
 }
 
 #[test]

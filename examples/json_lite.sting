@@ -1,0 +1,595 @@
+//! Bounded, checked JSON subset parser over `Buf`.
+//!
+//! Imports `mod str_util;` from this directory to reuse whitespace skipping and
+//! formatting/comparison helpers. Validates:
+//!   - `null` (kind 1)
+//!   - `false` / `true` (kind 2; `int_val` 0 or 1)
+//!   - signed 32-bit decimal integers, no leading zeros/floats/exponents (kind 3)
+//!   - strings with RFC 8259 short escapes and control-byte rejection (kind 4)
+//!   - arrays `[ ... ]` with bounded nesting depth (kind 5)
+//!   - objects `{ "key": value, ... }` with bounded nesting depth (kind 6)
+//!
+//! Typed error codes:
+//!   0   ok
+//!   -1  invalid `Buf` handle, argument, or `Buf` error
+//!   -2  unexpected end of input (truncated)
+//!   -3  unexpected byte or syntax error
+//!   -4  invalid string escape or unescaped control byte (`< 32`)
+//!   -5  invalid number format or `i32` overflow/underflow
+//!   -6  maximum nesting depth exceeded
+//!   -7  trailing non-whitespace bytes after root JSON value
+//!   -8  invalid cursor range
+//!
+//! Run `sting test examples/json_lite.sting` — exits 0 when all checks pass.
+
+mod str_util;
+
+pub struct Parser {
+    buf: Buf,
+    pos: i32,
+    end: i32,
+    depth: i32,
+    max_depth: i32,
+    status: i32,
+    last_kind: i32,
+    last_int: i32,
+    last_str_start: i32,
+    last_str_end: i32,
+    count: i32,
+}
+
+pub struct ParseResult {
+    status: i32,
+    kind: i32,
+    int_val: i32,
+    values: i32,
+    pos: i32,
+}
+
+/// Human-readable name for a parsed JSON value kind (`1..=6`).
+pub fn kind_name(kind: i32) -> str {
+    if kind == 1 { return "null"; }
+    if kind == 2 { return "bool"; }
+    if kind == 3 { return "int"; }
+    if kind == 4 { return "string"; }
+    if kind == 5 { return "array"; }
+    if kind == 6 { return "object"; }
+    return "none";
+}
+
+fn fail_p(p: &mut Parser, code: i32) -> i32 {
+    if p.status == 0 {
+        p.status = code;
+    }
+    return p.status;
+}
+
+/// Create a parser over `buf[start..end]` with nesting capped at `max_depth`.
+pub fn parser_new(buf: Buf, start: i32, end: i32, max_depth: i32) -> Parser {
+    let n: i32 = buf_len(buf);
+    if n < 0 {
+        return Parser {
+            buf: buf, pos: 0, end: 0, depth: 0, max_depth: 0,
+            status: -1, last_kind: 0, last_int: 0,
+            last_str_start: 0, last_str_end: 0, count: 0,
+        };
+    }
+    if max_depth <= 0 {
+        return Parser {
+            buf: buf, pos: 0, end: 0, depth: 0, max_depth: 0,
+            status: -1, last_kind: 0, last_int: 0,
+            last_str_start: 0, last_str_end: 0, count: 0,
+        };
+    }
+    if start < 0 || end < start || end > n {
+        return Parser {
+            buf: buf, pos: 0, end: 0, depth: 0, max_depth: max_depth,
+            status: -8, last_kind: 0, last_int: 0,
+            last_str_start: 0, last_str_end: 0, count: 0,
+        };
+    }
+    return Parser {
+        buf: buf, pos: start, end: end, depth: 0, max_depth: max_depth,
+        status: 0, last_kind: 0, last_int: 0,
+        last_str_start: 0, last_str_end: 0, count: 0,
+    };
+}
+
+fn skip_p_ws(p: &mut Parser) -> i32 {
+    if p.status != 0 {
+        return p.status;
+    }
+    let next: i32 = str_util::skip_ws(p.buf, p.pos, p.end);
+    if next < 0 {
+        return fail_p(p, -1);
+    }
+    p.pos = next;
+    return 0;
+}
+
+fn match_literal(p: &mut Parser, lit: str, kind: i32, val: i32) -> i32 {
+    let len: i32 = str_len(lit);
+    if len < 0 {
+        return fail_p(p, -1);
+    }
+    let mut i: i32 = 0;
+    while i < len {
+        if p.pos + i >= p.end {
+            return fail_p(p, -2);
+        }
+        let got: i32 = buf_get(p.buf, p.pos + i);
+        if got < 0 {
+            return fail_p(p, -1);
+        }
+        let want: i32 = str_byte(lit, i);
+        if want < 0 {
+            return fail_p(p, -1);
+        }
+        if got != want {
+            return fail_p(p, -3);
+        }
+        i = i + 1;
+    }
+    p.pos = p.pos + len;
+    p.last_kind = kind;
+    p.last_int = val;
+    return 0;
+}
+
+fn parse_string(p: &mut Parser) -> i32 {
+    if p.pos >= p.end {
+        return fail_p(p, -2);
+    }
+    let open: i32 = buf_get(p.buf, p.pos);
+    if open < 0 {
+        return fail_p(p, -1);
+    }
+    if open != 34 {
+        return fail_p(p, -3);
+    }
+    p.pos = p.pos + 1;
+    let start: i32 = p.pos;
+    while p.pos < p.end {
+        let ch: i32 = buf_get(p.buf, p.pos);
+        if ch < 0 {
+            return fail_p(p, -1);
+        }
+        if ch < 32 {
+            return fail_p(p, -4);
+        }
+        if ch == 34 {
+            let stop: i32 = p.pos;
+            p.pos = p.pos + 1;
+            p.last_kind = 4;
+            p.last_int = 0;
+            p.last_str_start = start;
+            p.last_str_end = stop;
+            return 0;
+        }
+        if ch == 92 {
+            p.pos = p.pos + 1;
+            if p.pos >= p.end {
+                return fail_p(p, -2);
+            }
+            let esc: i32 = buf_get(p.buf, p.pos);
+            if esc < 0 {
+                return fail_p(p, -1);
+            }
+            // Allow: \" \\ \/ \b \f \n \r \t
+            if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+                p.pos = p.pos + 1;
+            } else {
+                return fail_p(p, -4);
+            }
+        } else {
+            p.pos = p.pos + 1;
+        }
+    }
+    return fail_p(p, -2);
+}
+
+fn parse_number(p: &mut Parser) -> i32 {
+    if p.pos >= p.end {
+        return fail_p(p, -2);
+    }
+    let mut b: i32 = buf_get(p.buf, p.pos);
+    if b < 0 {
+        return fail_p(p, -1);
+    }
+    let mut neg: i32 = 0;
+    if b == 45 {
+        neg = 1;
+        p.pos = p.pos + 1;
+        if p.pos >= p.end {
+            return fail_p(p, -5);
+        }
+        b = buf_get(p.buf, p.pos);
+        if b < 0 {
+            return fail_p(p, -1);
+        }
+    }
+    if b < 48 || b > 57 {
+        return fail_p(p, -5);
+    }
+    if b == 48 {
+        p.pos = p.pos + 1;
+        if p.pos < p.end {
+            let nb: i32 = buf_get(p.buf, p.pos);
+            if nb < 0 {
+                return fail_p(p, -1);
+            }
+            if (nb >= 48 && nb <= 57) || nb == 46 || nb == 101 || nb == 69 {
+                return fail_p(p, -5);
+            }
+        }
+        p.last_kind = 3;
+        p.last_int = 0;
+        return 0;
+    }
+    let mut val: i32 = 0;
+    let mut done: i32 = 0;
+    while p.pos < p.end && done == 0 {
+        let ch: i32 = buf_get(p.buf, p.pos);
+        if ch < 0 {
+            return fail_p(p, -1);
+        }
+        if ch >= 48 && ch <= 57 {
+            let d: i32 = ch - 48;
+            if neg == 1 {
+                if val < -214748364 || (val == -214748364 && d > 8) {
+                    return fail_p(p, -5);
+                }
+                val = val * 10 - d;
+            } else {
+                if val > 214748364 || (val == 214748364 && d > 7) {
+                    return fail_p(p, -5);
+                }
+                val = val * 10 + d;
+            }
+            p.pos = p.pos + 1;
+        } else {
+            if ch == 46 || ch == 101 || ch == 69 {
+                return fail_p(p, -5);
+            }
+            done = 1;
+        }
+    }
+    p.last_kind = 3;
+    p.last_int = val;
+    return 0;
+}
+
+fn parse_array(p: &mut Parser) -> i32 {
+    if p.depth >= p.max_depth {
+        return fail_p(p, -6);
+    }
+    p.depth = p.depth + 1;
+    p.pos = p.pos + 1;
+    let rc_ws: i32 = skip_p_ws(p);
+    if rc_ws != 0 {
+        return rc_ws;
+    }
+    if p.pos >= p.end {
+        return fail_p(p, -2);
+    }
+    let first: i32 = buf_get(p.buf, p.pos);
+    if first < 0 {
+        return fail_p(p, -1);
+    }
+    if first == 93 {
+        p.pos = p.pos + 1;
+        p.depth = p.depth - 1;
+        p.last_kind = 5;
+        p.last_int = 0;
+        return 0;
+    }
+    let mut running: i32 = 1;
+    while running == 1 {
+        let rc_v: i32 = parse_value(p);
+        if rc_v != 0 {
+            return rc_v;
+        }
+        let rc_ws2: i32 = skip_p_ws(p);
+        if rc_ws2 != 0 {
+            return rc_ws2;
+        }
+        if p.pos >= p.end {
+            return fail_p(p, -2);
+        }
+        let sep: i32 = buf_get(p.buf, p.pos);
+        if sep < 0 {
+            return fail_p(p, -1);
+        }
+        if sep == 93 {
+            p.pos = p.pos + 1;
+            running = 0;
+        } else if sep == 44 {
+            p.pos = p.pos + 1;
+            let rc_ws3: i32 = skip_p_ws(p);
+            if rc_ws3 != 0 {
+                return rc_ws3;
+            }
+            if p.pos >= p.end {
+                return fail_p(p, -2);
+            }
+            let after: i32 = buf_get(p.buf, p.pos);
+            if after < 0 {
+                return fail_p(p, -1);
+            }
+            if after == 93 {
+                return fail_p(p, -3);
+            }
+        } else {
+            return fail_p(p, -3);
+        }
+    }
+    p.depth = p.depth - 1;
+    p.last_kind = 5;
+    p.last_int = 0;
+    return 0;
+}
+
+fn parse_object(p: &mut Parser) -> i32 {
+    if p.depth >= p.max_depth {
+        return fail_p(p, -6);
+    }
+    p.depth = p.depth + 1;
+    p.pos = p.pos + 1;
+    let rc_ws: i32 = skip_p_ws(p);
+    if rc_ws != 0 {
+        return rc_ws;
+    }
+    if p.pos >= p.end {
+        return fail_p(p, -2);
+    }
+    let first: i32 = buf_get(p.buf, p.pos);
+    if first < 0 {
+        return fail_p(p, -1);
+    }
+    if first == 125 {
+        p.pos = p.pos + 1;
+        p.depth = p.depth - 1;
+        p.last_kind = 6;
+        p.last_int = 0;
+        return 0;
+    }
+    let mut running: i32 = 1;
+    while running == 1 {
+        let rc_k: i32 = parse_string(p);
+        if rc_k != 0 {
+            return rc_k;
+        }
+        let rc_ws2: i32 = skip_p_ws(p);
+        if rc_ws2 != 0 {
+            return rc_ws2;
+        }
+        if p.pos >= p.end {
+            return fail_p(p, -2);
+        }
+        let colon: i32 = buf_get(p.buf, p.pos);
+        if colon < 0 {
+            return fail_p(p, -1);
+        }
+        if colon != 58 {
+            return fail_p(p, -3);
+        }
+        p.pos = p.pos + 1;
+        let rc_v: i32 = parse_value(p);
+        if rc_v != 0 {
+            return rc_v;
+        }
+        let rc_ws3: i32 = skip_p_ws(p);
+        if rc_ws3 != 0 {
+            return rc_ws3;
+        }
+        if p.pos >= p.end {
+            return fail_p(p, -2);
+        }
+        let sep: i32 = buf_get(p.buf, p.pos);
+        if sep < 0 {
+            return fail_p(p, -1);
+        }
+        if sep == 125 {
+            p.pos = p.pos + 1;
+            running = 0;
+        } else if sep == 44 {
+            p.pos = p.pos + 1;
+            let rc_ws4: i32 = skip_p_ws(p);
+            if rc_ws4 != 0 {
+                return rc_ws4;
+            }
+            if p.pos >= p.end {
+                return fail_p(p, -2);
+            }
+            let after: i32 = buf_get(p.buf, p.pos);
+            if after < 0 {
+                return fail_p(p, -1);
+            }
+            if after == 125 {
+                return fail_p(p, -3);
+            }
+        } else {
+            return fail_p(p, -3);
+        }
+    }
+    p.depth = p.depth - 1;
+    p.last_kind = 6;
+    p.last_int = 0;
+    return 0;
+}
+
+/// Parse one JSON value from `p`, updating `p.pos`, `p.status`, `p.last_kind`,
+/// `p.last_int`, and `p.count`.
+pub fn parse_value(p: &mut Parser) -> i32 {
+    let rc_ws: i32 = skip_p_ws(p);
+    if rc_ws != 0 {
+        return rc_ws;
+    }
+    if p.pos >= p.end {
+        return fail_p(p, -2);
+    }
+    let ch: i32 = buf_get(p.buf, p.pos);
+    if ch < 0 {
+        return fail_p(p, -1);
+    }
+    p.count = p.count + 1;
+    if ch == 123 {
+        return parse_object(p);
+    }
+    if ch == 91 {
+        return parse_array(p);
+    }
+    if ch == 34 {
+        return parse_string(p);
+    }
+    if ch == 116 {
+        return match_literal(p, "true", 2, 1);
+    }
+    if ch == 102 {
+        return match_literal(p, "false", 2, 0);
+    }
+    if ch == 110 {
+        return match_literal(p, "null", 1, 0);
+    }
+    if ch == 45 || (ch >= 48 && ch <= 57) {
+        return parse_number(p);
+    }
+    return fail_p(p, -3);
+}
+
+/// Validate a complete JSON document occupying `buf[0..buf_len(buf)]`.
+pub fn parse_document(buf: Buf, max_depth: i32) -> ParseResult {
+    let n: i32 = buf_len(buf);
+    if n < 0 {
+        return ParseResult { status: -1, kind: 0, int_val: 0, values: 0, pos: 0 };
+    }
+    let mut p: Parser = parser_new(buf, 0, n, max_depth);
+    if p.status != 0 {
+        return ParseResult { status: p.status, kind: 0, int_val: 0, values: 0, pos: p.pos };
+    }
+    let rc: i32 = parse_value(&mut p);
+    if rc != 0 {
+        return ParseResult { status: rc, kind: 0, int_val: 0, values: p.count, pos: p.pos };
+    }
+    let root_kind: i32 = p.last_kind;
+    let root_int: i32 = p.last_int;
+    let rc_tail: i32 = skip_p_ws(&mut p);
+    if rc_tail != 0 {
+        return ParseResult { status: rc_tail, kind: 0, int_val: 0, values: p.count, pos: p.pos };
+    }
+    if p.pos != p.end {
+        return ParseResult { status: -7, kind: 0, int_val: 0, values: p.count, pos: p.pos };
+    }
+    return ParseResult { status: 0, kind: root_kind, int_val: root_int, values: p.count, pos: p.pos };
+}
+
+fn check_doc(src: str, max_depth: i32, want_status: i32, want_kind: i32, want_int: i32) -> i32 {
+    let cap: i32 = str_len(src) + 1;
+    let b: Buf = buf_new(cap);
+    if buf_len(b) < 0 {
+        return -1;
+    }
+    let arc: i32 = str_util::append_str(b, src);
+    if arc != 0 {
+        let _f: i32 = buf_free(b);
+        return -2;
+    }
+    let r: ParseResult = parse_document(b, max_depth);
+    let frc: i32 = buf_free(b);
+    if frc != 0 {
+        return -3;
+    }
+    if r.status != want_status {
+        return -4;
+    }
+    if want_status == 0 && (r.kind != want_kind || r.int_val != want_int) {
+        return -5;
+    }
+    return 0;
+}
+
+fn test_str_util() -> i32 {
+    let b: Buf = buf_new(64);
+    if buf_len(b) < 0 {
+        return 1;
+    }
+    if str_util::append_str(b, "n=") != 0 { let _f: i32 = buf_free(b); return 2; }
+    if str_util::append_i32(b, -9876) != 0 { let _f: i32 = buf_free(b); return 3; }
+    if str_util::append_str(b, " h=") != 0 { let _f: i32 = buf_free(b); return 4; }
+    if str_util::append_hex_byte(b, 171) != 0 { let _f: i32 = buf_free(b); return 5; }
+    if str_util::append_str(b, " u=") != 0 { let _f: i32 = buf_free(b); return 6; }
+    if str_util::append_hex_u32(b, 305419896) != 0 { let _f: i32 = buf_free(b); return 7; }
+    if str_util::buf_eq_str(b, "n=-9876 h=ab u=12345678") != 1 { let _f: i32 = buf_free(b); return 8; }
+    if str_util::buf_slice_eq_str(b, 2, 7, "-9876") != 1 { let _f: i32 = buf_free(b); return 9; }
+    if str_util::buf_slice_eq_str(b, 2, 7, "-9875") != 0 { let _f: i32 = buf_free(b); return 10; }
+    if str_util::buf_slice_eq_str(b, 0, 99, "x") != -3 { let _f: i32 = buf_free(b); return 11; }
+    if str_util::find_byte(b, 0, 61) != 1 { let _f: i32 = buf_free(b); return 12; }
+    if str_util::find_byte(b, 2, 61) != 9 { let _f: i32 = buf_free(b); return 13; }
+    if str_util::find_byte(b, 0, 90) != -1 { let _f: i32 = buf_free(b); return 14; }
+    if str_util::find_byte(b, 99, 61) != -3 { let _f: i32 = buf_free(b); return 15; }
+    if str_util::append_hex_byte(b, 256) != -1 { let _f: i32 = buf_free(b); return 16; }
+    if buf_free(b) != 0 { return 17; }
+
+    // Edge values for append_i32 and append_hex_u32: 0, INT32_MIN, -1.
+    let min_i32: i32 = -2147483647 - 1;
+    let b2: Buf = buf_new(64);
+    if buf_len(b2) < 0 { return 18; }
+    if str_util::append_i32(b2, 0) != 0 { let _f: i32 = buf_free(b2); return 19; }
+    if str_util::append_str(b2, " ") != 0 { let _f: i32 = buf_free(b2); return 20; }
+    if str_util::append_i32(b2, min_i32) != 0 { let _f: i32 = buf_free(b2); return 21; }
+    if str_util::append_str(b2, " ") != 0 { let _f: i32 = buf_free(b2); return 22; }
+    if str_util::append_hex_u32(b2, -1) != 0 { let _f: i32 = buf_free(b2); return 23; }
+    if str_util::append_str(b2, " ") != 0 { let _f: i32 = buf_free(b2); return 24; }
+    if str_util::append_hex_u32(b2, min_i32) != 0 { let _f: i32 = buf_free(b2); return 25; }
+    if str_util::buf_eq_str(b2, "0 -2147483648 ffffffff 80000000") != 1 { let _f: i32 = buf_free(b2); return 26; }
+    if str_util::skip_ws(b2, 1, 5) != 2 { let _f: i32 = buf_free(b2); return 27; }
+    if buf_free(b2) != 0 { return 28; }
+    return 0;
+}
+
+fn main() -> i32 {
+    if test_str_util() != 0 { return 1; }
+
+    // Valid scalar documents.
+    if check_doc("null", 8, 0, 1, 0) != 0 { return 2; }
+    if check_doc("  true \n", 8, 0, 2, 1) != 0 { return 3; }
+    if check_doc("\tfalse\r\n", 8, 0, 2, 0) != 0 { return 4; }
+    if check_doc("0", 8, 0, 3, 0) != 0 { return 5; }
+    if check_doc("-0", 8, 0, 3, 0) != 0 { return 6; }
+    if check_doc("42", 8, 0, 3, 42) != 0 { return 7; }
+    if check_doc("-2147483648", 8, 0, 3, -2147483647 - 1) != 0 { return 8; }
+    if check_doc("2147483647", 8, 0, 3, 2147483647) != 0 { return 9; }
+    if check_doc("\"hello\\n\\\"world\\\"\"", 8, 0, 4, 0) != 0 { return 10; }
+
+    // Valid nested arrays and objects.
+    if check_doc("[]", 8, 0, 5, 0) != 0 { return 11; }
+    if check_doc("{}", 8, 0, 6, 0) != 0 { return 12; }
+    if check_doc("{\"ok\": true, \"nums\": [1, -2, 30], \"empty\": null}", 8, 0, 6, 0) != 0 { return 13; }
+    if str_eq(kind_name(6), "object") != 1 { return 14; }
+
+    // Malformed, truncated, overflow, and depth-exceeded inputs fail cleanly.
+    if check_doc("", 8, -2, 0, 0) != 0 { return 15; }
+    if check_doc("   ", 8, -2, 0, 0) != 0 { return 16; }
+    if check_doc("tru", 8, -2, 0, 0) != 0 { return 17; }
+    if check_doc("trux", 8, -3, 0, 0) != 0 { return 18; }
+    if check_doc("true 1", 8, -7, 0, 0) != 0 { return 19; }
+    if check_doc("01", 8, -5, 0, 0) != 0 { return 20; }
+    if check_doc("-01", 8, -5, 0, 0) != 0 { return 21; }
+    if check_doc("1.5", 8, -5, 0, 0) != 0 { return 22; }
+    if check_doc("1e2", 8, -5, 0, 0) != 0 { return 23; }
+    if check_doc("2147483648", 8, -5, 0, 0) != 0 { return 24; }
+    if check_doc("-2147483649", 8, -5, 0, 0) != 0 { return 25; }
+    if check_doc("\"unterminated", 8, -2, 0, 0) != 0 { return 26; }
+    if check_doc("\"bad\\x\"", 8, -4, 0, 0) != 0 { return 27; }
+    if check_doc("\"bad\nline\"", 8, -4, 0, 0) != 0 { return 28; }
+    if check_doc("[1,]", 8, -3, 0, 0) != 0 { return 29; }
+    if check_doc("[1, 2", 8, -2, 0, 0) != 0 { return 30; }
+    if check_doc("{\"a\":1,}", 8, -3, 0, 0) != 0 { return 31; }
+    if check_doc("{1:2}", 8, -3, 0, 0) != 0 { return 32; }
+    if check_doc("{\"a\" 1}", 8, -3, 0, 0) != 0 { return 33; }
+    if check_doc("[[[1]]]", 2, -6, 0, 0) != 0 { return 34; }
+    if check_doc("[[1]]", 2, 0, 5, 0) != 0 { return 35; }
+    if check_doc("1", 0, -1, 0, 0) != 0 { return 36; }
+
+    return 0;
+}

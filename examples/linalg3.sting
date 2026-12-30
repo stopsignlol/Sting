@@ -1,0 +1,182 @@
+// examples/linalg3.sting
+// Checked 3x3 `f64` matrix algebra: multiply, transpose, determinant, inverse.
+// Exercises: `copy struct`, fixed `[f64; 9]` array indexing, inherent `impl`,
+// `f64_abs` epsilon comparison (never structural `==` on floats!), `Result<Mat3, i32>`
+// singular-matrix rejection (Err(1)), and a 100-iter well-conditioned stress loop.
+// Note: keeps `&self` receivers bound to locals (M81-safe without rvalue `&self` fix).
+
+copy struct Mat3 {
+    d: [f64; 9], // row-major: index = r * 3 + c
+}
+
+fn must_mat(r: Result<Mat3, i32>) -> Mat3 {
+    assert(r.is_ok());
+    r.unwrap_or(Mat3::identity())
+}
+
+fn mat_err(r: Result<Mat3, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+impl Mat3 {
+    fn new(
+        a00: f64, a01: f64, a02: f64,
+        a10: f64, a11: f64, a12: f64,
+        a20: f64, a21: f64, a22: f64,
+    ) -> Self {
+        Self { d: [a00, a01, a02, a10, a11, a12, a20, a21, a22] }
+    }
+
+    fn identity() -> Self {
+        Self { d: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+    }
+
+    fn at(&self, r: i32, c: i32) -> f64 {
+        self.d[r * 3 + c]
+    }
+
+    fn mul(&self, o: &Mat3) -> Mat3 {
+        let mut out = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for r in 0..3 {
+            for c in 0..3 {
+                let mut acc = 0.0;
+                for k in 0..3 {
+                    acc = acc + self.d[r * 3 + k] * o.d[k * 3 + c];
+                }
+                out[r * 3 + c] = acc;
+            }
+        }
+        Mat3 { d: out }
+    }
+
+    fn transpose(&self) -> Mat3 {
+        Mat3::new(
+            self.d[0], self.d[3], self.d[6],
+            self.d[1], self.d[4], self.d[7],
+            self.d[2], self.d[5], self.d[8],
+        )
+    }
+
+    fn det(&self) -> f64 {
+        let a = self.d[0]; let b = self.d[1]; let c = self.d[2];
+        let d = self.d[3]; let e = self.d[4]; let f = self.d[5];
+        let g = self.d[6]; let h = self.d[7]; let i = self.d[8];
+        a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    }
+
+    fn adjugate(&self) -> Mat3 {
+        let a = self.d[0]; let b = self.d[1]; let c = self.d[2];
+        let d = self.d[3]; let e = self.d[4]; let f = self.d[5];
+        let g = self.d[6]; let h = self.d[7]; let i = self.d[8];
+        Mat3::new(
+            e * i - f * h, -(b * i - c * h), b * f - c * e,
+            -(d * i - f * g), a * i - c * g, -(a * f - c * d),
+            d * h - e * g, -(a * h - b * g), a * e - b * d,
+        )
+    }
+
+    fn inverse(&self) -> Result<Mat3, i32> {
+        let dt = self.det();
+        if f64_abs(dt) <= 0.000000000001 {
+            return Err(1);
+        }
+        let inv_det = 1.0 / dt;
+        let adj = self.adjugate();
+        let mut out = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for i in 0..9 {
+            out[i] = adj.d[i] * inv_det;
+        }
+        Ok(Mat3 { d: out })
+    }
+
+    fn approx_eq(&self, o: &Mat3, eps: f64) -> bool {
+        for i in 0..9 {
+            if f64_abs(self.d[i] - o.d[i]) > eps {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn main() -> i32 {
+    let eps = 0.000000001; // 1e-9
+    let id = Mat3::identity();
+    let a = Mat3::new(
+        4.0, 7.0, 2.0,
+        2.0, 6.0, 1.0,
+        3.0, 5.0, 1.0,
+    );
+    let b = Mat3::new(
+        2.0, 1.0, 1.0,
+        1.0, 3.0, 2.0,
+        1.0, 0.0, 0.0,
+    );
+
+    // Identities, element access, transpose, determinant properties.
+    let ia = id.mul(&a);
+    let ai = a.mul(&id);
+    assert(ia.approx_eq(&a, eps));
+    assert(ai.approx_eq(&a, eps));
+    assert(f64_abs(a.at(0, 1) - 7.0) <= eps);
+    assert(f64_abs(a.at(2, 0) - 3.0) <= eps);
+    let at = a.transpose();
+    let att = at.transpose();
+    assert(att.approx_eq(&a, eps));
+    assert(f64_abs(at.det() - a.det()) <= eps);
+    assert(f64_abs(b.det() + 1.0) <= eps);
+
+    let ab = a.mul(&b);
+    let abt = ab.transpose();
+    let bt = b.transpose();
+    let btat = bt.mul(&at);
+    assert(abt.approx_eq(&btat, eps));
+    assert(f64_abs(ab.det() - a.det() * b.det()) <= eps);
+
+    // Inverse verification: A * A^-1 ~ I, A^-1 * A ~ I, (A * B)^-1 ~ B^-1 * A^-1.
+    let id_inv = must_mat(id.inverse());
+    assert(id_inv.approx_eq(&id, eps));
+    let a_inv = must_mat(a.inverse());
+    let b_inv = must_mat(b.inverse());
+    let ab_inv = must_mat(ab.inverse());
+    let a_ai = a.mul(&a_inv);
+    let ai_a = a_inv.mul(&a);
+    assert(a_ai.approx_eq(&id, eps));
+    assert(ai_a.approx_eq(&id, eps));
+    let b_bi = b.mul(&b_inv);
+    assert(b_bi.approx_eq(&id, eps));
+    let bi_ai = b_inv.mul(&a_inv);
+    assert(ab_inv.approx_eq(&bi_ai, eps));
+
+    // Singular matrices rejected with Err(1).
+    let zero = Mat3::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let dup_row = Mat3::new(1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
+    let dep = Mat3::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);
+    assert(mat_err(zero.inverse()) == 1);
+    assert(mat_err(dup_row.inverse()) == 1);
+    assert(mat_err(dep.inverse()) == 1);
+
+    // 100-iter well-conditioned family: upper/lower perturbations of diag(2, 3, 5).
+    for i in 0..100 {
+        let t = (((i % 19) - 9) as f64) * 0.1;
+        let s = (((i % 11) - 5) as f64) * 0.05;
+        let m = Mat3::new(
+            2.0, t, s,
+            s, 3.0, -t,
+            0.0, s, 5.0,
+        );
+        let mi = must_mat(m.inverse());
+        let p1 = m.mul(&mi);
+        let p2 = mi.mul(&m);
+        let mt = m.transpose();
+        assert(p1.approx_eq(&id, eps));
+        assert(p2.approx_eq(&id, eps));
+        assert(f64_abs(mt.det() - m.det()) <= eps);
+    }
+
+    print_str("LINALG3 PASS\n");
+    0
+}

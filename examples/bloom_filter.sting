@@ -1,0 +1,141 @@
+// examples/bloom_filter.sting
+// 1024-bit Bloom filter over `[u64; 16]` with k=2 independent FNV-1a-style u64
+// hashes (forward & reversed byte order) and a splitmix64-style finalizer.
+// Exercises: `copy struct`, fixed `[u64; 16]` arrays, `u64_wrapping_mul`, `u64`
+// shifts/bitwise ops, `String::push_byte`/`as_str`, `str_len`/`str_byte`, `f64`
+// casts, and zero-false-negative + false-positive-rate checks.
+// Pre-graduation snapshot (`app-bloom-filter`, autodev_bloom.sting, attempt 3):
+//   check=4.56ms, build=147.6ms, run_med=1.986ms, stripped=14,472B, loc=152, nbnc=107,
+//   stdout="fp=41 rate=0.041\nBLOOM PASS\n".
+
+fn mix(h: u64) -> u64 {
+    let mut x: u64 = h ^ (h >> (30 as u64));
+    x = u64_wrapping_mul(x, 0xbf58476d1ce4e5b9);
+    x ^ (x >> (27 as u64))
+}
+
+fn fnv1a(s: str, seed: u64, prime: u64, rev: i32) -> u64 {
+    let mut h: u64 = seed;
+    let n: i32 = str_len(s);
+    let mut i: i32 = 0;
+    while i < n {
+        let j: i32 = if rev == 1 { n - 1 - i } else { i };
+        h = u64_wrapping_mul(h ^ (str_byte(s, j) as u64), prime);
+        i += 1;
+    }
+    mix(h)
+}
+
+fn h1(s: str) -> u64 { fnv1a(s, 0xcbf29ce484222325, 0x100000001b3, 0) }
+fn h2(s: str) -> u64 { fnv1a(s, 0x9e3779b97f4a7c15, 0x84222325c6a2c91d, 1) }
+
+copy struct Bloom {
+    bits: [u64; 16],
+    n: i32,
+}
+
+impl Bloom {
+    fn new() -> Self {
+        Self { bits: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], n: 0 }
+    }
+
+    // Returns count of newly set bits (0, 1, or 2).
+    fn insert(&mut self, s: str) -> i32 {
+        let r1: i32 = (h1(s) % 1024) as i32;
+        let r2: i32 = (h2(s) % 1024) as i32;
+        let w1: i32 = r1 / 64;
+        let w2: i32 = r2 / 64;
+        let m1: u64 = (1 as u64) << ((r1 % 64) as u64);
+        let m2: u64 = (1 as u64) << ((r2 % 64) as u64);
+        let mut added: i32 = 0;
+        if (self.bits[w1] & m1) == 0 {
+            self.bits[w1] = self.bits[w1] | m1;
+            self.n += 1;
+            added += 1;
+        }
+        if (self.bits[w2] & m2) == 0 {
+            self.bits[w2] = self.bits[w2] | m2;
+            self.n += 1;
+            added += 1;
+        }
+        added
+    }
+
+    fn maybe_contains(&self, s: str) -> bool {
+        let r1: i32 = (h1(s) % 1024) as i32;
+        let r2: i32 = (h2(s) % 1024) as i32;
+        let m1: u64 = (1 as u64) << ((r1 % 64) as u64);
+        let m2: u64 = (1 as u64) << ((r2 % 64) as u64);
+        let hit: i32 = ((self.bits[r1 / 64] & m1) != 0 && (self.bits[r2 / 64] & m2) != 0) as i32;
+        if hit == 1 { true } else { false }
+    }
+}
+
+// Deterministic distinct key per index (base-26 over 'a'..'z', valid for 0..17576).
+fn key_at(i: i32) -> String {
+    let mut s = String::from("k");
+    s.push_byte(97 + i % 26);
+    s.push_byte(97 + (i / 26) % 26);
+    s.push_byte(97 + (i / 676) % 26);
+    s
+}
+
+fn main() -> i32 {
+    let mut b = Bloom::new();
+
+    // Empty filter rejects unseen key without mutating state.
+    if b.maybe_contains("zzz") { assert(false); }
+    assert(b.n == 0);
+
+    // Idempotence: check ALL 16 words and exact newly-set-bit counts.
+    let dup_added = b.insert("dup");
+    assert(dup_added >= 1 && dup_added <= 2);
+    assert(b.n == dup_added);
+    let snap = b;
+    assert(b.insert("dup") == 0);
+    assert(b.n == snap.n);
+    for w in 0..16 { assert(b.bits[w] == snap.bits[w]); }
+
+    // Distinct hash functions (guards against degenerate h1 == h2).
+    assert(h1("a") != h2("a"));
+    assert(h1("sting") != h2("sting"));
+
+    // 100-iter stress: insert 100 distinct keys and track exact added count.
+    let mut total_added: i32 = dup_added;
+    for i in 0..100 {
+        let key = key_at(i);
+        let added = b.insert(key.as_str());
+        assert(added >= 0 && added <= 2);
+        total_added += added;
+    }
+    assert(b.n == total_added);
+
+    // Zero false negatives across every inserted key.
+    for j in 0..100 {
+        let key = key_at(j);
+        assert(b.maybe_contains(key.as_str()));
+    }
+
+    // Distinct bits set: theory ~182, sigma ~12 (>=6-sigma band).
+    assert(b.n >= 120);
+    assert(b.n <= 260);
+
+    // Measure false positives across 1000 absent keys (theory p ~ 0.031 -> ~31 FP).
+    let mut fp: i32 = 0;
+    for q in 100..1100 {
+        let key = key_at(q);
+        if b.maybe_contains(key.as_str()) { fp += 1; }
+    }
+    assert(fp > 0);
+    assert(fp < 150);
+
+    let rate: f64 = (fp as f64) / 1000.0;
+    print_str("fp=");
+    print_i32(fp);
+    print_str(" rate=");
+    print_f64(rate);
+    print_str("\n");
+
+    print_str("BLOOM PASS\n");
+    0
+}

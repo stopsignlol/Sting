@@ -1,0 +1,590 @@
+//! Browser Track B2 - Self-checking layout engine test suite.
+//!
+//! Covers:
+//!   1. Block stacking: nested blocks, parent/depth, rel_y, content metrics
+//!   2. Box model: sheet + inline CSS, margin/padding/border, explicit size
+//!   3. Margin longhands, percentages, border + padding chrome
+//!   4. Auto height and greedy per-byte wrapping, leading whitespace ignored
+//!   5. Inline override of `<style>` rules, `*` and selector ordering
+//!   6. `display:none` subtree suppression and `<nav>` sheet skip
+//!   7. `<head>`, `<script>` and `<style>` are never laid out
+//!   8. Multiple stylesheets in source order
+//!   9. Fragment / missing `<html>` root detection
+//!  10. Percentage heights against definite and indefinite parents
+//!  11. Invalid CSS tolerance (negative lengths, unknown units/props)
+//!  12. Error codes: bad viewport, bad metrics, box-size limit
+//!  13. Serializer golden output, append_i32, idempotence and determinism
+//!  14. Custom font/line metrics via `layout_compute_ex`
+//!  15. Buf handle leak check (100 layout cycles > STING_BUF_MAX = 64)
+//!
+//! Exits 0 when every test passes; prints the pass count and returns 1 on any
+//! failure (each failing test also prints a distinct diagnostic code).
+
+mod dom;
+mod html_parse;
+mod selector;
+mod layout;
+
+fn fail(code: i32, msg: str) -> i32 {
+    let _p: i32 = print_str("FAIL: ");
+    let _m: i32 = print_str(msg);
+    let _s: i32 = print_str(" (code ");
+    let _n: i32 = print_i32(code);
+    let _e: i32 = println(")");
+    return code;
+}
+
+fn pass_msg(name: str) -> i32 {
+    let _p: i32 = print_str("  PASS  ");
+    let _n: i32 = println(name);
+    return 0;
+}
+
+fn done(d: &mut dom::Dom, boxes: Buf) -> i32 {
+    let _f: i32 = buf_free(boxes);
+    let _g: i32 = dom::dom_free(d);
+    return 0;
+}
+
+// Checks that box `idx` has the given tag and border-box rectangle.
+// Returns 0 on match, 1..6 describing the first mismatch otherwise.
+fn check_box(d: &dom::Dom, boxes: Buf, idx: i32, tag: str, x: i32, y: i32, w: i32, h: i32) -> i32 {
+    if idx < 0 || idx >= layout::layout_box_count(boxes) { return 1; }
+    let node: i32 = layout::layout_box_node(boxes, idx);
+    if dom::node_tag_eq(d, node, tag) != 1 { return 2; }
+    if layout::layout_box_x(boxes, idx) != x { return 3; }
+    if layout::layout_box_y(boxes, idx) != y { return 4; }
+    if layout::layout_box_w(boxes, idx) != w { return 5; }
+    if layout::layout_box_h(boxes, idx) != h { return 6; }
+    return 0;
+}
+
+// Returns 1 when the box matches, else prints a diagnostic and returns 0.
+fn box_is(d: &dom::Dom, boxes: Buf, idx: i32, tag: str, x: i32, y: i32, w: i32, h: i32,
+          what: str) -> i32 {
+    let r: i32 = check_box(d, boxes, idx, tag, x, y, w, h);
+    if r == 0 { return 1; }
+    let _p: i32 = eprint_str("  box mismatch: ");
+    let _w: i32 = eprint_str(what);
+    let _c: i32 = eprint_str(" (check ");
+    let _n: i32 = print_i32(r);
+    let _e: i32 = eprint_str(")\n");
+    return 0;
+}
+
+
+// 1. Block stacking, nested hierarchy and content-box fields.
+fn test_block_stack() -> i32 {
+    let html: str = "<html><body><div>\n  <p>a</p>\n  <p>b</p>\n</div><p>c</p></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(101, "block_stack parse failed");
+    }
+    if layout::layout_compute(&d, 640, 480, boxes) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(102, "block_stack layout failed");
+    }
+    // body, div, p(a), p(b), p(c)
+    if layout::layout_box_count(boxes) != 5 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(103, "block_stack expected 5 boxes");
+    }
+    if box_is(&d, boxes, 0, "body", 0, 0, 640, 48, "body") == 0
+        || box_is(&d, boxes, 1, "div", 0, 0, 640, 32, "div") == 0
+        || box_is(&d, boxes, 2, "p", 0, 0, 640, 16, "div p[a]") == 0
+        || box_is(&d, boxes, 3, "p", 0, 16, 640, 16, "div p[b]") == 0
+        || box_is(&d, boxes, 4, "p", 0, 32, 640, 16, "body p[c]") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(104, "block_stack geometry mismatch");
+    }
+    if layout::layout_box_parent(boxes, 0) != -1 || layout::layout_box_depth(boxes, 0) != 0
+        || layout::layout_box_parent(boxes, 1) != 0 || layout::layout_box_depth(boxes, 1) != 1
+        || layout::layout_box_parent(boxes, 2) != 1 || layout::layout_box_depth(boxes, 2) != 2
+        || layout::layout_box_parent(boxes, 4) != 0 || layout::layout_box_depth(boxes, 4) != 1 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(105, "block_stack parent/depth mismatch");
+    }
+    if layout::layout_box_rel_y(boxes, 1) != 0 || layout::layout_box_rel_y(boxes, 2) != 0
+        || layout::layout_box_rel_y(boxes, 3) != 16 || layout::layout_box_rel_y(boxes, 4) != 32 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(106, "block_stack rel_y mismatch");
+    }
+    if layout::layout_box_cw(boxes, 0) != 640 || layout::layout_box_ch(boxes, 0) != 48
+        || layout::layout_box_cw(boxes, 1) != 640 || layout::layout_box_ch(boxes, 1) != 32
+        || layout::layout_box_cx(boxes, 1) != 0 || layout::layout_box_cy(boxes, 1) != 0
+        || layout::layout_box_cx(boxes, 0) != 0 || layout::layout_box_cy(boxes, 0) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(107, "block_stack content metrics mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("block_stack");
+}
+
+// 2. Box model: `<style>` rules plus inline width/height.
+fn test_box_model() -> i32 {
+    let html: str = "<html><head><style>p { margin: 4px 8px; } div { padding: 6px 4px; border: 2px solid black; }</style></head><body><div style=\"width:200px;height:100px\"><p>hello</p></div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(201, "box_model parse failed");
+    }
+    if layout::layout_compute(&d, 800, 600, boxes) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(202, "box_model layout failed");
+    }
+    if layout::layout_box_count(boxes) != 3 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(203, "box_model expected 3 boxes");
+    }
+    if box_is(&d, boxes, 0, "body", 0, 0, 800, 100, "body") == 0
+        || box_is(&d, boxes, 1, "div", 0, 0, 200, 100, "div") == 0
+        || box_is(&d, boxes, 2, "p", 14, 12, 172, 16, "p") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(204, "box_model geometry mismatch");
+    }
+    // div content box: x 0+2+4=6, y 0+2+6=8, w 200-2*2-2*4=188, h 100-2*2-2*6=84
+    if layout::layout_box_cx(boxes, 1) != 6 || layout::layout_box_cy(boxes, 1) != 8
+        || layout::layout_box_cw(boxes, 1) != 188 || layout::layout_box_ch(boxes, 1) != 84
+        || layout::layout_box_cx(boxes, 2) != 0 || layout::layout_box_cy(boxes, 2) != 0
+        || layout::layout_box_cw(boxes, 2) != 172 || layout::layout_box_ch(boxes, 2) != 16 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(205, "box_model content metrics mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("box_model");
+}
+
+// 3. Four-value margin shorthand, 50% width and full border/padding chrome.
+fn test_margins_percent() -> i32 {
+    let html: str = "<html><head><style>div { width: 50%; margin: 10px 20px 30px 40px; padding: 5px; border: 1px solid red; }</style></head><body><div>a</div><div>b</div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(301, "margins_percent parse failed");
+    }
+    if layout::layout_compute(&d, 400, 300, boxes) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(302, "margins_percent layout failed");
+    }
+    if layout::layout_box_count(boxes) != 3 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(303, "margins_percent expected 3 boxes");
+    }
+    // 50% of 400 = 200 border-box; content w = 200 - 2 - 10 = 188;
+    // x = 40, y = 10, auto h = 1 + 5 + 16 + 5 + 1 = 28; second div at y = 10+28+30+10 = 78.
+    if box_is(&d, boxes, 0, "body", 0, 0, 400, 136, "body") == 0
+        || box_is(&d, boxes, 1, "div", 40, 10, 200, 28, "div[a]") == 0
+        || box_is(&d, boxes, 2, "div", 40, 78, 200, 28, "div[b]") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(304, "margins_percent geometry mismatch");
+    }
+    if layout::layout_box_cx(boxes, 1) != 6 || layout::layout_box_cy(boxes, 1) != 6
+        || layout::layout_box_cw(boxes, 1) != 188 || layout::layout_box_ch(boxes, 1) != 16 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(305, "margins_percent content metrics mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("margins_percent");
+}
+
+// 4. Auto height with greedy per-byte wrapping; whitespace-only text ignored.
+fn test_text_wrap() -> i32 {
+    let html: str = "<html><body><div style=\"width:80px\">AAAABBBBCCCCDDDD</div><div style=\"width:64px\">aa bb</div><div style=\"width:80px\">   \n  </div><div>x</div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(401, "text_wrap parse failed");
+    }
+    if layout::layout_compute(&d, 800, 600, boxes) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(402, "text_wrap layout failed");
+    }
+    if layout::layout_box_count(boxes) != 5 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(403, "text_wrap expected 5 boxes");
+    }
+    // 80px / 8px glyph = 10 glyphs per line; 16 glyphs -> 2 lines -> 32px.
+    // "aa bb" = 5 glyphs (40px) -> 1 line -> 16px; leading whitespace-only
+    // text is ignored entirely.
+    // Whitespace-only element: 0 content height -> 0px.
+    // Last div "x": 1 line -> 16px. body h = 32+16+0+16 = 64.
+    if box_is(&d, boxes, 0, "body", 0, 0, 800, 64, "body") == 0
+        || box_is(&d, boxes, 1, "div", 0, 0, 80, 32, "div[wrap]") == 0
+        || box_is(&d, boxes, 2, "div", 0, 32, 64, 16, "div[collapse]") == 0
+        || box_is(&d, boxes, 3, "div", 0, 48, 80, 0, "div[empty]") == 0
+        || box_is(&d, boxes, 4, "div", 0, 48, 800, 16, "div[x]") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(404, "text_wrap geometry mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("text_wrap");
+}
+
+// 5. Inline overrides sheet rules; `*` and later sheet rules win by order.
+fn test_cascade_order() -> i32 {
+    let html: str = "<html><head><style>* { margin: 2px; } p { margin-top: 10px; width: 60%; }</style><style>p { width: 100px; } div { padding: 3px; }</style></head><body><p>hi</p><div style=\"width: 120px; margin-left: 0px\">x</div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(501, "cascade_order parse failed");
+    }
+    if layout::layout_compute(&d, 500, 600, boxes) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(502, "cascade_order layout failed");
+    }
+    if layout::layout_box_count(boxes) != 3 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(503, "cascade_order expected 3 boxes");
+    }
+    // body: `*` gives all sides margin 2 -> x 2, y 2, w 496, auto height 54.
+    // p: mt 10, ml/mr/mb 2; width 100px border-box (second sheet wins); h 16.
+    //   x = 2+2 = 4, y = 2+10 = 12; outer h = 10+16+2 = 28.
+    // div: margin 2 all, inline ml 0 and width 120; padding 3 all.
+    //   x = 2, y = 2+28+2 = 32, w = 120, h = 3+16+3 = 22; outer add mb 2 -> 26.
+
+    if box_is(&d, boxes, 0, "body", 2, 2, 496, 54, "body") == 0
+        || box_is(&d, boxes, 1, "p", 4, 12, 100, 16, "p") == 0
+        || box_is(&d, boxes, 2, "div", 2, 32, 120, 22, "div") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(504, "cascade_order geometry mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("cascade_order");
+}
+
+// 6. display:none removes a whole subtree (inline style and sheet rule).
+fn test_display_none() -> i32 {
+    let html: str = "<html><head><style>nav { display: none; }</style></head><body><div><span style=\"display:none\"><b>deep</b></span><em>shown</em></div><nav>skip</nav></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(601, "display_none parse failed");
+    }
+    if layout::layout_compute(&d, 300, 200, boxes) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(602, "display_none layout failed");
+    }
+    if layout::layout_box_count(boxes) != 3 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(603, "display_none expected 3 boxes (body, div, em)");
+    }
+    if box_is(&d, boxes, 0, "body", 0, 0, 300, 16, "body") == 0
+        || box_is(&d, boxes, 1, "div", 0, 0, 300, 16, "div") == 0
+        || box_is(&d, boxes, 2, "em", 0, 0, 300, 16, "em") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(604, "display_none geometry mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("display_none");
+}
+
+// 7. head/script/style are skipped as boxes, even inside body.
+fn test_skipped_tags() -> i32 {
+    let html: str = "<html><head><style>div { width: 100px; }</style><script>var x = 1;</script></head><body><div>x</div><script>ignored()</script><style>p { width: 50px; }</style><p>y</p></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(701, "skipped_tags parse failed");
+    }
+    if layout::layout_compute(&d, 400, 300, boxes) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(702, "skipped_tags layout failed");
+    }
+    if layout::layout_box_count(boxes) != 3 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(703, "skipped_tags expected 3 boxes (body, div, p)");
+    }
+    if box_is(&d, boxes, 0, "body", 0, 0, 400, 32, "body") == 0
+        || box_is(&d, boxes, 1, "div", 0, 0, 100, 16, "div") == 0
+        || box_is(&d, boxes, 2, "p", 0, 16, 50, 16, "p") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(704, "skipped_tags geometry mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("skipped_tags");
+}
+
+// 8. Fragment and missing `<html>` root resolution.
+fn test_root_resolution() -> i32 {
+    let mut d1: dom::Dom = dom::dom_new();
+    let b1: Buf = buf_new(512);
+    if html_parse::parse_html_str(&mut d1, "<div>x</div>") != 0
+        || layout::layout_compute(&d1, 640, 480, b1) != 0
+        || layout::layout_box_count(b1) != 1
+        || box_is(&d1, b1, 0, "div", 0, 0, 640, 16, "fragment div") == 0 {
+        let _z: i32 = done(&mut d1, b1);
+        return fail(801, "root_resolution fragment failed");
+    }
+    let _z1: i32 = done(&mut d1, b1);
+
+    let mut d2: dom::Dom = dom::dom_new();
+    let b2: Buf = buf_new(512);
+    // No <html>: the root container is <body> itself, so its children (the
+    // div) become the top-level viewport boxes; <body> is not emitted.
+    if html_parse::parse_html_str(&mut d2, "<body><div>x</div></body>") != 0
+        || layout::layout_compute(&d2, 640, 480, b2) != 0
+        || layout::layout_box_count(b2) != 1
+        || box_is(&d2, b2, 0, "div", 0, 0, 640, 16, "in body") == 0 {
+        let _z: i32 = done(&mut d2, b2);
+        return fail(802, "root_resolution body-only failed");
+    }
+    let _z2: i32 = done(&mut d2, b2);
+    return pass_msg("root_resolution");
+}
+
+// 9. Percentage heights: definite parent vs indefinite (treated as auto).
+fn test_percent_height() -> i32 {
+    let html: str = "<html><body><div style=\"height: 200px\"><section style=\"height: 50%\">x</section></div><p style=\"height: 25%\">y</p></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(901, "percent_height parse failed");
+    }
+    if layout::layout_compute(&d, 400, 300, boxes) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(902, "percent_height layout failed");
+    }
+    if layout::layout_box_count(boxes) != 4 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(903, "percent_height expected 4 boxes");
+    }
+    // section: 50% of div's definite content height 200 = 100.
+    // p: body height is auto (indefinite), so 25% behaves as auto -> 16px.
+    if box_is(&d, boxes, 0, "body", 0, 0, 400, 216, "body") == 0
+        || box_is(&d, boxes, 1, "div", 0, 0, 400, 200, "div") == 0
+        || box_is(&d, boxes, 2, "section", 0, 0, 400, 100, "section") == 0
+        || box_is(&d, boxes, 3, "p", 0, 200, 400, 16, "p") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(904, "percent_height geometry mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("percent_height");
+}
+
+// 10. Invalid/unsupported CSS values are ignored; element stays a block box.
+fn test_css_tolerance() -> i32 {
+    let html: str = "<html><head><style>div { width: -50px; height: 12em; display: inline; color: red; padding-left: nope; }</style></head><body><div style=\"border-top: 3px\">x</div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1001, "css_tolerance parse failed");
+    }
+    if layout::layout_compute(&d, 600, 400, boxes) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1002, "css_tolerance layout failed");
+    }
+    if layout::layout_box_count(boxes) != 2 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1003, "css_tolerance expected 2 boxes");
+    }
+    // Width -50px rejected -> auto (600); height 12em rejected -> auto (16);
+    // display:inline coerced to block (visible); unsupported props ignored;
+    // `border-top: 3px` longhand sets the top border only.
+    // div auto height = 3 + 16 = 19; body h = 19.
+    if box_is(&d, boxes, 0, "body", 0, 0, 600, 19, "body") == 0
+        || box_is(&d, boxes, 1, "div", 0, 0, 600, 19, "div") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1004, "css_tolerance geometry mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("css_tolerance");
+}
+
+// 11. Error codes and bounded box-size limit.
+fn test_errors() -> i32 {
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(512);
+    if html_parse::parse_html_str(&mut d,
+        "<body><div style=\"width: 99999999px\">x</div></body>") != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1101, "errors parse failed");
+    }
+    if layout::layout_compute(&d, 0, 600, boxes) != layout::ERR_VIEWPORT()
+        || layout::layout_compute(&d, 800, -5, boxes) != layout::ERR_VIEWPORT() {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1102, "errors expected ERR_VIEWPORT");
+    }
+    if layout::layout_compute_ex(&d, 800, 600, boxes, 0, 16) != layout::ERR_INVALID()
+        || layout::layout_compute_ex(&d, 800, 600, boxes, 8, -1) != layout::ERR_INVALID() {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1103, "errors expected ERR_INVALID for bad metrics");
+    }
+    // 99999999px exceeds the 10,000,000 px field bound -> ERR_LIMIT (-2).
+    if layout::layout_compute(&d, 800, 600, boxes) != layout::ERR_LIMIT() {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1104, "errors expected ERR_LIMIT for oversized width");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("errors");
+}
+
+// 12. Golden layout dump, append_i32, determinism and idempotence.
+fn test_serializer_golden() -> i32 {
+    let html: str = "<html><head><style>div { margin-left: 4px; padding: 2px; }</style></head><body><div><span>x</span></div></body></html>";
+    let golden: str = "body 0 0 100 20\n  div 4 0 96 20\n    span 6 2 92 16\n";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(1024);
+    let out: Buf = buf_new(512);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _f: i32 = buf_free(out);
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1201, "serializer_golden parse failed");
+    }
+    if layout::layout_compute(&d, 100, 50, boxes) != 0 {
+        let _f: i32 = buf_free(out);
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1202, "serializer_golden layout failed");
+    }
+    if layout::serialize_layout_dump(&d, boxes, out) != 0 {
+        let _f: i32 = buf_free(out);
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1203, "serializer_golden dump failed");
+    }
+    if buf_len(out) != str_len(golden) || dom::buf_eq_str_exact(out, golden) != 1 {
+        let _f: i32 = buf_free(out);
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1204, "serializer_golden dump mismatch");
+    }
+    // Second compute+serialize on the same buffers must match byte-for-byte;
+    // serialize_layout_dump appends, so clear `out` first (as callers do).
+    let _c: i32 = buf_clear(out);
+    if layout::layout_compute(&d, 100, 50, boxes) != 0
+        || layout::layout_box_count(boxes) != 3
+        || layout::serialize_layout_dump(&d, boxes, out) != 0
+        || buf_len(out) != str_len(golden) || dom::buf_eq_str_exact(out, golden) != 1 {
+        let _f: i32 = buf_free(out);
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1205, "serializer_golden not idempotent");
+    }
+    // append_i32 handles zero, multi-digit and negative values.
+    let numout: Buf = buf_new(64);
+    if layout::append_i32(numout, 0) != 0
+        || layout::append_i32(numout, 12345) != 0
+        || layout::append_i32(numout, -678) != 0
+        || dom::buf_eq_str_exact(numout, "012345-678") != 1 {
+        let _n: i32 = buf_free(numout);
+        let _f: i32 = buf_free(out);
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1206, "serializer_golden append_i32 mismatch");
+    }
+    let _n: i32 = buf_free(numout);
+    let _f: i32 = buf_free(out);
+    let _z: i32 = done(&mut d, boxes);
+
+    // Fresh parse of the same document gives the same bytes.
+    let mut d2: dom::Dom = dom::dom_new();
+    let boxes2: Buf = buf_new(1024);
+    let out2: Buf = buf_new(512);
+    if html_parse::parse_html_str(&mut d2, html) != 0
+        || layout::layout_compute(&d2, 100, 50, boxes2) != 0
+        || layout::serialize_layout_dump(&d2, boxes2, out2) != 0
+        || buf_len(out2) != str_len(golden) || dom::buf_eq_str_exact(out2, golden) != 1 {
+        let _f2: i32 = buf_free(out2);
+        let _z2: i32 = done(&mut d2, boxes2);
+        return fail(1207, "serializer_golden not deterministic across parses");
+    }
+    let _f2: i32 = buf_free(out2);
+    let _z2: i32 = done(&mut d2, boxes2);
+    return pass_msg("serializer_golden");
+}
+
+// 13. Custom font width / line height through `layout_compute_ex`.
+fn test_custom_metrics() -> i32 {
+    let html: str = "<html><body><div style=\"width: 50px\">abcdef</div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(512);
+    if html_parse::parse_html_str(&mut d, html) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1301, "custom_metrics parse failed");
+    }
+    if layout::layout_compute_ex(&d, 200, 100, boxes, 10, 20) != 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1302, "custom_metrics layout failed");
+    }
+    // 10px glyphs in a 50px box -> 5 glyphs/line -> 6 glyphs = 2 lines -> 40px.
+    if layout::layout_box_count(boxes) != 2
+        || box_is(&d, boxes, 0, "body", 0, 0, 200, 40, "body") == 0
+        || box_is(&d, boxes, 1, "div", 0, 0, 50, 40, "div") == 0 {
+        let _z: i32 = done(&mut d, boxes);
+        return fail(1303, "custom_metrics geometry mismatch");
+    }
+    let _z: i32 = done(&mut d, boxes);
+    return pass_msg("custom_metrics");
+}
+
+// 14. Buf slot leak check across repeated document/layout cycles.
+fn test_buf_leak() -> i32 {
+    let html: str = "<html><head><style>div { margin: 1px; padding: 2px; }</style></head><body><div><p>leak cycle</p></div></body></html>";
+    let mut i: i32 = 0;
+    while i < 100 {
+        let mut d: dom::Dom = dom::dom_new();
+        let boxes: Buf = buf_new(1024);
+        let out: Buf = buf_new(512);
+        if html_parse::parse_html_str(&mut d, html) != 0
+            || layout::layout_compute(&d, 320, 240, boxes) != 0
+            || layout::serialize_layout_dump(&d, boxes, out) != 0
+            || buf_len(out) <= 0 {
+            let _f: i32 = buf_free(out);
+            let _z: i32 = done(&mut d, boxes);
+            return fail(1401, "buf_leak cycle failed");
+        }
+        let _f: i32 = buf_free(out);
+        let _z: i32 = done(&mut d, boxes);
+        i = i + 1;
+    }
+    return pass_msg("buf_leak");
+}
+
+fn main() -> i32 {
+    let _h: i32 = println("=== Sting Browser Track B2 - Layout test suite ===");
+    let mut passed: i32 = 0;
+    let mut failed: i32 = 0;
+    let mut rc: i32 = 0;
+
+    rc = test_block_stack();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_box_model();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_margins_percent();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_text_wrap();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_cascade_order();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_display_none();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_skipped_tags();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_root_resolution();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_percent_height();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_css_tolerance();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_errors();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_serializer_golden();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_custom_metrics();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+    rc = test_buf_leak();
+    if rc == 0 { passed = passed + 1; } else { failed = failed + 1; }
+
+    print_str("=== B2 layout tests: ");
+    let _p: i32 = print_i32(passed);
+    let _s1: i32 = print_str(" passed, ");
+    let _f: i32 = print_i32(failed);
+    let _s2: i32 = print_str(" failed ===\n");
+    if failed != 0 { return 1; }
+    return 0;
+}

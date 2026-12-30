@@ -1,0 +1,1265 @@
+// Offline ELF64 & PE32+/COFF binary inspector in pure Sting.
+// Safe, read-only file inspection: no network, no execution of target bytes,
+// checked little-endian/big-endian readers over Buf, overflow-safe i32 math.
+
+extern "C" fn putchar(c: i32) -> i32;
+
+// ---------------------------------------------------------------------------
+// Unsigned 32-bit and 64-bit representations (16-bit limbs, zero overflow).
+// ---------------------------------------------------------------------------
+
+struct U32 {
+    lo: i32,
+    hi: i32,
+    ok: i32,
+}
+
+struct U64 {
+    w0: i32,
+    w1: i32,
+    w2: i32,
+    w3: i32,
+    ok: i32,
+}
+
+struct DivStep {
+    q: i32,
+    r: i32,
+}
+
+struct EntropyInfo {
+    millibits: i32,
+    distinct: i32,
+    zeros: i32,
+    printable: i32,
+    high_bytes: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Printing helpers (pure ASCII, zero libc sprintf/float needed).
+// ---------------------------------------------------------------------------
+
+fn put_hex_nibble(n: i32) -> i32 {
+    let v: i32 = n % 16;
+    if v < 10 {
+        putchar(48 + v);
+    } else {
+        putchar(97 + (v - 10));
+    }
+    return 0;
+}
+
+fn put_hex_u16_fixed(w: i32) -> i32 {
+    put_hex_nibble(w / 4096);
+    put_hex_nibble((w / 256) % 16);
+    put_hex_nibble((w / 16) % 16);
+    put_hex_nibble(w % 16);
+    return 0;
+}
+
+fn put_hex_u16(w: i32) -> i32 {
+    print_str("0x");
+    put_hex_u16_fixed(w);
+    return 0;
+}
+
+fn put_hex_u32(u: &U32) -> i32 {
+    print_str("0x");
+    put_hex_u16_fixed(u.hi);
+    put_hex_u16_fixed(u.lo);
+    return 0;
+}
+
+fn put_hex_u64(u: &U64) -> i32 {
+    print_str("0x");
+    put_hex_u16_fixed(u.w3);
+    put_hex_u16_fixed(u.w2);
+    put_hex_u16_fixed(u.w1);
+    put_hex_u16_fixed(u.w0);
+    return 0;
+}
+
+fn put_hex_u64_compact(u: &U64) -> i32 {
+    print_str("0x");
+    if u.w3 != 0 {
+        put_hex_u16_fixed(u.w3);
+        put_hex_u16_fixed(u.w2);
+        put_hex_u16_fixed(u.w1);
+        put_hex_u16_fixed(u.w0);
+    } else if u.w2 != 0 {
+        put_hex_u16_fixed(u.w2);
+        put_hex_u16_fixed(u.w1);
+        put_hex_u16_fixed(u.w0);
+    } else if u.w1 != 0 {
+        put_hex_u16_fixed(u.w1);
+        put_hex_u16_fixed(u.w0);
+    } else {
+        put_hex_u16_fixed(u.w0);
+    }
+    return 0;
+}
+
+fn put_hex_byte(b: i32) -> i32 {
+    let v: i32 = b % 256;
+    put_hex_nibble(v / 16);
+    put_hex_nibble(v % 16);
+    return 0;
+}
+
+fn put_hex_i32(n: i32) -> i32 {
+    if n < 0 {
+        print_str("-");
+        // Avoid negating i32::MIN.
+        if n == -2147483647 - 1 {
+            print_str("0x80000000");
+            return 0;
+        }
+        let p: i32 = 0 - n;
+        print_str("0x");
+        put_hex_u16_fixed(p / 65536);
+        put_hex_u16_fixed(p % 65536);
+        return 0;
+    }
+    print_str("0x");
+    put_hex_u16_fixed(n / 65536);
+    put_hex_u16_fixed(n % 65536);
+    return 0;
+}
+
+fn nl() -> i32 {
+    putchar(10);
+    return 0;
+}
+
+fn print_i32_nl(n: i32) -> i32 {
+    print_i32(n);
+    nl();
+    return 0;
+}
+
+fn print_buf_cstr(b: Buf, off: i32, max_end: i32, max_chars: i32) -> i32 {
+    let n: i32 = buf_len(b);
+    if off < 0 || off >= n || max_end < off {
+        print_str("<oob>");
+        return 0;
+    }
+    let mut end: i32 = max_end;
+    if end > n {
+        end = n;
+    }
+    let mut i: i32 = 0;
+    while i < max_chars && off + i < end {
+        let ch: i32 = buf_get(b, off + i);
+        if ch <= 0 {
+            break;
+        }
+        if ch >= 32 && ch <= 126 {
+            putchar(ch);
+        } else {
+            putchar(46);
+        }
+        i = i + 1;
+    }
+    if i == 0 {
+        print_str("<empty>");
+    }
+    return i;
+}
+
+// Compute floor((rem * 10) / den) and new remainder without overflowing i32.
+fn div_step_10(rem: i32, den: i32) -> DivStep {
+    let mut q: i32 = 0;
+    let mut acc: i32 = 0;
+    let mut i: i32 = 0;
+    while i < 10 {
+        if acc >= den - rem {
+            acc = acc - (den - rem);
+            q = q + 1;
+        } else {
+            acc = acc + rem;
+        }
+        i = i + 1;
+    }
+    return DivStep { q: q, r: acc };
+}
+
+// Print (num / den) as a percentage with one decimal digit (e.g. "42.7%").
+fn print_pct_tenths(num: i32, den: i32) -> i32 {
+    if den <= 0 || num <= 0 {
+        print_str("0.0%");
+        return 0;
+    }
+    if num >= den {
+        print_str("100.0%");
+        return 0;
+    }
+    let s1: DivStep = div_step_10(num, den);
+    let s2: DivStep = div_step_10(s1.r, den);
+    let s3: DivStep = div_step_10(s2.r, den);
+    let whole: i32 = s1.q * 10 + s2.q;
+    print_i32(whole);
+    putchar(46);
+    print_i32(s3.q);
+    putchar(37);
+    return 0;
+}
+
+fn print_millibits(mb: i32) -> i32 {
+    let mut v: i32 = mb;
+    if v < 0 {
+        v = 0;
+    }
+    let whole: i32 = v / 1000;
+    let frac: i32 = v % 1000;
+    print_i32(whole);
+    putchar(46);
+    if frac < 100 {
+        putchar(48);
+    }
+    if frac < 10 {
+        putchar(48);
+    }
+    print_i32(frac);
+    return 0;
+}
+
+fn print_entropy_bucket(mb: i32) -> i32 {
+    if mb >= 7000 {
+        print_str("HIGH/PACKED");
+    } else if mb >= 6500 {
+        print_str("ELEVATED");
+    } else if mb >= 4000 {
+        print_str("NORMAL");
+    } else {
+        print_str("LOW");
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Checked binary readers over Buf (supports LE and BE).
+// ---------------------------------------------------------------------------
+
+fn read_u8(b: Buf, len: i32, off: i32) -> i32 {
+    if off < 0 || off >= len {
+        return -2;
+    }
+    return buf_get(b, off);
+}
+
+fn read_u16_le(b: Buf, len: i32, off: i32) -> i32 {
+    if off < 0 || off > len || 2 > len - off {
+        return -2;
+    }
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    if b0 < 0 || b1 < 0 {
+        return -2;
+    }
+    return b0 + b1 * 256;
+}
+
+fn read_u16_be(b: Buf, len: i32, off: i32) -> i32 {
+    if off < 0 || off > len || 2 > len - off {
+        return -2;
+    }
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    if b0 < 0 || b1 < 0 {
+        return -2;
+    }
+    return b1 + b0 * 256;
+}
+
+fn read_u16_e(b: Buf, len: i32, off: i32, is_be: i32) -> i32 {
+    if is_be != 0 {
+        return read_u16_be(b, len, off);
+    }
+    return read_u16_le(b, len, off);
+}
+
+fn read_u32_le(b: Buf, len: i32, off: i32) -> U32 {
+    if off < 0 || off > len || 4 > len - off {
+        return U32 { lo: 0, hi: 0, ok: 0 };
+    }
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    let b2: i32 = buf_get(b, off + 2);
+    let b3: i32 = buf_get(b, off + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 {
+        return U32 { lo: 0, hi: 0, ok: 0 };
+    }
+    return U32 { lo: b0 + b1 * 256, hi: b2 + b3 * 256, ok: 1 };
+}
+
+fn read_u32_be(b: Buf, len: i32, off: i32) -> U32 {
+    if off < 0 || off > len || 4 > len - off {
+        return U32 { lo: 0, hi: 0, ok: 0 };
+    }
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    let b2: i32 = buf_get(b, off + 2);
+    let b3: i32 = buf_get(b, off + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 {
+        return U32 { lo: 0, hi: 0, ok: 0 };
+    }
+    return U32 { lo: b3 + b2 * 256, hi: b1 + b0 * 256, ok: 1 };
+}
+
+fn read_u32_e(b: Buf, len: i32, off: i32, is_be: i32) -> U32 {
+    if is_be != 0 {
+        return read_u32_be(b, len, off);
+    }
+    return read_u32_le(b, len, off);
+}
+
+fn read_u64_le(b: Buf, len: i32, off: i32) -> U64 {
+    if off < 0 || off > len || 8 > len - off {
+        return U64 { w0: 0, w1: 0, w2: 0, w3: 0, ok: 0 };
+    }
+    let lo: U32 = read_u32_le(b, len, off);
+    let hi: U32 = read_u32_le(b, len, off + 4);
+    if lo.ok == 0 || hi.ok == 0 {
+        return U64 { w0: 0, w1: 0, w2: 0, w3: 0, ok: 0 };
+    }
+    return U64 { w0: lo.lo, w1: lo.hi, w2: hi.lo, w3: hi.hi, ok: 1 };
+}
+
+fn read_u64_be(b: Buf, len: i32, off: i32) -> U64 {
+    if off < 0 || off > len || 8 > len - off {
+        return U64 { w0: 0, w1: 0, w2: 0, w3: 0, ok: 0 };
+    }
+    let hi: U32 = read_u32_be(b, len, off);
+    let lo: U32 = read_u32_be(b, len, off + 4);
+    if lo.ok == 0 || hi.ok == 0 {
+        return U64 { w0: 0, w1: 0, w2: 0, w3: 0, ok: 0 };
+    }
+    return U64 { w0: lo.lo, w1: lo.hi, w2: hi.lo, w3: hi.hi, ok: 1 };
+}
+
+fn read_u64_e(b: Buf, len: i32, off: i32, is_be: i32) -> U64 {
+    if is_be != 0 {
+        return read_u64_be(b, len, off);
+    }
+    return read_u64_le(b, len, off);
+}
+
+fn u32_to_i32(u: &U32) -> i32 {
+    if u.ok == 0 || u.hi > 32767 {
+        return -1;
+    }
+    return u.hi * 65536 + u.lo;
+}
+
+fn u64_to_i32(u: &U64) -> i32 {
+    if u.ok == 0 || u.w3 != 0 || u.w2 != 0 || u.w1 > 32767 {
+        return -1;
+    }
+    return u.w1 * 65536 + u.w0;
+}
+
+fn u64_is_zero(u: &U64) -> i32 {
+    if u.w0 == 0 && u.w1 == 0 && u.w2 == 0 && u.w3 == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Integer histogram & Shannon entropy (zero floating point, zero overflow).
+// Uses a 1024-byte Buf (256 little-endian u32 counters).
+// ---------------------------------------------------------------------------
+
+fn hist_get(h: Buf, idx: i32) -> i32 {
+    let o: i32 = idx * 4;
+    let b0: i32 = buf_get(h, o);
+    let b1: i32 = buf_get(h, o + 1);
+    let b2: i32 = buf_get(h, o + 2);
+    let b3: i32 = buf_get(h, o + 3);
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+}
+
+fn hist_inc(h: Buf, idx: i32) -> i32 {
+    let o: i32 = idx * 4;
+    let b0: i32 = buf_get(h, o);
+    if b0 < 255 {
+        buf_set(h, o, b0 + 1);
+        return 0;
+    }
+    buf_set(h, o, 0);
+    let b1: i32 = buf_get(h, o + 1);
+    if b1 < 255 {
+        buf_set(h, o + 1, b1 + 1);
+        return 0;
+    }
+    buf_set(h, o + 1, 0);
+    let b2: i32 = buf_get(h, o + 2);
+    if b2 < 255 {
+        buf_set(h, o + 2, b2 + 1);
+        return 0;
+    }
+    buf_set(h, o + 2, 0);
+    let b3: i32 = buf_get(h, o + 3);
+    if b3 < 127 {
+        buf_set(h, o + 3, b3 + 1);
+    }
+    return 0;
+}
+
+fn hist_zero(h: Buf) -> i32 {
+    let mut i: i32 = 0;
+    while i < 1024 {
+        buf_set(h, i, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Lookup table for round(1000 * log2(1 + k / 16)), k = 0..16.
+fn log2_frac_table(k: i32) -> i32 {
+    if k <= 0 { return 0; }
+    if k == 1 { return 87; }
+    if k == 2 { return 170; }
+    if k == 3 { return 248; }
+    if k == 4 { return 322; }
+    if k == 5 { return 392; }
+    if k == 6 { return 459; }
+    if k == 7 { return 524; }
+    if k == 8 { return 585; }
+    if k == 9 { return 644; }
+    if k == 10 { return 700; }
+    if k == 11 { return 755; }
+    if k == 12 { return 807; }
+    if k == 13 { return 858; }
+    if k == 14 { return 907; }
+    if k == 15 { return 954; }
+    return 1000;
+}
+
+// Compute round(1000 * log2(total / count)) for 1 <= count <= total <= i32::MAX.
+fn log2_ratio_millibits(total: i32, count: i32) -> i32 {
+    if count <= 0 || total <= count {
+        return 0;
+    }
+    let mut k: i32 = 0;
+    let mut scaled: i32 = count;
+    // Double scaled while 2 * scaled <= total (overflow-safe).
+    while scaled <= total / 2 {
+        scaled = scaled * 2;
+        k = k + 1;
+    }
+    // Now scaled <= total < 2 * scaled, so diff = total - scaled in [0, scaled).
+    let diff: i32 = total - scaled;
+    // Compute floor(diff * 16 / scaled) without overflow via 4 doublings.
+    let mut acc: i32 = diff;
+    let mut idx: i32 = 0;
+    let mut bit: i32 = 0;
+    while bit < 4 {
+        idx = idx * 2;
+        if acc >= scaled - acc {
+            acc = acc - (scaled - acc);
+            idx = idx + 1;
+        } else {
+            acc = acc + acc;
+        }
+        bit = bit + 1;
+    }
+    // Linear interpolation between table[idx] and table[idx+1].
+    let lo_v: i32 = log2_frac_table(idx);
+    let hi_v: i32 = log2_frac_table(idx + 1);
+    let span_v: i32 = hi_v - lo_v;
+    let mut extra: i32 = 0;
+    if span_v > 0 && scaled > 0 {
+        let mut s_acc: i32 = 0;
+        let mut step: i32 = 0;
+        while step < span_v {
+            if s_acc >= scaled - acc {
+                s_acc = s_acc - (scaled - acc);
+                extra = extra + 1;
+            } else {
+                s_acc = s_acc + acc;
+            }
+            step = step + 1;
+        }
+    }
+    return k * 1000 + lo_v + extra;
+}
+
+// Compute entropy and byte distribution over buf[off .. off + count].
+fn compute_entropy_range(b: Buf, file_len: i32, off: i32, count: i32) -> EntropyInfo {
+    if off < 0 || count <= 0 || off > file_len || count > file_len - off {
+        return EntropyInfo { millibits: 0, distinct: 0, zeros: 0, printable: 0, high_bytes: 0 };
+    }
+    let h: Buf = buf_new(1024);
+    if buf_len(h) < 0 {
+        return EntropyInfo { millibits: -1, distinct: 0, zeros: 0, printable: 0, high_bytes: 0 };
+    }
+    let mut z: i32 = 0;
+    while z < 1024 {
+        buf_push(h, 0);
+        z = z + 1;
+    }
+    let mut i: i32 = 0;
+    let mut printable: i32 = 0;
+    let mut high_bytes: i32 = 0;
+    while i < count {
+        let v: i32 = buf_get(b, off + i);
+        if v >= 0 && v < 256 {
+            hist_inc(h, v);
+            if v >= 32 && v <= 126 {
+                printable = printable + 1;
+            } else if v >= 128 {
+                high_bytes = high_bytes + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let zeros: i32 = hist_get(h, 0);
+    let mut distinct: i32 = 0;
+    // Accumulate sum(c * mb) as (q * count + r), zero overflow.
+    let mut acc_q: i32 = 0;
+    let mut acc_r: i32 = 0;
+    let mut sym: i32 = 0;
+    while sym < 256 {
+        let c: i32 = hist_get(h, sym);
+        if c > 0 {
+            distinct = distinct + 1;
+            let w: i32 = log2_ratio_millibits(count, c);
+            if c == count {
+                // w == 0, nothing to add.
+            } else if w > 0 {
+                // Add c * w to (acc_q * count + acc_r) via binary multiplication mod count.
+                let mut cur_w: i32 = w;
+                let mut add_q: i32 = 0;
+                let mut add_r: i32 = c;
+                while cur_w > 0 {
+                    if (cur_w % 2) == 1 {
+                        acc_q = acc_q + add_q;
+                        if acc_r >= count - add_r {
+                            acc_r = acc_r - (count - add_r);
+                            acc_q = acc_q + 1;
+                        } else {
+                            acc_r = acc_r + add_r;
+                        }
+                    }
+                    cur_w = cur_w / 2;
+                    if cur_w > 0 {
+                        add_q = add_q * 2;
+                        if add_r >= count - add_r {
+                            add_r = add_r - (count - add_r);
+                            add_q = add_q + 1;
+                        } else {
+                            add_r = add_r + add_r;
+                        }
+                    }
+                }
+            }
+        }
+        sym = sym + 1;
+    }
+    buf_free(h);
+    return EntropyInfo {
+        millibits: acc_q,
+        distinct: distinct,
+        zeros: zeros,
+        printable: printable,
+        high_bytes: high_bytes,
+    };
+}
+
+fn print_byte_distribution(b: Buf, len: i32) -> i32 {
+    println("=== Byte Distribution ===");
+    print_str("  size:            ");
+    print_i32(len);
+    print_str(" bytes");
+    nl();
+    if len <= 0 {
+        println("  (empty file)");
+        return 0;
+    }
+    let e: EntropyInfo = compute_entropy_range(b, len, 0, len);
+    if e.millibits < 0 {
+        println("  error: could not allocate histogram buffer");
+        return -1;
+    }
+    print_str("  distinct bytes:  ");
+    print_i32(e.distinct);
+    println(" / 256");
+    print_str("  printable ASCII: ");
+    print_i32(e.printable);
+    print_str(" (");
+    print_pct_tenths(e.printable, len);
+    println(")");
+    print_str("  zero bytes:      ");
+    print_i32(e.zeros);
+    print_str(" (");
+    print_pct_tenths(e.zeros, len);
+    println(")");
+    print_str("  high bytes >=80: ");
+    print_i32(e.high_bytes);
+    print_str(" (");
+    print_pct_tenths(e.high_bytes, len);
+    println(")");
+    print_str("  entropy (int):   ");
+    print_millibits(e.millibits);
+    print_str(" bits/byte [");
+    print_entropy_bucket(e.millibits);
+    println("]");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 / ELF32 Inspector
+// ---------------------------------------------------------------------------
+
+fn print_elf_osabi(v: i32) -> i32 {
+    if v == 0 { print_str("SYSV"); }
+    else if v == 1 { print_str("HP-UX"); }
+    else if v == 2 { print_str("NetBSD"); }
+    else if v == 3 { print_str("Linux"); }
+    else if v == 6 { print_str("Solaris"); }
+    else if v == 9 { print_str("FreeBSD"); }
+    else if v == 12 { print_str("OpenBSD"); }
+    else { print_str("other"); }
+    print_str(" (");
+    print_i32(v);
+    print_str(")");
+    return 0;
+}
+
+fn print_elf_type(v: i32) -> i32 {
+    if v == 0 { print_str("ET_NONE"); }
+    else if v == 1 { print_str("ET_REL"); }
+    else if v == 2 { print_str("ET_EXEC"); }
+    else if v == 3 { print_str("ET_DYN"); }
+    else if v == 4 { print_str("ET_CORE"); }
+    else { print_str("unknown"); }
+    print_str(" (");
+    put_hex_u16(v);
+    print_str(")");
+    return 0;
+}
+
+fn print_elf_machine(v: i32) -> i32 {
+    if v == 0 { print_str("NONE"); }
+    else if v == 3 { print_str("x86"); }
+    else if v == 8 { print_str("MIPS"); }
+    else if v == 20 { print_str("PowerPC"); }
+    else if v == 21 { print_str("PowerPC64"); }
+    else if v == 22 { print_str("S390"); }
+    else if v == 40 { print_str("ARM"); }
+    else if v == 62 { print_str("x86-64"); }
+    else if v == 183 { print_str("AArch64"); }
+    else if v == 243 { print_str("RISC-V"); }
+    else if v == 247 { print_str("BPF"); }
+    else { print_str("unknown"); }
+    print_str(" (");
+    put_hex_u16(v);
+    print_str(")");
+    return 0;
+}
+
+fn print_elf_sh_type(t: i32) -> i32 {
+    if t == 0 { print_str("NULL"); }
+    else if t == 1 { print_str("PROGBITS"); }
+    else if t == 2 { print_str("SYMTAB"); }
+    else if t == 3 { print_str("STRTAB"); }
+    else if t == 4 { print_str("RELA"); }
+    else if t == 5 { print_str("HASH"); }
+    else if t == 6 { print_str("DYNAMIC"); }
+    else if t == 7 { print_str("NOTE"); }
+    else if t == 8 { print_str("NOBITS"); }
+    else if t == 9 { print_str("REL"); }
+    else if t == 11 { print_str("DYNSYM"); }
+    else if t == 14 { print_str("INIT_ARRAY"); }
+    else if t == 15 { print_str("FINI_ARRAY"); }
+    else if t == 16 { print_str("PREINIT_ARR"); }
+    else if t == 17 { print_str("GROUP"); }
+    else if t == 18 { print_str("SYMTAB_SHNDX"); }
+    else if t == 1879048182 { print_str("GNU_HASH"); }
+    else if t == 1879048189 { print_str("GNU_VERDEF"); }
+    else if t == 1879048190 { print_str("GNU_VERNEED"); }
+    else if t == 1879048191 { print_str("GNU_VERSYM"); }
+    else { put_hex_i32(t); }
+    return 0;
+}
+
+fn print_elf_flags(lo: i32) -> i32 {
+    if (lo % 2) == 1 { putchar(87); } // W
+    if ((lo / 2) % 2) == 1 { putchar(65); } // A
+    if ((lo / 4) % 2) == 1 { putchar(88); } // X
+    if ((lo / 16) % 2) == 1 { putchar(77); } // M
+    if ((lo / 32) % 2) == 1 { putchar(83); } // S
+    if ((lo / 64) % 2) == 1 { putchar(73); } // I
+    if ((lo / 128) % 2) == 1 { putchar(76); } // L
+    if ((lo / 1024) % 2) == 1 { putchar(84); } // T
+    if ((lo / 2048) % 2) == 1 { putchar(67); } // C
+    return 0;
+}
+
+fn inspect_elf64_symtab(b: Buf, len: i32, sec_off: i32, sec_size: i32, entsize: i32, is_be: i32, label: str) -> i32 {
+    print_str("  ");
+    print_str(label);
+    print_str(": ");
+    if entsize < 24 {
+        println("invalid entsize (< 24)");
+        return 0;
+    }
+    if sec_off < 0 || sec_size < 0 || sec_off > len || sec_size > len - sec_off {
+        println("truncated (exceeds file size)");
+        return 0;
+    }
+    let total: i32 = sec_size / entsize;
+    let mut local_cnt: i32 = 0;
+    let mut global_cnt: i32 = 0;
+    let mut weak_cnt: i32 = 0;
+    let mut other_cnt: i32 = 0;
+    let mut undef_cnt: i32 = 0;
+    let mut i: i32 = 0;
+    while i < total {
+        let eo: i32 = sec_off + i * entsize;
+        let st_info: i32 = read_u8(b, len, eo + 4);
+        let st_shndx: i32 = read_u16_e(b, len, eo + 6, is_be);
+        if st_info < 0 || st_shndx < 0 {
+            break;
+        }
+        let bind: i32 = st_info / 16;
+        if bind == 0 { local_cnt = local_cnt + 1; }
+        else if bind == 1 { global_cnt = global_cnt + 1; }
+        else if bind == 2 { weak_cnt = weak_cnt + 1; }
+        else { other_cnt = other_cnt + 1; }
+        if i > 0 && st_shndx == 0 {
+            undef_cnt = undef_cnt + 1;
+        }
+        i = i + 1;
+    }
+    print_str("total=");
+    print_i32(total);
+    print_str(" local=");
+    print_i32(local_cnt);
+    print_str(" global=");
+    print_i32(global_cnt);
+    print_str(" weak=");
+    print_i32(weak_cnt);
+    if other_cnt > 0 {
+        print_str(" other=");
+        print_i32(other_cnt);
+    }
+    print_str(" undef/imports=");
+    print_i32_nl(undef_cnt);
+    return 0;
+}
+
+fn inspect_elf(b: Buf, len: i32) -> i32 {
+    println("Format: ELF");
+    if len < 16 {
+        println("ERROR: truncated ELF identification header (< 16 bytes)");
+        return 1;
+    }
+    let eclass: i32 = read_u8(b, len, 4);
+    let edata: i32 = read_u8(b, len, 5);
+    let ever: i32 = read_u8(b, len, 6);
+    let eosabi: i32 = read_u8(b, len, 7);
+
+    print_str("  class:     ");
+    if eclass == 1 { println("ELF32"); }
+    else if eclass == 2 { println("ELF64"); }
+    else {
+        print_str("invalid (");
+        print_i32(eclass);
+        println(")");
+        return 1;
+    }
+
+    let mut is_be: i32 = 0;
+    print_str("  endian:    ");
+    if edata == 1 { println("little-endian"); }
+    else if edata == 2 {
+        println("big-endian");
+        is_be = 1;
+    } else {
+        print_str("invalid (");
+        print_i32(edata);
+        println(")");
+        return 1;
+    }
+
+    print_str("  ident ver: ");
+    print_i32_nl(ever);
+    print_str("  OS/ABI:    ");
+    print_elf_osabi(eosabi);
+    nl();
+
+    if eclass == 1 {
+        if len < 52 {
+            println("ERROR: truncated ELF32 header (< 52 bytes)");
+            return 1;
+        }
+        let etype: i32 = read_u16_e(b, len, 16, is_be);
+        let emach: i32 = read_u16_e(b, len, 18, is_be);
+        let eentry: U32 = read_u32_e(b, len, 24, is_be);
+        let ephoff: U32 = read_u32_e(b, len, 28, is_be);
+        let eshoff: U32 = read_u32_e(b, len, 32, is_be);
+        let ephnum: i32 = read_u16_e(b, len, 44, is_be);
+        let eshnum: i32 = read_u16_e(b, len, 48, is_be);
+        print_str("  e_type:    "); print_elf_type(etype); nl();
+        print_str("  e_machine: "); print_elf_machine(emach); nl();
+        print_str("  e_entry:   "); put_hex_u32(&eentry); nl();
+        print_str("  e_phoff:   "); put_hex_u32(&ephoff); print_str(" (count="); print_i32(ephnum); println(")");
+        print_str("  e_shoff:   "); put_hex_u32(&eshoff); print_str(" (count="); print_i32(eshnum); println(")");
+        println("  note: full section/symbol inspection is ELF64-only");
+        return 0;
+    }
+
+    if len < 64 {
+        println("ERROR: truncated ELF64 header (< 64 bytes)");
+        return 1;
+    }
+
+    let etype: i32 = read_u16_e(b, len, 16, is_be);
+    let emach: i32 = read_u16_e(b, len, 18, is_be);
+    let eentry: U64 = read_u64_e(b, len, 24, is_be);
+    let ephoff_u: U64 = read_u64_e(b, len, 32, is_be);
+    let eshoff_u: U64 = read_u64_e(b, len, 40, is_be);
+    let ephentsize: i32 = read_u16_e(b, len, 54, is_be);
+    let ephnum: i32 = read_u16_e(b, len, 56, is_be);
+    let eshentsize: i32 = read_u16_e(b, len, 58, is_be);
+    let mut eshnum: i32 = read_u16_e(b, len, 60, is_be);
+    let mut eshstrndx: i32 = read_u16_e(b, len, 62, is_be);
+
+    print_str("  e_type:    "); print_elf_type(etype); nl();
+    print_str("  e_machine: "); print_elf_machine(emach); nl();
+    print_str("  e_entry:   "); put_hex_u64_compact(&eentry); nl();
+    print_str("  e_phoff:   "); put_hex_u64_compact(&ephoff_u);
+    print_str(" (phentsize="); print_i32(ephentsize);
+    print_str(", phnum="); print_i32(ephnum); println(")");
+    print_str("  e_shoff:   "); put_hex_u64_compact(&eshoff_u);
+    print_str(" (shentsize="); print_i32(eshentsize);
+    print_str(", shnum="); print_i32(eshnum);
+    print_str(", shstrndx="); print_i32(eshstrndx); println(")");
+
+    let mut truncated: i32 = 0;
+
+    // Validate program header table bounds.
+    let ephoff: i32 = u64_to_i32(&ephoff_u);
+    if ephnum > 0 {
+        if ephoff < 0 || ephentsize < 56 || ephoff > len || ephnum > (len - ephoff) / ephentsize {
+            println("  [ALERT: TRUNCATED] program header table exceeds file bounds");
+            truncated = 1;
+        }
+    }
+
+    let eshoff: i32 = u64_to_i32(&eshoff_u);
+    if u64_is_zero(&eshoff_u) == 1 {
+        println("  (no section headers)");
+        return 0;
+    }
+    if eshoff < 0 || eshentsize < 64 || eshoff > len || eshentsize > len - eshoff {
+        println("  [ALERT: TRUNCATED] section header table offset/entsize out of bounds");
+        return 1;
+    }
+
+    // Handle ELF extended numbering if e_shnum == 0.
+    if eshnum == 0 {
+        let sh0_size: U64 = read_u64_e(b, len, eshoff + 32, is_be);
+        let sh0_sz_i: i32 = u64_to_i32(&sh0_size);
+        if sh0_sz_i > 0 {
+            eshnum = sh0_sz_i;
+        }
+    }
+    // Handle extended shstrndx (SHN_XINDEX = 0xffff).
+    if eshstrndx == 65535 {
+        let sh0_link: U32 = read_u32_e(b, len, eshoff + 40, is_be);
+        let sh0_lnk_i: i32 = u32_to_i32(&sh0_link);
+        if sh0_lnk_i >= 0 {
+            eshstrndx = sh0_lnk_i;
+        }
+    }
+
+    let max_fit_sh: i32 = (len - eshoff) / eshentsize;
+    let mut sh_count: i32 = eshnum;
+    if sh_count > max_fit_sh {
+        println("  [ALERT: TRUNCATED] section header table extends beyond EOF");
+        truncated = 1;
+        sh_count = max_fit_sh;
+    }
+    // Guard against absurdly large corrupt sh_count.
+    if sh_count > 4096 {
+        println("  [ALERT: TRUNCATED] capping section display at 4096 entries");
+        truncated = 1;
+        sh_count = 4096;
+    }
+
+    // Locate .shstrtab safely.
+    let mut shstr_off: i32 = -1;
+    let mut shstr_end: i32 = -1;
+    if eshstrndx >= 0 && eshstrndx < sh_count {
+        let so: i32 = eshoff + eshstrndx * eshentsize;
+        let off_u: U64 = read_u64_e(b, len, so + 24, is_be);
+        let sz_u: U64 = read_u64_e(b, len, so + 32, is_be);
+        let o_i: i32 = u64_to_i32(&off_u);
+        let s_i: i32 = u64_to_i32(&sz_u);
+        if o_i >= 0 && s_i >= 0 && o_i <= len && s_i <= len - o_i {
+            shstr_off = o_i;
+            shstr_end = o_i + s_i;
+        }
+    }
+
+    nl();
+    println("=== ELF64 Sections ===");
+    let mut wx_count: i32 = 0;
+    let mut hi_ent_count: i32 = 0;
+    let mut i: i32 = 0;
+    while i < sh_count {
+        let so: i32 = eshoff + i * eshentsize;
+        let name_off_u: U32 = read_u32_e(b, len, so + 0, is_be);
+        let sh_type_u: U32 = read_u32_e(b, len, so + 4, is_be);
+        let sh_flags_u: U64 = read_u64_e(b, len, so + 8, is_be);
+        let sh_off_u: U64 = read_u64_e(b, len, so + 24, is_be);
+        let sh_sz_u: U64 = read_u64_e(b, len, so + 32, is_be);
+        let name_off: i32 = u32_to_i32(&name_off_u);
+        let sh_type: i32 = u32_to_i32(&sh_type_u);
+        let sh_off: i32 = u64_to_i32(&sh_off_u);
+        let sh_sz: i32 = u64_to_i32(&sh_sz_u);
+
+        print_str("  [");
+        if i < 10 { putchar(32); }
+        print_i32(i);
+        print_str("] ");
+        if shstr_off >= 0 && name_off >= 0 && name_off < shstr_end - shstr_off {
+            print_buf_cstr(b, shstr_off + name_off, shstr_end, 48);
+        } else if i == 0 {
+            print_str("<null>");
+        } else {
+            print_str("<name-oob>");
+        }
+        print_str(" type=");
+        print_elf_sh_type(sh_type);
+        print_str(" off=");
+        put_hex_u64_compact(&sh_off_u);
+        print_str(" size=");
+        put_hex_u64_compact(&sh_sz_u);
+        print_str(" (");
+        if sh_sz >= 0 { print_i32(sh_sz); } else { print_str(">2G"); }
+        print_str(") flags=");
+        print_elf_flags(sh_flags_u.w0);
+
+        let is_w: i32 = sh_flags_u.w0 % 2;
+        let is_x: i32 = (sh_flags_u.w0 / 4) % 2;
+        if is_w == 1 && is_x == 1 {
+            print_str(" [ALERT: W+X]");
+            wx_count = wx_count + 1;
+        }
+        if sh_type != 8 && sh_type != 0 {
+            if sh_off < 0 || sh_sz < 0 || sh_off > len || sh_sz > len - sh_off {
+                print_str(" [TRUNCATED]");
+                truncated = 1;
+            } else if sh_sz >= 64 {
+                let se: EntropyInfo = compute_entropy_range(b, len, sh_off, sh_sz);
+                if se.millibits >= 7000 {
+                    print_str(" [HIGH-ENTROPY ");
+                    print_millibits(se.millibits);
+                    print_str("]");
+                    hi_ent_count = hi_ent_count + 1;
+                }
+            }
+        }
+        nl();
+        i = i + 1;
+    }
+
+    // Second pass: summarize .symtab (type 2) and .dynsym (type 11).
+    let mut found_sym: i32 = 0;
+    i = 0;
+    while i < sh_count {
+        let so: i32 = eshoff + i * eshentsize;
+        let sh_type_s: U32 = read_u32_e(b, len, so + 4, is_be);
+        let sh_type: i32 = u32_to_i32(&sh_type_s);
+        if sh_type == 2 || sh_type == 11 {
+            if found_sym == 0 {
+                nl();
+                println("=== ELF64 Symbol Tables ===");
+                found_sym = 1;
+            }
+            let sh_off_s: U64 = read_u64_e(b, len, so + 24, is_be);
+            let sh_sz_s: U64 = read_u64_e(b, len, so + 32, is_be);
+            let entsz_s: U64 = read_u64_e(b, len, so + 56, is_be);
+            let sh_off: i32 = u64_to_i32(&sh_off_s);
+            let sh_sz: i32 = u64_to_i32(&sh_sz_s);
+            let entsz: i32 = u64_to_i32(&entsz_s);
+            if sh_type == 2 {
+                inspect_elf64_symtab(b, len, sh_off, sh_sz, entsz, is_be, ".symtab");
+            } else {
+                inspect_elf64_symtab(b, len, sh_off, sh_sz, entsz, is_be, ".dynsym");
+            }
+        }
+        i = i + 1;
+    }
+
+    nl();
+    print_str("ELF64 anomalies: W+X=");
+    print_i32(wx_count);
+    print_str(", high-entropy=");
+    print_i32(hi_ent_count);
+    print_str(", truncated=");
+    print_i32_nl(truncated);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// PE32+ / PE32 / COFF Inspector
+// ---------------------------------------------------------------------------
+
+fn print_pe_machine(m: i32) -> i32 {
+    if m == 0 { print_str("UNKNOWN"); }
+    else if m == 332 { print_str("x86/I386"); }
+    else if m == 448 { print_str("ARM"); }
+    else if m == 452 { print_str("ARMNT"); }
+    else if m == 512 { print_str("IA64"); }
+    else if m == 34404 { print_str("x86-64/AMD64"); }
+    else if m == 43620 { print_str("ARM64/AArch64"); }
+    else { print_str("other"); }
+    print_str(" (");
+    put_hex_u16(m);
+    print_str(")");
+    return 0;
+}
+
+fn print_pe_sec_chars(lo: i32, hi: i32) -> i32 {
+    // IMAGE_SCN_MEM_READ=0x40000000 (hi bit 14), WRITE=0x80000000 (hi bit 15), EXECUTE=0x20000000 (hi bit 13)
+    if ((hi / 16384) % 2) == 1 { putchar(82); } // R
+    if ((hi / 32768) % 2) == 1 { putchar(87); } // W
+    if ((hi / 8192) % 2) == 1 { putchar(88); }  // X
+    if ((lo / 32) % 2) == 1 { print_str(" CODE"); }
+    if ((lo / 64) % 2) == 1 { print_str(" IDATA"); }
+    if ((lo / 128) % 2) == 1 { print_str(" UDATA"); }
+    return 0;
+}
+
+fn inspect_pe(b: Buf, len: i32) -> i32 {
+    if len < 64 {
+        println("Format: DOS MZ (truncated, < 64 bytes)");
+        return 1;
+    }
+    let lfanew_u: U32 = read_u32_le(b, len, 60);
+    let pe_off: i32 = u32_to_i32(&lfanew_u);
+    if pe_off < 0 || pe_off > len || 4 > len - pe_off {
+        println("Format: DOS MZ (e_lfanew out of bounds - not a valid PE)");
+        return 1;
+    }
+    let p0: i32 = read_u8(b, len, pe_off);
+    let p1: i32 = read_u8(b, len, pe_off + 1);
+    let p2: i32 = read_u8(b, len, pe_off + 2);
+    let p3: i32 = read_u8(b, len, pe_off + 3);
+    if p0 != 80 || p1 != 69 || p2 != 0 || p3 != 0 {
+        println("Format: DOS MZ (missing PE\\0\\0 signature)");
+        return 1;
+    }
+    if 24 > len - pe_off {
+        println("Format: PE (truncated COFF file header)");
+        return 1;
+    }
+
+    let coff_off: i32 = pe_off + 4;
+    let machine: i32 = read_u16_le(b, len, coff_off + 0);
+    let n_sec: i32 = read_u16_le(b, len, coff_off + 2);
+    let timestamp: U32 = read_u32_le(b, len, coff_off + 4);
+    let sym_ptr: U32 = read_u32_le(b, len, coff_off + 8);
+    let sym_cnt: U32 = read_u32_le(b, len, coff_off + 12);
+    let opt_sz: i32 = read_u16_le(b, len, coff_off + 16);
+    let chars: i32 = read_u16_le(b, len, coff_off + 18);
+
+    println("Format: PE/COFF");
+    print_str("  e_lfanew:        "); put_hex_i32(pe_off); nl();
+    print_str("  machine:         "); print_pe_machine(machine); nl();
+    print_str("  sections:        "); print_i32_nl(n_sec);
+    print_str("  timestamp:       "); put_hex_u32(&timestamp); nl();
+    print_str("  coff sym ptr:    "); put_hex_u32(&sym_ptr);
+    print_str(" (count="); print_i32(u32_to_i32(&sym_cnt)); println(")");
+    print_str("  opt hdr size:    "); print_i32_nl(opt_sz);
+    print_str("  characteristics: "); put_hex_u16(chars); nl();
+
+    let mut truncated: i32 = 0;
+    let opt_off: i32 = coff_off + 20;
+    if opt_sz > 0 {
+        if opt_off > len || opt_sz > len - opt_off {
+            println("  [ALERT: TRUNCATED] optional header exceeds file bounds");
+            truncated = 1;
+        } else if opt_sz >= 2 {
+            let magic: i32 = read_u16_le(b, len, opt_off);
+            print_str("  opt magic:       ");
+            if magic == 523 {
+                println("PE32+ (0x020b)");
+            } else if magic == 267 {
+                println("PE32 (0x010b)");
+            } else if magic == 263 {
+                println("ROM (0x0107)");
+            } else {
+                put_hex_u16(magic);
+                nl();
+            }
+            if opt_sz >= 20 {
+                let entry_rva: U32 = read_u32_le(b, len, opt_off + 16);
+                print_str("  entry RVA:       ");
+                put_hex_u32(&entry_rva);
+                nl();
+            }
+            if magic == 523 && opt_sz >= 32 {
+                let img_base: U64 = read_u64_le(b, len, opt_off + 24);
+                print_str("  image base:      ");
+                put_hex_u64(&img_base);
+                nl();
+            } else if magic == 267 && opt_sz >= 32 {
+                let img_base32: U32 = read_u32_le(b, len, opt_off + 28);
+                print_str("  image base:      ");
+                put_hex_u32(&img_base32);
+                nl();
+            }
+            if opt_sz >= 72 {
+                let subsys: i32 = read_u16_le(b, len, opt_off + 68);
+                let dll_ch: i32 = read_u16_le(b, len, opt_off + 70);
+                print_str("  subsystem:       "); print_i32_nl(subsys);
+                print_str("  dll chars:       "); put_hex_u16(dll_ch);
+                if ((dll_ch / 64) % 2) == 1 { print_str(" ASLR"); }
+                if ((dll_ch / 256) % 2) == 1 { print_str(" NX"); }
+                if ((dll_ch / 16384) % 2) == 1 { print_str(" CFG"); }
+                nl();
+            }
+        }
+    }
+
+    let sec_off: i32 = opt_off + opt_sz;
+    if opt_off > len || opt_sz > len - opt_off {
+        println("  [ALERT: TRUNCATED] cannot locate section table");
+        return 1;
+    }
+
+    let max_fit_sec: i32 = (len - sec_off) / 40;
+    let mut show_sec: i32 = n_sec;
+    if show_sec > max_fit_sec {
+        println("  [ALERT: TRUNCATED] section table extends beyond EOF");
+        truncated = 1;
+        show_sec = max_fit_sec;
+    }
+
+    nl();
+    println("=== PE Sections ===");
+    let mut wx_count: i32 = 0;
+    let mut hi_ent_count: i32 = 0;
+    let mut i: i32 = 0;
+    while i < show_sec {
+        let so: i32 = sec_off + i * 40;
+        let v_sz: U32 = read_u32_le(b, len, so + 8);
+        let v_addr: U32 = read_u32_le(b, len, so + 12);
+        let raw_sz_u: U32 = read_u32_le(b, len, so + 16);
+        let raw_off_u: U32 = read_u32_le(b, len, so + 20);
+        let s_ch: U32 = read_u32_le(b, len, so + 36);
+        let raw_sz: i32 = u32_to_i32(&raw_sz_u);
+        let raw_off: i32 = u32_to_i32(&raw_off_u);
+
+        print_str("  [");
+        if i < 10 { putchar(32); }
+        print_i32(i);
+        print_str("] ");
+        print_buf_cstr(b, so, so + 8, 8);
+        print_str(" vsize="); put_hex_u32(&v_sz);
+        print_str(" rva="); put_hex_u32(&v_addr);
+        print_str(" rsize="); put_hex_u32(&raw_sz_u);
+        print_str(" roff="); put_hex_u32(&raw_off_u);
+        print_str(" flags="); print_pe_sec_chars(s_ch.lo, s_ch.hi);
+
+        let is_w: i32 = (s_ch.hi / 32768) % 2;
+        let is_x: i32 = (s_ch.hi / 8192) % 2;
+        if is_w == 1 && is_x == 1 {
+            print_str(" [ALERT: W+X]");
+            wx_count = wx_count + 1;
+        }
+        if raw_sz > 0 {
+            if raw_off < 0 || raw_off > len || raw_sz > len - raw_off {
+                print_str(" [TRUNCATED]");
+                truncated = 1;
+            } else if raw_sz >= 64 {
+                let se: EntropyInfo = compute_entropy_range(b, len, raw_off, raw_sz);
+                if se.millibits >= 7000 {
+                    print_str(" [HIGH-ENTROPY ");
+                    print_millibits(se.millibits);
+                    print_str("]");
+                    hi_ent_count = hi_ent_count + 1;
+                }
+            }
+        }
+        nl();
+        i = i + 1;
+    }
+
+    nl();
+    print_str("PE anomalies: W+X=");
+    print_i32(wx_count);
+    print_str(", high-entropy=");
+    print_i32(hi_ent_count);
+    print_str(", truncated=");
+    print_i32_nl(truncated);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point
+// ---------------------------------------------------------------------------
+
+fn main() -> i32 {
+    if arg_count() < 2 {
+        eprint_str("usage: elf_pe <file>\n");
+        return 1;
+    }
+    let path: str = arg_get(1);
+    let max_bytes: i32 = 16777216;
+    let b: Buf = buf_from_file(path, max_bytes);
+    let len: i32 = buf_len(b);
+    if len < 0 {
+        eprint_str("error: failed to read file (code ");
+        if len == -1 { eprint_str("-1: not found or invalid path"); }
+        else if len == -2 { eprint_str("-2: exceeds 16 MB limit"); }
+        else if len == -4 { eprint_str("-4: out of memory or buffer slots"); }
+        else { eprint_str("I/O failure"); }
+        eprint_str(")\n");
+        return 2;
+    }
+
+    print_str("File: ");
+    println(path);
+    print_str("Size: ");
+    print_i32(len);
+    println(" bytes");
+
+    let mut rc: i32 = 0;
+    if len >= 4
+        && buf_get(b, 0) == 127
+        && buf_get(b, 1) == 69
+        && buf_get(b, 2) == 76
+        && buf_get(b, 3) == 70
+    {
+        rc = inspect_elf(b, len);
+    } else if len >= 2
+        && buf_get(b, 0) == 77
+        && buf_get(b, 1) == 90
+    {
+        rc = inspect_pe(b, len);
+    } else {
+        println("Format: Raw / Unknown");
+        if len > 0 {
+            print_str("  first bytes: ");
+            let mut k: i32 = 0;
+            while k < 16 && k < len {
+                put_hex_byte(buf_get(b, k));
+                putchar(32);
+                k = k + 1;
+            }
+            nl();
+        }
+    }
+
+    nl();
+    print_byte_distribution(b, len);
+    buf_free(b);
+    return rc;
+}

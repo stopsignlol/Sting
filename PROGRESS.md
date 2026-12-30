@@ -1,49 +1,36 @@
-# Progress
+# Sting release verification
 
-Date: 2026-12-21. Host: Windows 10, rustc 1.98.1, MSVC 14.44.35207.
+## 1.0.0 | December 30, 2026
 
-## Passed
+The Linux seed and its 15 standard modules are installed on sting-node. The promoted binary is 3,478,264 bytes (3.32 MiB), SHA-256 `bff74cff7a4025885037c522eefcb419de2c2d55475506e6234611a8d7fec3ab`. It passed live import, wire round-trip and WebSocket smoke checks. The prior M104 binary is preserved as `sting.m104.bak` (10,042,016 bytes).
 
-- **M0–M31.** Unchanged; independently verified (m31: 251 tests).
-- **This slice.** Cranelift now lowers `http_post` and `http_post_byte` with
-  the same status, body, Content-Length, and error behavior as C. Tests use
-  127.0.0.1 only. C remains the default. Extra headers, TLS, HTTP/2, traits,
-  methods, and `spawn` are still rejected. No silent C fallback of the Sting
-  program. The backend is still incomplete.
+| Milestone | Linux verification |
+| --- | --- |
+| Default features removed | 659 default tests and 718 with Cranelift |
+| Boolean comparisons, formatter protection and dynamic buffers | 661 default tests |
+| Loops, aliases, interpolation, literal matching and standard imports | 663 default tests |
+| Self-host sync | 663 default tests, 53 native targets plus eight fixtures |
+| Final 1.0.0 build | 663 default tests and 722 with Cranelift across 111 results each, no failures or Rust warnings |
 
-## Commands
+The original lexer tags remain unchanged. Both final configurations passed 20/20 M39 cases. Cargo's default dependency tree contains only `sting v1.0.0`. Stage 1 was 452,072 bytes and Stage 2 was 486,520 bytes. Stage 2 and Stage 3 produced identical C at 2,555,989 bytes and 91,381 lines. The corpus includes all 15 standard tests, 19 examples, the package tool, six binary inspection targets, six math targets and six browser targets.
 
-```
+## Reproduce
+
+From the project root on Linux with GCC, Rust, Python and OpenSSL 3 development files installed, run
+
+```sh
+export PATH=$HOME/.cargo/bin:$PATH CARGO_BUILD_JOBS=1
 cd compiler
-$env:CARGO_BUILD_JOBS = "1"
-cargo test --jobs 1
+cargo tree --locked
+cargo build --release --locked
+STING_TEST_TLS=1 cargo test --no-fail-fast -- --quiet
+STING_TEST_TLS=1 cargo test --features cranelift --no-fail-fast -- --quiet
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 STING_TEST_TLS=1 STING_REVIEW_SANITIZERS=address,undefined cargo test --test m101_review --test m102_http --test m108_tuples_conv_udp -- --quiet
+cd ..
+bash compiler/tests/review_selfhost.sh --corpus
+bash compiler/tests/v1-runtime.sh compiler/target/release/sting
 ```
 
-Result: **70** lib, **6** M2, **6** M3, **10** M4, **7** M5, **6** M6, **5** M7,
-**7** M8, **8** M9, **4** M11, **18** M12, **10** M13, **7** M14, **5** M15,
-**7** M16, **5** M17, **5** M18, **5** M19, **6** M20, **4** M21, **6** M22,
-**5** M23, **7** M24, **6** M25, **5** M26, **4** M27, **4** M28, **3** M29,
-**5** M30, **5** M31, **5** M32.
-Total **256**, all passed.
+The optional backend ran in a separate target directory. The focused Rust test runs passed 13, 3 and 4 tests respectively. Runtime scripts compile C with `gcc -std=c11 -O2 -Wall -Wextra -Werror`. The concurrent fixture uses 300 buffer handles per worker, checks retained content and rejects stale handles after release. The showcase ran under ASan, UBSan and leak detection. Both concurrent programs passed those checks and TSan. See the [release notes](docs/RELEASE_V1.md) for the TSan startup issue.
 
-| Program | Backend | Exit |
-|---|---|---|
-| `examples/return_42.sting` | cranelift | **42** |
-| local `http_post` 201 | C | **201** |
-| local `http_post` 201 | cranelift | **201** |
-| local `http_post_byte` body `"K"` | cranelift | **75** |
-| `examples/trait_answer.sting` | cranelift | **1** (compile error, no exe) |
-
-Local server observed on both backends: `POST /submit HTTP/1.1`,
-`Content-Length: 4`, body `wxyz`.
-
-Cranelift pin: **0.138.2**. HTTP tests bind 127.0.0.1 only.
-
-## Not done
-
-Cranelift for traits, methods, extra headers, TLS, HTTP/2, spawn, other
-`extern "C"`, nested/non-`i32` struct fields, struct params/returns, match
-result other than `i32`. Closures, spawn of functions with arguments, a typed
-`JoinHandle`, work stealing, D4 automatic parallelism, nested / literal
-patterns, tuple types as a language type, NLL, a complete backend swap.
-D3 and D6 are open.
+The [fresh benchmark](bench/suite/RESULTS_V1.md) used the installed compiler. Windows CI has been defined but has no verified run recorded here.

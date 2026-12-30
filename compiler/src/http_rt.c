@@ -1,15 +1,32 @@
 /* Cranelift HTTP GET runtime. Same logic as the C backend helpers.
    Linked with Cranelift objects; the Sting program is not compiled as C. */
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+typedef int SOCKET;
+typedef int WSADATA;
+#define INVALID_SOCKET (-1)
+#define closesocket close
+#define MAKEWORD(a, b) 0
+#define WSAStartup(v, p) 0
+#define WSACleanup() ((void)0)
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#pragma comment(lib, "ws2_32.lib")
 
 static SOCKET sting_tcp_connect(char const *host, int32_t port) {
     WSADATA wsa;
@@ -456,4 +473,39 @@ int32_t http_post_byte(
         exit(1);
     }
     return (int32_t)(unsigned char)body[index];
+}
+
+int32_t http_get_header(
+    char const *host,
+    int32_t port,
+    char const *path,
+    char const *name,
+    char const *value
+) {
+    char resp[2048];
+    int status;
+    char *body;
+    int body_len;
+    sting_http_exchange(host, port, path, "GET", NULL, name, value, resp, (int)sizeof(resp), &status, &body, &body_len);
+    (void)body;
+    (void)body_len;
+    return (int32_t)status;
+}
+
+int32_t http_post_header(
+    char const *host,
+    int32_t port,
+    char const *path,
+    char const *body,
+    char const *name,
+    char const *value
+) {
+    char resp[2048];
+    int status;
+    char *resp_body;
+    int body_len;
+    sting_http_exchange(host, port, path, "POST", body, name, value, resp, (int)sizeof(resp), &status, &resp_body, &body_len);
+    (void)resp_body;
+    (void)body_len;
+    return (int32_t)status;
 }

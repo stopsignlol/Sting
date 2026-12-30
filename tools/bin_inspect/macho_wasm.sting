@@ -1,0 +1,779 @@
+// tools/bin_inspect/macho_wasm.sting
+// Pure-Sting offline Mach-O 64-bit LE header/load-command validator and
+// WebAssembly (.wasm) binary header + LEB128 section validator.
+// Strictly read-only and offline: zero sockets, execution, fuzzing, or scans.
+// Pure M80/M81 baseline (no M83 builtins required). Pure ASCII source.
+//
+// Mach-O 64-bit LE error codes (`Result<MachoReport, i32>`):
+//   1  = ERR_MACHO_TRUNC           (buffer invalid or shorter than 32 bytes)
+//   2  = ERR_MACHO_BAD_MAGIC       (unknown magic)
+//   3  = ERR_MACHO_BIG_ENDIAN      (MH_CIGAM_64 0xCFFAEDFE not supported)
+//   4  = ERR_MACHO_32BIT           (MH_MAGIC / MH_CIGAM 32-bit not supported)
+//   5  = ERR_MACHO_FAT             (FAT_MAGIC / FAT_CIGAM universal binary)
+//   6  = ERR_MACHO_BAD_CPU         (unsupported 64-bit cputype)
+//   7  = ERR_MACHO_BAD_FILETYPE    (filetype outside 1..=12)
+//   8  = ERR_MACHO_BAD_RESERVED    (header reserved field is non-zero)
+//   9  = ERR_MACHO_CMDS_OOB        (32 + sizeofcmds overflows or exceeds len)
+//   10 = ERR_MACHO_CMD_COUNT       (ncmds * 8 exceeds sizeofcmds)
+//   11 = ERR_MACHO_CMD_BOUNDS      (cmdsize < 8, > remaining, or overflows)
+//   12 = ERR_MACHO_CMD_ALIGN       (cmdsize not a multiple of 8)
+//   13 = ERR_MACHO_CMDS_TRAILING   (unconsumed bytes remain in sizeofcmds)
+//   14 = ERR_MACHO_SEG_INVALID     (bad LC_SEGMENT_64 size, nsects, or ranges)
+//   15 = ERR_MACHO_SECT_INVALID    (section_64 offset/size overflows or OOB)
+//   16 = ERR_MACHO_SYMTAB_INVALID  (bad LC_SYMTAB size or OOB table/strtab)
+//   17 = ERR_MACHO_MAIN_INVALID    (bad LC_MAIN size or entryoff >= len)
+//   18 = ERR_MACHO_DYLIB_INVALID   (bad LC_LOAD_DYLIB/LC_ID_DYLIB name span)
+//   19 = ERR_MACHO_AUX_INVALID     (bad LC_UUID or LC_CODE_SIGNATURE bounds)
+//
+// WebAssembly (.wasm) error codes (`Result<_, i32>`):
+//   101 = ERR_WASM_TRUNC           (buffer invalid or shorter than 8 bytes)
+//   102 = ERR_WASM_BAD_MAGIC       (magic != \0asm)
+//   103 = ERR_WASM_BAD_VERSION     (version != 1)
+//   104 = ERR_WASM_LEB_TRUNC       (LEB128 ended with continuation bit set)
+//   105 = ERR_WASM_LEB_OVERFLOW    (LEB128 exceeded width or set high bits)
+//   106 = ERR_WASM_BAD_SEC_ID      (section id > 12)
+//   107 = ERR_WASM_SEC_TRUNC       (section size overflows or exceeds EOF)
+//   108 = ERR_WASM_SEC_ORDER       (duplicate or out-of-order section)
+//   109 = ERR_WASM_CUSTOM_INVALID  (custom section name overflows section)
+//   110 = ERR_WASM_TYPE_INVALID    (malformed Type section)
+//   111 = ERR_WASM_FUNC_INVALID    (malformed Function section or bad type idx)
+//   112 = ERR_WASM_MEM_INVALID     (malformed Memory section or max < min)
+//   113 = ERR_WASM_EXPORT_INVALID  (malformed Export section)
+//   114 = ERR_WASM_CODE_INVALID    (malformed Code section or func mismatch)
+//   115 = ERR_WASM_DATACOUNT_BAD   (malformed DataCount section)
+
+pub copy struct MachoReport {
+    cputype: u32,
+    cpusubtype: u32,
+    filetype: u32,
+    ncmds: u32,
+    sizeofcmds: u32,
+    flags: u32,
+    seg_count: i32,
+    sect_count: i32,
+    wx_init_segs: i32,
+    wx_max_segs: i32,
+    dylib_count: i32,
+    nsyms: u32,
+    has_main: i32,
+    entryoff: u64,
+    has_symtab: i32,
+    has_uuid: i32,
+    has_codesig: i32,
+}
+
+pub copy struct LebU32 {
+    value: u32,
+    next_pos: i32,
+    overlong: i32,
+}
+
+pub copy struct LebU64 {
+    value: u64,
+    next_pos: i32,
+    overlong: i32,
+}
+
+pub copy struct WasmReport {
+    version: u32,
+    section_count: i32,
+    custom_count: i32,
+    type_count: u32,
+    func_count: u32,
+    mem_count: u32,
+    export_count: u32,
+    code_count: u32,
+    has_datacount: i32,
+    datacount_decl: u32,
+    non_canonical_lebs: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & Buf reader helpers (zero signed overflow / traps).
+// ---------------------------------------------------------------------------
+
+fn u64_max_val() -> u64 {
+    let half: u64 = (0xFFFFFFFF as u32) as u64;
+    (half << (32 as u64)) | half
+}
+
+fn u64_add_checked(a: u64, b: u64, err_code: i32) -> Result<u64, i32> {
+    let max_v: u64 = u64_max_val();
+    if b > max_v - a {
+        return Err(err_code);
+    }
+    Ok(a + b)
+}
+
+fn u64_mul_checked(a: u64, b: u64, err_code: i32) -> Result<u64, i32> {
+    if a == (0 as u64) || b == (0 as u64) {
+        return Ok(0 as u64);
+    }
+    let max_v: u64 = u64_max_val();
+    if a > max_v / b {
+        return Err(err_code);
+    }
+    Ok(a * b)
+}
+
+fn rd_u8(b: Buf, off: i32, limit: i32, err_code: i32) -> Result<i32, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || limit < 0 || limit > n {
+        return Err(err_code);
+    }
+    if off < 0 || off >= limit {
+        return Err(err_code);
+    }
+    let v: i32 = buf_get(b, off);
+    if v < 0 {
+        return Err(err_code);
+    }
+    Ok(v & 0xFF)
+}
+
+fn rd_u32_le(b: Buf, off: i32, limit: i32, err_code: i32) -> Result<u32, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || limit < 4 || limit > n {
+        return Err(err_code);
+    }
+    if off < 0 || off > limit - 4 {
+        return Err(err_code);
+    }
+    let v: i64 = buf_u32_le(b, off);
+    if v < (0 as i64) {
+        return Err(err_code);
+    }
+    Ok(v as u32)
+}
+
+fn rd_u64_le(b: Buf, off: i32, limit: i32, err_code: i32) -> Result<u64, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || limit < 8 || limit > n {
+        return Err(err_code);
+    }
+    if off < 0 || off > limit - 8 {
+        return Err(err_code);
+    }
+    let lo: u32 = rd_u32_le(b, off, limit, err_code)?;
+    let hi: u32 = rd_u32_le(b, off + 4, limit, err_code)?;
+    Ok(((hi as u64) << (32 as u64)) | (lo as u64))
+}
+
+fn check_span_u64(off: u64, size: u64, file_len: u64, err_code: i32) -> Result<(), i32> {
+    let end: u64 = u64_add_checked(off, size, err_code)?;
+    if end > file_len {
+        return Err(err_code);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Mach-O 64-bit LE validator
+// ---------------------------------------------------------------------------
+
+fn macho_is_supported_cpu(cputype: u32) -> i32 {
+    if cputype == (0x01000007 as u32) { return 1; } // CPU_TYPE_X86_64
+    if cputype == (0x0100000C as u32) { return 1; } // CPU_TYPE_ARM64
+    0
+}
+
+fn macho_sect_is_zerofill(sect_flags: u32) -> i32 {
+    let st: u32 = sect_flags & (0xFF as u32);
+    if st == (1 as u32) { return 1; }  // S_ZEROFILL
+    if st == (12 as u32) { return 1; } // S_GB_ZEROFILL
+    if st == (18 as u32) { return 1; } // S_THREAD_LOCAL_ZEROFILL
+    0
+}
+
+fn macho_check_cstr_in_cmd(b: Buf, cmd_pos: i32, cmd_end: i32, name_off: u32) -> Result<(), i32> {
+    let cmd_len: u32 = (cmd_end - cmd_pos) as u32;
+    if name_off < (24 as u32) || name_off >= cmd_len {
+        return Err(18);
+    }
+    let start: i32 = cmd_pos + (name_off as i32);
+    let mut i: i32 = start;
+    let mut found_nul: i32 = 0;
+    while i < cmd_end {
+        let ch: i32 = rd_u8(b, i, cmd_end, 18)?;
+        if ch == 0 {
+            found_nul = 1;
+            break;
+        }
+        i += 1;
+    }
+    if found_nul == 0 || i == start {
+        return Err(18);
+    }
+    Ok(())
+}
+
+pub fn parse_macho64_le(b: Buf) -> Result<MachoReport, i32> {
+    let file_len_i: i32 = buf_len(b);
+    if file_len_i < 32 {
+        return Err(1);
+    }
+    let file_len: u64 = file_len_i as u64;
+
+    let magic: u32 = rd_u32_le(b, 0, file_len_i, 1)?;
+    if magic == (0xCFFAEDFE as u32) {
+        return Err(3); // MH_CIGAM_64 (big-endian)
+    }
+    if magic == (0xFEEDFACE as u32) || magic == (0xCEFAEDFE as u32) {
+        return Err(4); // 32-bit Mach-O
+    }
+    if magic == (0xCAFEBABE as u32) || magic == (0xBEBAFECA as u32) {
+        return Err(5); // Universal / Fat Mach-O
+    }
+    if magic != (0xFEEDFACF as u32) {
+        return Err(2); // Unknown magic
+    }
+
+    let cputype: u32 = rd_u32_le(b, 4, file_len_i, 1)?;
+    let cpusubtype: u32 = rd_u32_le(b, 8, file_len_i, 1)?;
+    let filetype: u32 = rd_u32_le(b, 12, file_len_i, 1)?;
+    let ncmds: u32 = rd_u32_le(b, 16, file_len_i, 1)?;
+    let sizeofcmds: u32 = rd_u32_le(b, 20, file_len_i, 1)?;
+    let flags: u32 = rd_u32_le(b, 24, file_len_i, 1)?;
+    let reserved: u32 = rd_u32_le(b, 28, file_len_i, 1)?;
+
+    if macho_is_supported_cpu(cputype) == 0 {
+        return Err(6);
+    }
+    if filetype < (1 as u32) || filetype > (12 as u32) {
+        return Err(7);
+    }
+    if reserved != (0 as u32) {
+        return Err(8);
+    }
+
+    let cmds_end_u64: u64 = u64_add_checked(32 as u64, sizeofcmds as u64, 9)?;
+    if cmds_end_u64 > file_len {
+        return Err(9);
+    }
+    let min_cmds_bytes: u64 = u64_mul_checked(ncmds as u64, 8 as u64, 10)?;
+    if min_cmds_bytes > (sizeofcmds as u64) {
+        return Err(10);
+    }
+    let cmd_table_end: i32 = cmds_end_u64 as i32;
+
+    let mut seg_count: i32 = 0;
+    let mut sect_count: i32 = 0;
+    let mut wx_init_segs: i32 = 0;
+    let mut wx_max_segs: i32 = 0;
+    let mut dylib_count: i32 = 0;
+    let mut nsyms_out: u32 = 0 as u32;
+    let mut has_main: i32 = 0;
+    let mut entryoff: u64 = 0 as u64;
+    let mut has_symtab: i32 = 0;
+    let mut has_uuid: i32 = 0;
+    let mut has_codesig: i32 = 0;
+
+    let mut pos: i32 = 32;
+    let mut idx: u32 = 0 as u32;
+    while idx < ncmds {
+        if pos > cmd_table_end - 8 {
+            return Err(11);
+        }
+        let cmd: u32 = rd_u32_le(b, pos, cmd_table_end, 11)?;
+        let cmdsize: u32 = rd_u32_le(b, pos + 4, cmd_table_end, 11)?;
+        if cmdsize < (8 as u32) {
+            return Err(11);
+        }
+        if (cmdsize & (7 as u32)) != (0 as u32) {
+            return Err(12);
+        }
+        let cmd_end_u64: u64 = u64_add_checked(pos as u64, cmdsize as u64, 11)?;
+        if cmd_end_u64 > (cmd_table_end as u64) {
+            return Err(11);
+        }
+        let cmd_end: i32 = cmd_end_u64 as i32;
+
+        if cmd == (0x19 as u32) {
+            // LC_SEGMENT_64 (72-byte header + nsects * 80-byte section_64)
+            if cmdsize < (72 as u32) {
+                return Err(14);
+            }
+            let fileoff: u64 = rd_u64_le(b, pos + 40, cmd_end, 14)?;
+            let filesize: u64 = rd_u64_le(b, pos + 48, cmd_end, 14)?;
+            let maxprot: u32 = rd_u32_le(b, pos + 56, cmd_end, 14)?;
+            let initprot: u32 = rd_u32_le(b, pos + 60, cmd_end, 14)?;
+            let nsects: u32 = rd_u32_le(b, pos + 64, cmd_end, 14)?;
+
+            let sects_bytes: u64 = u64_mul_checked(nsects as u64, 80 as u64, 14)?;
+            let expect_cmdsize: u64 = u64_add_checked(72 as u64, sects_bytes, 14)?;
+            if expect_cmdsize != (cmdsize as u64) {
+                return Err(14);
+            }
+            check_span_u64(fileoff, filesize, file_len, 14)?;
+            let seg_file_end: u64 = u64_add_checked(fileoff, filesize, 14)?;
+
+            seg_count += 1;
+            if (initprot & (6 as u32)) == (6 as u32) {
+                wx_init_segs += 1;
+            }
+            if (maxprot & (6 as u32)) == (6 as u32) {
+                wx_max_segs += 1;
+            }
+
+            let mut s_idx: u32 = 0 as u32;
+            let mut s_pos: i32 = pos + 72;
+            while s_idx < nsects {
+                let s_size: u64 = rd_u64_le(b, s_pos + 40, cmd_end, 15)?;
+                let s_off: u32 = rd_u32_le(b, s_pos + 48, cmd_end, 15)?;
+                let s_flags: u32 = rd_u32_le(b, s_pos + 64, cmd_end, 15)?;
+                if macho_sect_is_zerofill(s_flags) == 0 && s_size > (0 as u64) {
+                    if s_off == (0 as u32) {
+                        return Err(15);
+                    }
+                    let s_off_u64: u64 = s_off as u64;
+                    let s_end_u64: u64 = u64_add_checked(s_off_u64, s_size, 15)?;
+                    if s_end_u64 > file_len {
+                        return Err(15);
+                    }
+                    if s_off_u64 < fileoff || s_end_u64 > seg_file_end {
+                        return Err(15);
+                    }
+                }
+                sect_count += 1;
+                s_pos += 80;
+                s_idx += 1 as u32;
+            }
+        } else if cmd == (0x02 as u32) {
+            // LC_SYMTAB
+            if cmdsize != (24 as u32) {
+                return Err(16);
+            }
+            let symoff: u32 = rd_u32_le(b, pos + 8, cmd_end, 16)?;
+            let nsyms: u32 = rd_u32_le(b, pos + 12, cmd_end, 16)?;
+            let stroff: u32 = rd_u32_le(b, pos + 16, cmd_end, 16)?;
+            let strsize: u32 = rd_u32_le(b, pos + 20, cmd_end, 16)?;
+            if nsyms > (0 as u32) {
+                let sym_bytes: u64 = u64_mul_checked(nsyms as u64, 16 as u64, 16)?;
+                check_span_u64(symoff as u64, sym_bytes, file_len, 16)?;
+            }
+            if strsize > (0 as u32) {
+                check_span_u64(stroff as u64, strsize as u64, file_len, 16)?;
+            }
+            has_symtab = 1;
+            nsyms_out = nsyms;
+        } else if cmd == (0x80000028 as u32) {
+            // LC_MAIN
+            if cmdsize != (24 as u32) {
+                return Err(17);
+            }
+            let eo: u64 = rd_u64_le(b, pos + 8, cmd_end, 17)?;
+            if eo < (32 as u64) || eo >= file_len {
+                return Err(17);
+            }
+            has_main = 1;
+            entryoff = eo;
+        } else if cmd == (0x0C as u32) || cmd == (0x0D as u32) {
+            // LC_LOAD_DYLIB / LC_ID_DYLIB
+            if cmdsize < (24 as u32) {
+                return Err(18);
+            }
+            let name_off: u32 = rd_u32_le(b, pos + 8, cmd_end, 18)?;
+            macho_check_cstr_in_cmd(b, pos, cmd_end, name_off)?;
+            dylib_count += 1;
+        } else if cmd == (0x1B as u32) {
+            // LC_UUID
+            if cmdsize != (24 as u32) {
+                return Err(19);
+            }
+            has_uuid = 1;
+        } else if cmd == (0x1D as u32) {
+            // LC_CODE_SIGNATURE
+            if cmdsize != (16 as u32) {
+                return Err(19);
+            }
+            let dataoff: u32 = rd_u32_le(b, pos + 8, cmd_end, 19)?;
+            let datasize: u32 = rd_u32_le(b, pos + 12, cmd_end, 19)?;
+            check_span_u64(dataoff as u64, datasize as u64, file_len, 19)?;
+            has_codesig = 1;
+        }
+
+        pos = cmd_end;
+        idx += 1 as u32;
+    }
+
+    if pos != cmd_table_end {
+        return Err(13);
+    }
+
+    Ok(MachoReport {
+        cputype: cputype,
+        cpusubtype: cpusubtype,
+        filetype: filetype,
+        ncmds: ncmds,
+        sizeofcmds: sizeofcmds,
+        flags: flags,
+        seg_count: seg_count,
+        sect_count: sect_count,
+        wx_init_segs: wx_init_segs,
+        wx_max_segs: wx_max_segs,
+        dylib_count: dylib_count,
+        nsyms: nsyms_out,
+        has_main: has_main,
+        entryoff: entryoff,
+        has_symtab: has_symtab,
+        has_uuid: has_uuid,
+        has_codesig: has_codesig,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly (.wasm) LEB128 + binary section validator
+// ---------------------------------------------------------------------------
+
+pub fn decode_uleb128_u32(b: Buf, off: i32, end: i32) -> Result<LebU32, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || end < 0 || end > n || off < 0 || off >= end {
+        return Err(104);
+    }
+    let mut result: u32 = 0 as u32;
+    let mut shift: u32 = 0 as u32;
+    let mut pos: i32 = off;
+    let mut count: i32 = 0;
+
+    while count < 5 {
+        if pos >= end {
+            return Err(104);
+        }
+        let byte: i32 = rd_u8(b, pos, end, 104)?;
+        pos += 1;
+        if count == 4 && (byte & 0xF0) != 0 {
+            // 5th byte may carry only low 4 bits (bits 28..31) with cont bit 0.
+            return Err(105);
+        }
+        let low: u32 = (byte & 0x7F) as u32;
+        result = result | (low << shift);
+        if (byte & 0x80) == 0 {
+            let overlong: i32 = if count > 0 && byte == 0 { 1 } else { 0 };
+            return Ok(LebU32 { value: result, next_pos: pos, overlong: overlong });
+        }
+        shift += 7 as u32;
+        count += 1;
+    }
+    Err(105)
+}
+
+pub fn decode_uleb128_u64(b: Buf, off: i32, end: i32) -> Result<LebU64, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || end < 0 || end > n || off < 0 || off >= end {
+        return Err(104);
+    }
+    let mut result: u64 = 0 as u64;
+    let mut shift: u64 = 0 as u64;
+    let mut pos: i32 = off;
+    let mut count: i32 = 0;
+
+    while count < 10 {
+        if pos >= end {
+            return Err(104);
+        }
+        let byte: i32 = rd_u8(b, pos, end, 104)?;
+        pos += 1;
+        if count == 9 && (byte & 0xFE) != 0 {
+            // 10th byte may carry only bit 63 (0 or 1) with cont bit 0.
+            return Err(105);
+        }
+        let low: u64 = (byte & 0x7F) as u64;
+        result = result | (low << shift);
+        if (byte & 0x80) == 0 {
+            let overlong: i32 = if count > 0 && byte == 0 { 1 } else { 0 };
+            return Ok(LebU64 { value: result, next_pos: pos, overlong: overlong });
+        }
+        shift += 7 as u64;
+        count += 1;
+    }
+    Err(105)
+}
+
+fn wasm_section_order_rank(sec_id: i32) -> i32 {
+    // Wasm spec order: Type(1)..Element(9), DataCount(12), Code(10), Data(11).
+    match sec_id {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        7 => 7,
+        8 => 8,
+        9 => 9,
+        12 => 10,
+        10 => 11,
+        11 => 12,
+        _ => -1,
+    }
+}
+
+fn wasm_is_valtype(vt: i32) -> i32 {
+    if vt == 0x7F || vt == 0x7E || vt == 0x7D || vt == 0x7C { return 1; } // i32/i64/f32/f64
+    if vt == 0x7B || vt == 0x70 || vt == 0x6F { return 1; }               // v128/funcref/externref
+    0
+}
+
+copy struct NameSkip {
+    next_pos: i32,
+    overlong: i32,
+}
+
+fn wasm_skip_name(b: Buf, pos: i32, end: i32, err_code: i32) -> Result<NameSkip, i32> {
+    let ln: LebU32 = decode_uleb128_u32(b, pos, end)?;
+    let next_u64: u64 = u64_add_checked(ln.next_pos as u64, ln.value as u64, err_code)?;
+    if next_u64 > (end as u64) {
+        return Err(err_code);
+    }
+    Ok(NameSkip { next_pos: next_u64 as i32, overlong: ln.overlong })
+}
+
+pub fn parse_wasm(b: Buf) -> Result<WasmReport, i32> {
+    let file_len_i: i32 = buf_len(b);
+    if file_len_i < 8 {
+        return Err(101);
+    }
+    if rd_u8(b, 0, file_len_i, 101)? != 0x00
+        || rd_u8(b, 1, file_len_i, 101)? != 0x61
+        || rd_u8(b, 2, file_len_i, 101)? != 0x73
+        || rd_u8(b, 3, file_len_i, 101)? != 0x6D
+    {
+        return Err(102);
+    }
+    let version: u32 = rd_u32_le(b, 4, file_len_i, 101)?;
+    if version != (1 as u32) {
+        return Err(103);
+    }
+
+    let mut pos: i32 = 8;
+    let mut last_rank: i32 = 0;
+    let mut section_count: i32 = 0;
+    let mut custom_count: i32 = 0;
+    let mut type_count: u32 = 0 as u32;
+    let mut func_count: u32 = 0 as u32;
+    let mut mem_count: u32 = 0 as u32;
+    let mut export_count: u32 = 0 as u32;
+    let mut code_count: u32 = 0 as u32;
+    let mut has_datacount: i32 = 0;
+    let mut datacount_decl: u32 = 0 as u32;
+    let mut non_canonical_lebs: i32 = 0;
+
+    while pos < file_len_i {
+        let sec_id: i32 = rd_u8(b, pos, file_len_i, 106)?;
+        if sec_id > 12 {
+            return Err(106);
+        }
+        if sec_id != 0 {
+            let rank: i32 = wasm_section_order_rank(sec_id);
+            if rank <= last_rank {
+                return Err(108);
+            }
+            last_rank = rank;
+        }
+        let sec_sz: LebU32 = decode_uleb128_u32(b, pos + 1, file_len_i)?;
+        non_canonical_lebs += sec_sz.overlong;
+        let payload_start: i32 = sec_sz.next_pos;
+        let payload_end_u64: u64 = u64_add_checked(payload_start as u64, sec_sz.value as u64, 107)?;
+        if payload_end_u64 > (file_len_i as u64) {
+            return Err(107);
+        }
+        let payload_end: i32 = payload_end_u64 as i32;
+        section_count += 1;
+
+        if sec_id == 0 {
+            // Custom section: name (vec of UTF-8 bytes) + arbitrary payload.
+            let ns: NameSkip = wasm_skip_name(b, payload_start, payload_end, 109)?;
+            non_canonical_lebs += ns.overlong;
+            custom_count += 1;
+        } else if sec_id == 1 {
+            // Type section
+            let cnt: LebU32 = decode_uleb128_u32(b, payload_start, payload_end)?;
+            non_canonical_lebs += cnt.overlong;
+            let mut p: i32 = cnt.next_pos;
+            let mut i: u32 = 0 as u32;
+            while i < cnt.value {
+                let form: i32 = rd_u8(b, p, payload_end, 110)?;
+                if form != 0x60 {
+                    return Err(110);
+                }
+                p += 1;
+                let np: LebU32 = decode_uleb128_u32(b, p, payload_end)?;
+                non_canonical_lebs += np.overlong;
+                p = np.next_pos;
+                let mut k: u32 = 0 as u32;
+                while k < np.value {
+                    let vt: i32 = rd_u8(b, p, payload_end, 110)?;
+                    if wasm_is_valtype(vt) == 0 {
+                        return Err(110);
+                    }
+                    p += 1;
+                    k += 1 as u32;
+                }
+                let nr: LebU32 = decode_uleb128_u32(b, p, payload_end)?;
+                non_canonical_lebs += nr.overlong;
+                p = nr.next_pos;
+                let mut r: u32 = 0 as u32;
+                while r < nr.value {
+                    let vt: i32 = rd_u8(b, p, payload_end, 110)?;
+                    if wasm_is_valtype(vt) == 0 {
+                        return Err(110);
+                    }
+                    p += 1;
+                    r += 1 as u32;
+                }
+                i += 1 as u32;
+            }
+            if p != payload_end {
+                return Err(110);
+            }
+            type_count = cnt.value;
+        } else if sec_id == 3 {
+            // Function section
+            let cnt: LebU32 = decode_uleb128_u32(b, payload_start, payload_end)?;
+            non_canonical_lebs += cnt.overlong;
+            let mut p: i32 = cnt.next_pos;
+            let mut i: u32 = 0 as u32;
+            while i < cnt.value {
+                let tidx: LebU32 = decode_uleb128_u32(b, p, payload_end)?;
+                non_canonical_lebs += tidx.overlong;
+                if tidx.value >= type_count {
+                    return Err(111);
+                }
+                p = tidx.next_pos;
+                i += 1 as u32;
+            }
+            if p != payload_end {
+                return Err(111);
+            }
+            func_count = cnt.value;
+        } else if sec_id == 5 {
+            // Memory section
+            let cnt: LebU32 = decode_uleb128_u32(b, payload_start, payload_end)?;
+            non_canonical_lebs += cnt.overlong;
+            let mut p: i32 = cnt.next_pos;
+            let mut i: u32 = 0 as u32;
+            while i < cnt.value {
+                let lim_flags: i32 = rd_u8(b, p, payload_end, 112)?;
+                p += 1;
+                if lim_flags != 0 && lim_flags != 1 {
+                    return Err(112);
+                }
+                let min_v: LebU32 = decode_uleb128_u32(b, p, payload_end)?;
+                non_canonical_lebs += min_v.overlong;
+                p = min_v.next_pos;
+                if lim_flags == 1 {
+                    let max_v: LebU32 = decode_uleb128_u32(b, p, payload_end)?;
+                    non_canonical_lebs += max_v.overlong;
+                    if max_v.value < min_v.value {
+                        return Err(112);
+                    }
+                    p = max_v.next_pos;
+                }
+                i += 1 as u32;
+            }
+            if p != payload_end {
+                return Err(112);
+            }
+            mem_count = cnt.value;
+        } else if sec_id == 7 {
+            // Export section
+            let cnt: LebU32 = decode_uleb128_u32(b, payload_start, payload_end)?;
+            non_canonical_lebs += cnt.overlong;
+            let mut p: i32 = cnt.next_pos;
+            let mut i: u32 = 0 as u32;
+            while i < cnt.value {
+                let ns: NameSkip = wasm_skip_name(b, p, payload_end, 113)?;
+                p = ns.next_pos;
+                non_canonical_lebs += ns.overlong;
+                let kind: i32 = rd_u8(b, p, payload_end, 113)?;
+                if kind > 3 {
+                    return Err(113);
+                }
+                p += 1;
+                let eidx: LebU32 = decode_uleb128_u32(b, p, payload_end)?;
+                non_canonical_lebs += eidx.overlong;
+                p = eidx.next_pos;
+                i += 1 as u32;
+            }
+            if p != payload_end {
+                return Err(113);
+            }
+            export_count = cnt.value;
+        } else if sec_id == 12 {
+            // DataCount section
+            let dc: LebU32 = decode_uleb128_u32(b, payload_start, payload_end)?;
+            non_canonical_lebs += dc.overlong;
+            if dc.next_pos != payload_end {
+                return Err(115);
+            }
+            has_datacount = 1;
+            datacount_decl = dc.value;
+        } else if sec_id == 10 {
+            // Code section
+            let cnt: LebU32 = decode_uleb128_u32(b, payload_start, payload_end)?;
+            non_canonical_lebs += cnt.overlong;
+            if cnt.value != func_count {
+                return Err(114);
+            }
+            let mut p: i32 = cnt.next_pos;
+            let mut i: u32 = 0 as u32;
+            while i < cnt.value {
+                let bsz: LebU32 = decode_uleb128_u32(b, p, payload_end)?;
+                non_canonical_lebs += bsz.overlong;
+                let body_start: i32 = bsz.next_pos;
+                let body_end_u64: u64 = u64_add_checked(body_start as u64, bsz.value as u64, 114)?;
+                if body_end_u64 > (payload_end as u64) {
+                    return Err(114);
+                }
+                let body_end: i32 = body_end_u64 as i32;
+                let nloc: LebU32 = decode_uleb128_u32(b, body_start, body_end)?;
+                non_canonical_lebs += nloc.overlong;
+                let mut lp: i32 = nloc.next_pos;
+                let mut l: u32 = 0 as u32;
+                while l < nloc.value {
+                    let lc: LebU32 = decode_uleb128_u32(b, lp, body_end)?;
+                    non_canonical_lebs += lc.overlong;
+                    lp = lc.next_pos;
+                    let vt: i32 = rd_u8(b, lp, body_end, 114)?;
+                    if wasm_is_valtype(vt) == 0 {
+                        return Err(114);
+                    }
+                    lp += 1;
+                    l += 1 as u32;
+                }
+                if lp >= body_end {
+                    return Err(114); // Body must contain at least trailing 0x0B end opcode
+                }
+                if rd_u8(b, body_end - 1, body_end, 114)? != 0x0B {
+                    return Err(114);
+                }
+                p = body_end;
+                i += 1 as u32;
+            }
+            if p != payload_end {
+                return Err(114);
+            }
+            code_count = cnt.value;
+        }
+
+        pos = payload_end;
+    }
+
+    if code_count != func_count {
+        return Err(114);
+    }
+
+    Ok(WasmReport {
+        version: version,
+        section_count: section_count,
+        custom_count: custom_count,
+        type_count: type_count,
+        func_count: func_count,
+        mem_count: mem_count,
+        export_count: export_count,
+        code_count: code_count,
+        has_datacount: has_datacount,
+        datacount_decl: datacount_decl,
+        non_canonical_lebs: non_canonical_lebs,
+    })
+}

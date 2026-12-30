@@ -1,0 +1,189 @@
+// stdlib/sha256_test.sting
+// Test harness for stdlib/sha256.sting (FIPS 180-4 SHA-256).
+mod sha256;
+
+fn is_ok_unit(r: Result<(), i32>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_err_code_unit(r: Result<(), i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_err_code_str(r: Result<String, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn hex_nibble(n: i32) -> i32 {
+    if n < 10 { return 48 + n; }
+    97 + (n - 10)
+}
+
+fn check_vec(s: str, want_hex: str) {
+    let got = sha256::sha256_hex(s);
+    assert(got.len() == 64);
+    assert(str_eq(got.as_str(), want_hex) == 1);
+
+    let n = str_len(s);
+    let b = buf_new(n + 1);
+    defer { b.free(); }
+    for i in 0..n {
+        assert(b.push(str_byte(s, i)) >= 0);
+    }
+    match sha256::sha256_buf_hex(b) {
+        Ok(d) => { assert(str_eq(d.as_str(), want_hex) == 1); },
+        Err(_) => { assert(false); },
+    };
+}
+
+fn repeat_char(ch: i32, count: i32) -> String {
+    let mut s = String::new();
+    for _ in 0..count {
+        s.push_byte(ch);
+    }
+    s
+}
+
+fn run_stress_iter(iter: i32) {
+    let mut s = String::from("abc");
+    if iter % 2 == 1 {
+        s.push_str("123");
+    }
+    let b = buf_new(16);
+    defer { b.free(); }
+    let n = s.len();
+    for i in 0..n {
+        assert(b.push(str_byte(s.as_str(), i)) >= 0);
+    }
+    let d1 = sha256::sha256_hex(s.as_str());
+    match sha256::sha256_buf_hex(b) {
+        Ok(d2) => { assert(str_eq(d1.as_str(), d2.as_str()) == 1); },
+        Err(_) => { assert(false); },
+    };
+    if iter % 2 == 0 {
+        assert(str_eq(d1.as_str(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 1);
+    }
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+
+    // 1. Canonical FIPS 180-4 SHA-256 vectors (verified against hashlib.sha256).
+    check_vec("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    check_vec("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    check_vec(
+        "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    );
+    check_vec("123456789", "15e2b0d3c33891ebb0f1ef609ec419420c20e320ce94c65fbc8c3312448eb225");
+    passed += 4;
+
+    // 2. Padding & block-boundary vectors: 55, 56, and 64 bytes.
+    let a55 = repeat_char(97, 55);
+    let d55 = sha256::sha256_hex(a55.as_str());
+    assert(str_eq(d55.as_str(), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318") == 1);
+
+    let a56 = repeat_char(97, 56);
+    let d56 = sha256::sha256_hex(a56.as_str());
+    assert(str_eq(d56.as_str(), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a") == 1);
+
+    let a64 = repeat_char(97, 64);
+    let d64 = sha256::sha256_hex(a64.as_str());
+    assert(str_eq(d64.as_str(), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb") == 1);
+    passed += 3;
+
+    // 3. Full 256-byte binary Buf vector 0x00..=0xFF.
+    let bin = buf_new(256);
+    defer { bin.free(); }
+    for i in 0..=255 {
+        assert(bin.push(i) >= 0);
+    }
+    let want_bin = "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880";
+    match sha256::sha256_buf_hex(bin) {
+        Ok(d) => { assert(str_eq(d.as_str(), want_bin) == 1); },
+        Err(_) => { assert(false); },
+    };
+    passed += 1;
+
+    // 4. Streaming equivalence: single-byte, multi-chunk, and non-destructive finish.
+    let long_s = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    let want_long = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+
+    let mut st_b = sha256::sha256_init();
+    for i in 0..str_len(long_s) {
+        sha256::sha256_update_byte(&mut st_b, str_byte(long_s, i));
+    }
+    let db = sha256::sha256_finish(&st_b);
+    assert(str_eq(db.as_str(), want_long) == 1);
+
+    let mut st_c = sha256::sha256_init();
+    sha256::sha256_update_str(&mut st_c, "abc");
+    let snap_abc = sha256::sha256_finish(&st_c);
+    assert(str_eq(snap_abc.as_str(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 1);
+    assert(is_ok_unit(sha256::sha256_update_str_range(&mut st_c, long_s, 3, 3)));
+    assert(is_ok_unit(sha256::sha256_update_str_range(&mut st_c, long_s, 3, 29)));
+    assert(is_ok_unit(sha256::sha256_update_str_range(&mut st_c, long_s, 29, str_len(long_s))));
+    let dc = sha256::sha256_finish(&st_c);
+    assert(str_eq(dc.as_str(), want_long) == 1);
+    passed += 2;
+
+    // 5. Raw 32-byte digest via sha256_finish_buf matches hex output.
+    let raw = buf_new(32);
+    defer { raw.free(); }
+    assert(is_ok_unit(sha256::sha256_finish_buf(&st_c, raw)));
+    assert(raw.len() == 32);
+    let mut raw_hex = String::new();
+    for i in 0..32 {
+        let byte = raw.get(i);
+        raw_hex.push_byte(hex_nibble((byte >> 4) & 15));
+        raw_hex.push_byte(hex_nibble(byte & 15));
+    }
+    assert(str_eq(raw_hex.as_str(), want_long) == 1);
+    passed += 1;
+
+    // 6. Negative-byte masking & append semantics.
+    let mut s_neg = sha256::sha256_init();
+    let mut s_255 = sha256::sha256_init();
+    sha256::sha256_update_byte(&mut s_neg, -1);
+    sha256::sha256_update_byte(&mut s_255, 255);
+    let d_neg = sha256::sha256_finish(&s_neg);
+    let d_255 = sha256::sha256_finish(&s_255);
+    assert(str_eq(d_neg.as_str(), d_255.as_str()) == 1);
+    let mut pref = String::from("sha256:");
+    sha256::sha256_finish_hex_into(&s_255, &mut pref);
+    assert(pref.len() == 71);
+    passed += 2;
+
+    // 7. Error handling: bad range, bad Buf handle, and undersized output Buf.
+    let bad = buf_new(-5);
+    let small = buf_new(16);
+    defer { small.free(); }
+    assert(is_err_code_str(sha256::sha256_buf_hex(bad), 5));
+    assert(is_err_code_unit(sha256::sha256_update_buf(&mut st_c, bad), 5));
+    assert(is_err_code_unit(sha256::sha256_finish_buf(&st_c, bad), 5));
+    assert(is_err_code_unit(sha256::sha256_finish_buf(&st_c, small), 5));
+    assert(is_err_code_unit(sha256::sha256_update_str_range(&mut st_c, "abc", -1, 1), 4));
+    assert(is_err_code_unit(sha256::sha256_update_str_range(&mut st_c, "abc", 2, 1), 4));
+    assert(is_err_code_unit(sha256::sha256_update_str_range(&mut st_c, "abc", 0, 4), 4));
+    passed += 7;
+
+    // 8. 100-iteration auto-Drop stress loop (String auto-freed, Buf deferred).
+    for i in 0..100 {
+        run_stress_iter(i);
+    }
+    passed += 1;
+
+    print_str("sha256_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

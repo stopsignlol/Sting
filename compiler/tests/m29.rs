@@ -1,3 +1,4 @@
+#![cfg(feature = "cranelift")]
 //! Cranelift `mod name;` and `name::function` calls. C remains the default.
 
 use std::path::{Path, PathBuf};

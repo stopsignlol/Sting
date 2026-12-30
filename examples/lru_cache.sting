@@ -1,0 +1,302 @@
+// examples/lru_cache.sting
+// O(1) bounded LRU cache over a flat index arena (zero raw pointers, zero GC).
+// Exercises: `Vec<i32>` doubly-linked intrusive lists (`prev`/`next`), `Map<i32, i32>`
+// key->slot index, inherent `impl`, `Option<i32>`, structural invariant walker,
+// capacity-0/1 edge cases, and a 200-cycle differential test vs a shadow `Vec` oracle.
+// Note: evicted keys are tombstoned (-1) in `idx` (no Map::remove required on M81);
+// slot arrays (`keys`/`vals`/`prev`/`next`) stay strictly bounded to `cap`.
+
+struct Lru {
+    cap: i32,
+    len: i32,
+    head: i32, // MRU slot index, -1 if empty
+    tail: i32, // LRU slot index, -1 if empty
+    evictions: i32,
+    last_evicted: i32,
+    keys: Vec<i32>,
+    vals: Vec<i32>,
+    prev: Vec<i32>,
+    next: Vec<i32>,
+    idx: Map<i32, i32>,
+}
+
+impl Lru {
+    fn new(cap: i32) -> Self {
+        Self {
+            cap: cap,
+            len: 0,
+            head: -1,
+            tail: -1,
+            evictions: 0,
+            last_evicted: -1,
+            keys: Vec::new::<i32>(),
+            vals: Vec::new::<i32>(),
+            prev: Vec::new::<i32>(),
+            next: Vec::new::<i32>(),
+            idx: Map::new::<i32, i32>(),
+        }
+    }
+
+    fn size(&self) -> i32 { self.len }
+
+    fn detach(&mut self, s: i32) {
+        let p = self.prev[s];
+        let nx = self.next[s];
+        if p >= 0 { self.next[p] = nx; } else { self.head = nx; }
+        if nx >= 0 { self.prev[nx] = p; } else { self.tail = p; }
+        self.prev[s] = -1;
+        self.next[s] = -1;
+    }
+
+    fn push_front(&mut self, s: i32) {
+        self.prev[s] = -1;
+        self.next[s] = self.head;
+        if self.head >= 0 { self.prev[self.head] = s; } else { self.tail = s; }
+        self.head = s;
+    }
+
+    fn move_to_front(&mut self, s: i32) {
+        if s == self.head { return; }
+        self.detach(s);
+        self.push_front(s);
+    }
+
+    fn get(&mut self, k: i32) -> Option<i32> {
+        let s = self.idx.get_or(k, -1);
+        if s < 0 { return None; }
+        self.move_to_front(s);
+        Some(self.vals[s])
+    }
+
+    // Returns 0 on insert/update without eviction, 1 if LRU was evicted, -1 if cap <= 0.
+    fn put(&mut self, k: i32, v: i32) -> i32 {
+        if self.cap <= 0 { return -1; }
+        let existing = self.idx.get_or(k, -1);
+        if existing >= 0 {
+            self.vals[existing] = v;
+            self.move_to_front(existing);
+            return 0;
+        }
+        if self.len < self.cap {
+            let s = self.len;
+            self.len += 1;
+            self.keys.push(k);
+            self.vals.push(v);
+            self.prev.push(-1);
+            self.next.push(-1);
+            self.idx.insert(k, s);
+            self.push_front(s);
+            return 0;
+        }
+        let s = self.tail;
+        let old_k = self.keys[s];
+        self.idx.insert(old_k, -1);
+        self.last_evicted = old_k;
+        self.evictions += 1;
+        self.detach(s);
+        self.keys[s] = k;
+        self.vals[s] = v;
+        self.idx.insert(k, s);
+        self.push_front(s);
+        1
+    }
+
+    fn peek_mru_key(&self) -> Option<i32> {
+        if self.head < 0 { return None; }
+        Some(self.keys[self.head])
+    }
+
+    fn peek_lru_key(&self) -> Option<i32> {
+        if self.tail < 0 { return None; }
+        Some(self.keys[self.tail])
+    }
+
+    fn check_invariants(&self) {
+        assert(self.keys.len() == self.len);
+        assert(self.vals.len() == self.len);
+        assert(self.prev.len() == self.len);
+        assert(self.next.len() == self.len);
+        assert(self.len <= self.cap);
+        if self.len == 0 {
+            assert(self.head == -1);
+            assert(self.tail == -1);
+            return;
+        }
+        assert(self.head >= 0 && self.tail >= 0);
+        assert(self.prev[self.head] == -1);
+        assert(self.next[self.tail] == -1);
+        let mut fwd = 0;
+        let mut cur = self.head;
+        let mut prev_seen = -1;
+        while cur >= 0 {
+            assert(self.prev[cur] == prev_seen);
+            assert(self.idx.get_or(self.keys[cur], -1) == cur);
+            prev_seen = cur;
+            cur = self.next[cur];
+            fwd += 1;
+            assert(fwd <= self.len);
+        }
+        assert(fwd == self.len);
+        assert(prev_seen == self.tail);
+
+        let mut bwd = 0;
+        cur = self.tail;
+        let mut next_seen = -1;
+        while cur >= 0 {
+            assert(self.next[cur] == next_seen);
+            next_seen = cur;
+            cur = self.prev[cur];
+            bwd += 1;
+            assert(bwd <= self.len);
+        }
+        assert(bwd == self.len);
+        assert(next_seen == self.head);
+    }
+}
+
+struct Oracle {
+    keys: Vec<i32>,
+    vals: Vec<i32>,
+}
+
+impl Oracle {
+    fn new() -> Self {
+        Self { keys: Vec::new::<i32>(), vals: Vec::new::<i32>() }
+    }
+
+    fn find(&self, k: i32) -> i32 {
+        for i in 0..self.keys.len() {
+            if self.keys[i] == k { return i; }
+        }
+        -1
+    }
+
+    fn move_front(&mut self, pos: i32) {
+        let mk = self.keys[pos];
+        let mv = self.vals[pos];
+        let mut i = pos;
+        while i > 0 {
+            self.keys[i] = self.keys[i - 1];
+            self.vals[i] = self.vals[i - 1];
+            i -= 1;
+        }
+        self.keys[0] = mk;
+        self.vals[0] = mv;
+    }
+}
+
+fn test_edge_cases() {
+    // cap == 0 rejects puts and stays empty.
+    let mut z = Lru::new(0);
+    assert(z.put(1, 10) == -1);
+    assert(z.get(1).is_none());
+    assert(z.size() == 0);
+    z.check_invariants();
+
+    // cap == 1: insert, update, hit, evict, miss.
+    let mut c1 = Lru::new(1);
+    assert(c1.put(10, 100) == 0);
+    assert(c1.size() == 1);
+    assert(c1.get(10).unwrap_or(-1) == 100);
+    assert(c1.put(10, 101) == 0);
+    assert(c1.get(10).unwrap_or(-1) == 101);
+    assert(c1.evictions == 0);
+    c1.check_invariants();
+    assert(c1.put(20, 200) == 1);
+    assert(c1.last_evicted == 10);
+    assert(c1.evictions == 1);
+    assert(c1.get(10).is_none());
+    assert(c1.get(20).unwrap_or(-1) == 200);
+    assert(c1.peek_mru_key().unwrap_or(-1) == 20);
+    assert(c1.peek_lru_key().unwrap_or(-1) == 20);
+    c1.check_invariants();
+
+    // Hand-traced cap == 4 eviction order.
+    let mut c4 = Lru::new(4);
+    assert(c4.put(1, 10) == 0);
+    assert(c4.put(2, 20) == 0);
+    assert(c4.put(3, 30) == 0);
+    assert(c4.put(4, 40) == 0);
+    assert(c4.get(1).unwrap_or(-1) == 10); // order MRU->LRU: 1,4,3,2
+    assert(c4.put(5, 50) == 1);
+    assert(c4.last_evicted == 2);          // order: 5,1,4,3
+    assert(c4.get(2).is_none());
+    assert(c4.put(3, 33) == 0);            // update promotes 3 -> 3,5,1,4
+    assert(c4.put(6, 60) == 1);
+    assert(c4.last_evicted == 4);          // order: 6,3,5,1
+    assert(c4.get(4).is_none());
+    assert(c4.get(3).unwrap_or(-1) == 33); // order: 3,6,5,1
+    assert(c4.peek_mru_key().unwrap_or(-1) == 3);
+    assert(c4.peek_lru_key().unwrap_or(-1) == 1);
+    c4.check_invariants();
+}
+
+fn test_differential_200() {
+    let cap = 4;
+    let mut cache = Lru::new(cap);
+    let mut oracle = Oracle::new();
+    let mut seed: i64 = 424242;
+    let mut evicted_total = 0;
+
+    for i in 0..200 {
+        seed = (seed * (1103515245 as i64) + (12345 as i64)) % (2147483647 as i64);
+        let op = (seed % (3 as i64)) as i32;
+        let k = ((seed / (7 as i64)) % (10 as i64)) as i32;
+        if op == 0 {
+            let pos = oracle.find(k);
+            let got = cache.get(k);
+            if pos < 0 {
+                assert(got.is_none());
+            } else {
+                assert(got.is_some());
+                assert(got.unwrap_or(-1) == oracle.vals[pos]);
+                oracle.move_front(pos);
+            }
+        } else {
+            let v = i * 10 + k;
+            let pos = oracle.find(k);
+            let ev = cache.put(k, v);
+            if pos >= 0 {
+                assert(ev == 0);
+                oracle.vals[pos] = v;
+                oracle.move_front(pos);
+            } else if oracle.keys.len() < cap {
+                assert(ev == 0);
+                oracle.keys.push(k);
+                oracle.vals.push(v);
+                oracle.move_front(oracle.keys.len() - 1);
+            } else {
+                assert(ev == 1);
+                let want_ev = oracle.keys[cap - 1];
+                assert(cache.last_evicted == want_ev);
+                evicted_total += 1;
+                oracle.keys[cap - 1] = k;
+                oracle.vals[cap - 1] = v;
+                oracle.move_front(cap - 1);
+            }
+        }
+        assert(cache.size() == oracle.keys.len());
+        assert(cache.evictions == evicted_total);
+        if oracle.keys.len() > 0 {
+            assert(cache.peek_mru_key().unwrap_or(-1) == oracle.keys[0]);
+            assert(cache.peek_lru_key().unwrap_or(-1) == oracle.keys[oracle.keys.len() - 1]);
+        }
+        cache.check_invariants();
+    }
+    assert(evicted_total > 20);
+}
+
+fn main() -> i32 {
+    test_edge_cases();
+    test_differential_200();
+    for _ in 0..100 {
+        let mut t = Lru::new(4);
+        assert(t.put(1, 11) == 0);
+        assert(t.put(2, 22) == 0);
+        assert(t.get(1).unwrap_or(-1) == 11);
+        assert(t.peek_lru_key().unwrap_or(-1) == 2);
+        t.check_invariants();
+    }
+    print_str("LRU_CACHE PASS\n");
+    0
+}

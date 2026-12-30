@@ -25,7 +25,14 @@ pub enum TokenKind {
     Requires,
     Ensures,
     Ident(String),
-    Int(i32),
+    /// Decimal integer literal magnitude. The legacy M39 oracle `tokenize`
+    /// accepts `0..=i32::MAX`; the compiler frontend `tokenize_i64` accepts
+    /// `0..=9223372036854775808` (`|i64::MIN|`, folded by the parser) and
+    /// `tokenize_u64` accepts the full `u64` range `0..=18446744073709551615`
+    /// (larger magnitudes are `u64::MAX`, which the checker only accepts in a
+    /// `u64` context; the parser rejects magnitudes above `i64::MAX + 1` in
+    /// any negative position).
+    Int(u64),
     /// String literal. ABI `"C"` and builtin path/payload arguments.
     /// Escapes: `\n` `\r` `\t` `\\` `\"`.
     Str(String),
@@ -56,7 +63,28 @@ pub enum TokenKind {
     Star,
     Slash,
     Ampersand,
+    AmpAmp,
+    PipePipe,
+    Bang,
+    Break,
+    Continue,
+    Percent,
+    Bool,
+    True,
+    False,
+    Question,
     Eof,
+    /// Single `|` (bitwise or). `||` remains `PipePipe`.
+    Pipe,
+    /// `^` (bitwise xor).
+    Caret,
+    /// `..` (half-open range in `for i in START..END`; `..=` lexes as
+    /// `DotDot` followed by `Eq`).
+    DotDot,
+    /// `in` keyword (only used in `for i in START..END`).
+    In,
+    /// Floating-point literal (M61, frontend `tokenize_u64` only).
+    Float(f64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,21 +146,44 @@ impl TokenKind {
             TokenKind::Star => "`*`".into(),
             TokenKind::Slash => "`/`".into(),
             TokenKind::Ampersand => "`&`".into(),
+            TokenKind::AmpAmp => "`&&`".into(),
+            TokenKind::PipePipe => "`||`".into(),
+            TokenKind::Bang => "`!`".into(),
+            TokenKind::Break => "`break`".into(),
+            TokenKind::Continue => "`continue`".into(),
+            TokenKind::Percent => "`%`".into(),
+            TokenKind::Bool => "`bool`".into(),
+            TokenKind::True => "`true`".into(),
+            TokenKind::False => "`false`".into(),
+            TokenKind::Question => "`?`".into(),
             TokenKind::Eof => "end of file".into(),
+            TokenKind::Pipe => "`|`".into(),
+            TokenKind::Caret => "`^`".into(),
+            TokenKind::DotDot => "`..`".into(),
+            TokenKind::In => "`in`".into(),
+            TokenKind::Float(v) => format!("float `{v}`"),
         }
     }
 }
 
 const UNSUPPORTED: &[&str] = &[
-    "as", "async", "await", "bool", "box", "break", "const", "continue", "crate",
-    "dyn", "false", "i64", "in", "loop", "macro", "move", "ref",
-    "Self", "static", "super", "true", "try", "type", "typeof", "u32", "u64",
+    "as", "async", "await", "box", "const", "crate",
+    "dyn", "i64", "loop", "macro", "move", "ref",
+    "Self", "static", "super", "try", "type", "typeof", "u32", "u64",
     "union", "unsafe", "use", "usize", "where", "yield",
 ];
 
 struct Lexer<'a> {
     src: &'a str,
     pos: usize,
+    /// Highest decimal literal magnitude accepted; `i32::MAX` for the legacy
+    /// M39 self-hosted-lexer oracle (`tokenize`), `|i64::MIN|` for the
+    /// compiler frontend (`tokenize_i64`), `u64::MAX` for `tokenize_u64`.
+    /// `None` means the full `u64` literal range (only a magnitude beyond
+    /// `u64::MAX` overflows).
+    max_int: Option<u64>,
+    overflow_ty: &'static str,
+    allow_radix_and_sep: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -249,19 +300,19 @@ impl<'a> Lexer<'a> {
             }
             '.' => {
                 if self.peek() == Some('.') {
-                    return Err(self.error(
-                        start,
-                        self.pos + 1,
-                        "unsupported syntax `..`; ranges and struct-update syntax are not in this compiler slice",
-                    ));
+                    self.bump();
+                    TokenKind::DotDot
+                } else {
+                    TokenKind::Dot
                 }
-                TokenKind::Dot
             }
             ';' => TokenKind::Semi,
             ',' => TokenKind::Comma,
             '+' => TokenKind::Plus,
             '*' => TokenKind::Star,
             '/' => TokenKind::Slash,
+            '%' => TokenKind::Percent,
+            '?' => TokenKind::Question,
             '-' => {
                 if self.peek() == Some('>') {
                     self.bump();
@@ -286,11 +337,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::Ne
                 } else {
-                    return Err(self.error(
-                        start,
-                        self.pos,
-                        "unsupported syntax `!`; logical not is not in this compiler slice",
-                    ));
+                    TokenKind::Bang
                 }
             }
             '<' => {
@@ -380,8 +427,26 @@ impl<'a> Lexer<'a> {
                     "unsupported syntax: character literals are not in this compiler slice",
                 ));
             }
-            '&' => TokenKind::Ampersand,
-            '#' | '@' | '$' | '\\' | '?' | '~' | '|' | '^' | '%' => {
+            '&' => {
+                if self.peek() == Some('&') {
+                    self.bump();
+                    TokenKind::AmpAmp
+                } else {
+                    TokenKind::Ampersand
+                }
+            }
+            '|' => {
+                if self.peek() == Some('|') {
+                    self.bump();
+                    TokenKind::PipePipe
+                } else {
+                    TokenKind::Pipe
+                }
+            }
+            '^' => TokenKind::Caret,
+            // Reuse the contextual tag, leaving the M39 oracle unchanged.
+            '#' if self.max_int.is_none() && self.peek() == Some('[') => TokenKind::Unsupported("#".into()),
+            '#' | '@' | '$' | '\\' | '~' => {
                 return Err(self.error(
                     start,
                     self.pos,
@@ -429,11 +494,17 @@ impl<'a> Lexer<'a> {
             "trait" => TokenKind::Trait,
             "impl" => TokenKind::Impl,
             "for" => TokenKind::For,
+            "in" => TokenKind::In,
             "self" => TokenKind::SelfValue,
             "comptime" => TokenKind::Comptime,
             "spawn" => TokenKind::Spawn,
             "requires" => TokenKind::Requires,
             "ensures" => TokenKind::Ensures,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
+            "bool" => TokenKind::Bool,
+            "true" => TokenKind::True,
+            "false" => TokenKind::False,
             other if UNSUPPORTED.contains(&other) => TokenKind::Unsupported(other.to_string()),
             other => TokenKind::Ident(other.to_string()),
         };
@@ -444,8 +515,83 @@ impl<'a> Lexer<'a> {
     }
 
     fn number(&mut self, start: usize) -> Result<Token, CompileError> {
+        let is_zero = self.src.as_bytes()[start] == b'0';
+        if self.allow_radix_and_sep && is_zero {
+            if let Some(prefix) = self.peek_at(1) {
+                if matches!(prefix, 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
+                    let radix = match prefix {
+                        'x' | 'X' => 16,
+                        'b' | 'B' => 2,
+                        _ => 8,
+                    };
+                    let base_name = match radix {
+                        16 => "hexadecimal",
+                        2 => "binary",
+                        _ => "octal",
+                    };
+                    self.bump(); // consume '0'
+                    self.bump(); // consume x/X/b/B/o/O
+                    let mut digits = String::new();
+                    while let Some(c) = self.peek() {
+                        if c == '_' {
+                            self.bump();
+                            continue;
+                        }
+                        if c.is_digit(radix) {
+                            digits.push(c);
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(c) = self.peek() {
+                        if c.is_ascii_alphanumeric() {
+                            return Err(self.error(
+                                start,
+                                self.pos + 1,
+                                format!("invalid {base_name} integer literal"),
+                            ));
+                        }
+                        if c == '.' && self.peek_at(1) != Some('.') {
+                            return Err(self.error(
+                                start,
+                                self.pos + 1,
+                                "unsupported syntax: floating-point literals are not in this compiler slice",
+                            ));
+                        }
+                    }
+                    if digits.is_empty() {
+                        return Err(self.error(
+                            start,
+                            self.pos,
+                            format!("expected digits in {base_name} integer literal"),
+                        ));
+                    }
+                    let span = Span::new(start, self.pos);
+                    return match u64::from_str_radix(&digits, radix) {
+                        Ok(n) if self.max_int.is_none_or(|m| n <= m) => Ok(Token {
+                            kind: TokenKind::Int(n),
+                            span,
+                        }),
+                        _ => Err(self.error(
+                            start,
+                            self.pos,
+                            format!(
+                                "integer literal `{}` does not fit in {}",
+                                &self.src[start..self.pos],
+                                self.overflow_ty
+                            ),
+                        )),
+                    };
+                }
+            }
+        }
+        let mut digits = String::new();
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() {
+                digits.push(c);
+                self.bump();
+            } else if self.allow_radix_and_sep && c == '_' {
                 self.bump();
             } else {
                 break;
@@ -459,6 +605,46 @@ impl<'a> Lexer<'a> {
                     "unsupported syntax: only decimal integer literals are in this compiler slice",
                 ));
             }
+            if self.allow_radix_and_sep && matches!(c, 'e' | 'E') {
+                digits.push('e');
+                self.bump();
+                if let Some(sign) = self.peek() {
+                    if sign == '+' || sign == '-' {
+                        digits.push(sign);
+                        self.bump();
+                    }
+                }
+                let mut edigits = 0usize;
+                while let Some(ec) = self.peek() {
+                    if ec.is_ascii_digit() {
+                        digits.push(ec);
+                        edigits += 1;
+                        self.bump();
+                    } else if ec == '_' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                if edigits == 0 {
+                    return Err(self.error(start, self.pos, "expected digits in float exponent"));
+                }
+                let span = Span::new(start, self.pos);
+                return match digits.parse::<f64>() {
+                    Ok(v) if v.is_finite() => Ok(Token {
+                        kind: TokenKind::Float(v),
+                        span,
+                    }),
+                    _ => Err(self.error(
+                        start,
+                        self.pos,
+                        format!(
+                            "floating-point literal `{}` is out of range for `f64`",
+                            &self.src[start..self.pos]
+                        ),
+                    )),
+                };
+            }
             if c.is_ascii_alphabetic() || c == '_' {
                 return Err(self.error(
                     start,
@@ -466,31 +652,123 @@ impl<'a> Lexer<'a> {
                     "invalid integer suffix",
                 ));
             }
-            if c == '.' {
-                return Err(self.error(
-                    start,
-                    self.pos + 1,
-                    "unsupported syntax: floating-point literals are not in this compiler slice",
-                ));
+            if c == '.' && self.peek_at(1) != Some('.') {
+                // A single `.` after digits is a float literal; `..` starts
+                // the range operator (`0..n` = Int(0) DotDot Ident(n)).
+                if !self.allow_radix_and_sep {
+                    return Err(self.error(
+                        start,
+                        self.pos + 1,
+                        "unsupported syntax: floating-point literals are not in this compiler slice",
+                    ));
+                }
+                digits.push('.');
+                self.bump(); // consume '.'
+                let mut frac = 0usize;
+                while let Some(fc) = self.peek() {
+                    if fc.is_ascii_digit() {
+                        digits.push(fc);
+                        frac += 1;
+                        self.bump();
+                    } else if fc == '_' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                if frac == 0 {
+                    return Err(self.error(
+                        start,
+                        self.pos,
+                        "expected digits after decimal point in float literal",
+                    ));
+                }
+                if matches!(self.peek(), Some('e' | 'E')) {
+                    digits.push('e');
+                    self.bump();
+                    if let Some(sign) = self.peek() {
+                        if sign == '+' || sign == '-' {
+                            digits.push(sign);
+                            self.bump();
+                        }
+                    }
+                    let mut edigits = 0usize;
+                    while let Some(ec) = self.peek() {
+                        if ec.is_ascii_digit() {
+                            digits.push(ec);
+                            edigits += 1;
+                            self.bump();
+                        } else if ec == '_' {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    if edigits == 0 {
+                        return Err(self.error(
+                            start,
+                            self.pos,
+                            "expected digits in float exponent",
+                        ));
+                    }
+                }
+                if let Some(tc) = self.peek() {
+                    if tc.is_ascii_alphanumeric() || tc == '_' {
+                        return Err(self.error(
+                            start,
+                            self.pos + 1,
+                            "invalid floating-point suffix",
+                        ));
+                    }
+                }
+                let span = Span::new(start, self.pos);
+                return match digits.parse::<f64>() {
+                    Ok(v) if v.is_finite() => Ok(Token {
+                        kind: TokenKind::Float(v),
+                        span,
+                    }),
+                    _ => Err(self.error(
+                        start,
+                        self.pos,
+                        format!(
+                            "floating-point literal `{}` is out of range for `f64`",
+                            &self.src[start..self.pos]
+                        ),
+                    )),
+                };
             }
         }
         let text = &self.src[start..self.pos];
-        match text.parse::<i32>() {
-            Ok(n) => Ok(Token {
+        let span = Span::new(start, self.pos);
+        // Literal magnitudes are lexed as unsigned 64-bit values so that
+        // `-9223372036854775808` can be recognized by the parser.
+        match digits.parse::<u64>() {
+            Ok(n) if self.max_int.is_none_or(|m| n <= m) => Ok(Token {
                 kind: TokenKind::Int(n),
-                span: Span::new(start, self.pos),
+                span,
             }),
-            Err(_) => Err(self.error(
+            _ => Err(self.error(
                 start,
                 self.pos,
-                format!("integer literal `{text}` does not fit in i32"),
+                format!("integer literal `{text}` does not fit in {}", self.overflow_ty),
             )),
         }
     }
 }
 
-pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
-    let mut lexer = Lexer { src, pos: 0 };
+fn tokenize_with_max(
+    src: &str,
+    max_int: Option<u64>,
+    overflow_ty: &'static str,
+    allow_radix_and_sep: bool,
+) -> Result<Vec<Token>, CompileError> {
+    let mut lexer = Lexer {
+        src,
+        pos: 0,
+        max_int,
+        overflow_ty,
+        allow_radix_and_sep,
+    };
     let mut tokens = Vec::new();
     loop {
         let tok = lexer.next_token()?;
@@ -501,6 +779,38 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
         }
     }
     Ok(tokens)
+}
+
+/// Legacy lexer entry point kept in lockstep with the self-hosted lexer
+/// (`selfhost/lexer`): rejects decimal literals above `i32::MAX` and
+/// rejects hex/binary/octal literals and `_` separators.
+pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
+    tokenize_with_max(src, Some(i32::MAX as u64), "i32", false)
+}
+
+/// Lexer kept for M55 callers/tests: accepts decimal literal magnitudes up
+/// to 9223372036854775808 (`|i64::MIN|`). The compiler frontend uses
+/// `tokenize_u64`, which also accepts the `i64::MAX + 1 ..= u64::MAX` range
+/// for `u64` literals (M57).
+pub fn tokenize_i64(src: &str) -> Result<Vec<Token>, CompileError> {
+    tokenize_with_max(src, Some(9_223_372_036_854_775_808), "i64", false)
+}
+
+/// Lexer used by the compiler frontend (M57/M59). Accepts decimal, hex
+/// (`0x`), binary (`0b`), and octal (`0o`) integer literals with optional `_`
+/// separators up to `u64::MAX` (18446744073709551615). The legacy M39 oracle
+/// `tokenize` remains untouched so the self-hosted lexer stays in lockstep.
+pub fn tokenize_u64(src: &str) -> Result<Vec<Token>, CompileError> {
+    tokenize_with_max(src, None, "u64", true)
+}
+
+/// Lexer kept for M58 callers/tests: accepts decimal literal magnitudes up to
+/// `u32::MAX` (4294967295). The compiler frontend uses `tokenize_u64`, which
+/// covers the full `u32` range as well as `u64`/`i64` literals; `u32` itself
+/// stays in the `Unsupported` word list (parser-recognized in type position)
+/// so the legacy token stream remains in lockstep with the selfhost lexer.
+pub fn tokenize_u32(src: &str) -> Result<Vec<Token>, CompileError> {
+    tokenize_with_max(src, Some(u32::MAX as u64), "u32", false)
 }
 
 /// Attach the real filename to a lexer error that used `<input>`.
@@ -554,5 +864,41 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn lexes_logical_tokens_and_distinguishes_borrow() {
+        let tokens = tokenize("a && b || !c & d != e").unwrap();
+        let kinds: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
+        assert!(matches!(kinds[1], TokenKind::AmpAmp));
+        assert!(matches!(kinds[3], TokenKind::PipePipe));
+        assert!(matches!(kinds[4], TokenKind::Bang));
+        assert!(matches!(kinds[6], TokenKind::Ampersand));
+        assert!(matches!(kinds[8], TokenKind::Ne));
+    }
+
+    #[test]
+    fn lexes_single_pipe_and_caret() {
+        let tokens = tokenize("a | b ^ c || d").unwrap();
+        let kinds: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
+        assert!(matches!(kinds[1], TokenKind::Pipe));
+        assert!(matches!(kinds[3], TokenKind::Caret));
+        assert!(matches!(kinds[5], TokenKind::PipePipe));
+    }
+
+    #[test]
+    fn shift_operators_lex_as_adjacent_angle_tokens() {
+        let tokens = tokenize("a << b >> c").unwrap();
+        let kinds: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
+        assert!(matches!(kinds[1], TokenKind::Lt) && matches!(kinds[2], TokenKind::Lt));
+        assert!(matches!(kinds[4], TokenKind::Gt) && matches!(kinds[5], TokenKind::Gt));
+        assert_eq!(tokens[1].span.end, tokens[2].span.start);
+        assert_eq!(tokens[4].span.end, tokens[5].span.start);
+    }
+
+    #[test]
+    fn tilde_stays_unsupported() {
+        let err = tokenize("~x").unwrap_err();
+        assert!(err.message.contains("`~`"), "{}", err.message);
     }
 }

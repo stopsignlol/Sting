@@ -54,6 +54,16 @@ compiler does **not** fall back to C and claim Cranelift compiled them.
 **Not frozen:** generics, traits, the rest of the surface, and the memory model.
 Unsupported syntax is a hard error.
 
+## M80 PCO soundness and `unwrap_or` (2026-12-23)
+
+**Choice:** keep `--experimental-pco` default-off. Conservatively withhold PCO proofs for `defer` bodies, invalidate intervals mutated in `match` arms and block expressions, and evaluate `unwrap_or` defaults eagerly exactly once.
+
+**Why:** M79 PCO certified divisions and indexes whose runtime values could trap, and codegen then erased the checks. M79 `unwrap_or` was lazy for simple defaults and eager for hoisted defaults.
+
+**Accepted exception:** the release compiler grew by about 10 KiB. The existing size review gate stays in place; this increase is documented, not ignored.
+
+**Not decided:** complete PCO soundness, default-on PCO, and `unwrap_or_else`.
+
 ## Ownership (M6 foundation; D3 still open)
 
 **Choice:** a Rust-like move/`&T`/`&mut T` checker for this slice. `i32`, unit

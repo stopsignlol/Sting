@@ -1,0 +1,343 @@
+// examples/mini_lexer.sting
+// Zero-allocation span-based tokenizer over `str` (`str_len` / `str_byte`).
+// Exercises: unit `enum TokKind`, exhaustive `match`, `copy struct Token`/`Lexer`,
+// `Result<Token, i32>`, line:col tracking across LF/CRLF/tabs, line comments,
+// string escape validation, two-char operators, and zero heap allocations.
+// Error codes: 1 = unterminated string, 2 = unexpected char,
+//   3 = raw newline in string, 4 = invalid or truncated escape in string.
+
+enum TokKind {
+    Int,
+    Ident,
+    Str,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Semi,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Eq,
+    EqEq,
+    Bang,
+    BangEq,
+    Lt,
+    Gt,
+    LtEq,
+    GtEq,
+    Eof,
+}
+
+fn tok_id(k: TokKind) -> i32 {
+    match k {
+        TokKind::Int => 1,
+        TokKind::Ident => 2,
+        TokKind::Str => 3,
+        TokKind::LBrace => 4,
+        TokKind::RBrace => 5,
+        TokKind::LParen => 6,
+        TokKind::RParen => 7,
+        TokKind::LBracket => 8,
+        TokKind::RBracket => 9,
+        TokKind::Comma => 10,
+        TokKind::Colon => 11,
+        TokKind::Semi => 12,
+        TokKind::Plus => 13,
+        TokKind::Minus => 14,
+        TokKind::Star => 15,
+        TokKind::Slash => 16,
+        TokKind::Eq => 17,
+        TokKind::EqEq => 18,
+        TokKind::Bang => 19,
+        TokKind::BangEq => 20,
+        TokKind::Lt => 21,
+        TokKind::Gt => 22,
+        TokKind::LtEq => 23,
+        TokKind::GtEq => 24,
+        TokKind::Eof => 25,
+    }
+}
+
+copy struct Token {
+    kind: TokKind,
+    start: i32,
+    len: i32,
+    line: i32,
+    col: i32,
+}
+
+copy struct Lexer {
+    src: str,
+    n: i32,
+    pos: i32,
+    line: i32,
+    col: i32,
+}
+
+fn is_digit(c: i32) -> i32 {
+    if c >= 48 && c <= 57 { 1 } else { 0 }
+}
+
+fn is_id_start(c: i32) -> i32 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 { 1 } else { 0 }
+}
+
+fn is_id_cont(c: i32) -> i32 {
+    if is_id_start(c) == 1 || is_digit(c) == 1 { 1 } else { 0 }
+}
+
+fn span_eq(src: str, tok: Token, want: str) -> bool {
+    let wl = str_len(want);
+    if tok.len != wl { return false; }
+    for i in 0..wl {
+        if str_byte(src, tok.start + i) != str_byte(want, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn must_tok(r: Result<Token, i32>) -> Token {
+    assert(r.is_ok());
+    r.unwrap_or(Token { kind: TokKind::Eof, start: 0, len: 0, line: 0, col: 0 })
+}
+
+fn tok_err(r: Result<Token, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+impl Lexer {
+    fn new(src: str) -> Self {
+        Self { src: src, n: str_len(src), pos: 0, line: 1, col: 1 }
+    }
+
+    fn peek(&self) -> i32 {
+        if self.pos >= self.n { return -1; }
+        str_byte(self.src, self.pos)
+    }
+
+    fn bump(&mut self) -> i32 {
+        if self.pos >= self.n { return -1; }
+        let c = str_byte(self.src, self.pos);
+        self.pos += 1;
+        if c == 10 {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        c
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        while self.pos < self.n {
+            let c = str_byte(self.src, self.pos);
+            if c == 32 || c == 9 || c == 13 || c == 10 {
+                self.bump();
+            } else if c == 47 && self.pos + 1 < self.n && str_byte(self.src, self.pos + 1) == 47 {
+                self.bump();
+                self.bump();
+                while self.pos < self.n && str_byte(self.src, self.pos) != 10 {
+                    self.bump();
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn lex_string(&mut self, start: i32, line: i32, col: i32) -> Result<Token, i32> {
+        self.bump(); // opening '"'
+        while self.pos < self.n {
+            let c = self.peek();
+            if c == 34 {
+                self.bump();
+                return Ok(Token { kind: TokKind::Str, start: start, len: self.pos - start, line: line, col: col });
+            }
+            if c == 10 || c == 13 { return Err(3); }
+            if c == 92 {
+                self.bump();
+                if self.pos >= self.n { return Err(4); }
+                let esc = self.bump();
+                if esc != 34 && esc != 92 && esc != 110 && esc != 114 && esc != 116 {
+                    return Err(4);
+                }
+            } else {
+                self.bump();
+            }
+        }
+        Err(1)
+    }
+
+    fn next_tok(&mut self) -> Result<Token, i32> {
+        self.skip_ws_and_comments();
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+        let c = self.peek();
+        if c < 0 {
+            return Ok(Token { kind: TokKind::Eof, start: start, len: 0, line: line, col: col });
+        }
+        if is_digit(c) == 1 {
+            while is_digit(self.peek()) == 1 { self.bump(); }
+            return Ok(Token { kind: TokKind::Int, start: start, len: self.pos - start, line: line, col: col });
+        }
+        if is_id_start(c) == 1 {
+            while is_id_cont(self.peek()) == 1 { self.bump(); }
+            return Ok(Token { kind: TokKind::Ident, start: start, len: self.pos - start, line: line, col: col });
+        }
+        if c == 34 { return self.lex_string(start, line, col); }
+
+        self.bump();
+        if c == 123 { return Ok(Token { kind: TokKind::LBrace, start: start, len: 1, line: line, col: col }); }
+        if c == 125 { return Ok(Token { kind: TokKind::RBrace, start: start, len: 1, line: line, col: col }); }
+        if c == 40 { return Ok(Token { kind: TokKind::LParen, start: start, len: 1, line: line, col: col }); }
+        if c == 41 { return Ok(Token { kind: TokKind::RParen, start: start, len: 1, line: line, col: col }); }
+        if c == 91 { return Ok(Token { kind: TokKind::LBracket, start: start, len: 1, line: line, col: col }); }
+        if c == 93 { return Ok(Token { kind: TokKind::RBracket, start: start, len: 1, line: line, col: col }); }
+        if c == 44 { return Ok(Token { kind: TokKind::Comma, start: start, len: 1, line: line, col: col }); }
+        if c == 58 { return Ok(Token { kind: TokKind::Colon, start: start, len: 1, line: line, col: col }); }
+        if c == 59 { return Ok(Token { kind: TokKind::Semi, start: start, len: 1, line: line, col: col }); }
+        if c == 43 { return Ok(Token { kind: TokKind::Plus, start: start, len: 1, line: line, col: col }); }
+        if c == 45 { return Ok(Token { kind: TokKind::Minus, start: start, len: 1, line: line, col: col }); }
+        if c == 42 { return Ok(Token { kind: TokKind::Star, start: start, len: 1, line: line, col: col }); }
+        if c == 47 { return Ok(Token { kind: TokKind::Slash, start: start, len: 1, line: line, col: col }); }
+        if c == 61 {
+            if self.peek() == 61 {
+                self.bump();
+                return Ok(Token { kind: TokKind::EqEq, start: start, len: 2, line: line, col: col });
+            }
+            return Ok(Token { kind: TokKind::Eq, start: start, len: 1, line: line, col: col });
+        }
+        if c == 33 {
+            if self.peek() == 61 {
+                self.bump();
+                return Ok(Token { kind: TokKind::BangEq, start: start, len: 2, line: line, col: col });
+            }
+            return Ok(Token { kind: TokKind::Bang, start: start, len: 1, line: line, col: col });
+        }
+        if c == 60 {
+            if self.peek() == 61 {
+                self.bump();
+                return Ok(Token { kind: TokKind::LtEq, start: start, len: 2, line: line, col: col });
+            }
+            return Ok(Token { kind: TokKind::Lt, start: start, len: 1, line: line, col: col });
+        }
+        if c == 62 {
+            if self.peek() == 61 {
+                self.bump();
+                return Ok(Token { kind: TokKind::GtEq, start: start, len: 2, line: line, col: col });
+            }
+            return Ok(Token { kind: TokKind::Gt, start: start, len: 1, line: line, col: col });
+        }
+        Err(2)
+    }
+}
+
+fn check_tok(src: str, tok: Token, kind: TokKind, text: str, line: i32, col: i32) {
+    assert(tok_id(tok.kind) == tok_id(kind));
+    assert(span_eq(src, tok, text));
+    assert(tok.line == line);
+    assert(tok.col == col);
+}
+
+fn test_program() {
+    let src = "// header comment\nlet x_1 = 42;\r\nif (x_1 != 0) { return \"hi\\n\"; } // tail";
+    let mut lx = Lexer::new(src);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Ident, "let", 2, 1);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Ident, "x_1", 2, 5);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Eq, "=", 2, 9);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Int, "42", 2, 11);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Semi, ";", 2, 13);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Ident, "if", 3, 1);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::LParen, "(", 3, 4);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Ident, "x_1", 3, 5);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::BangEq, "!=", 3, 9);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Int, "0", 3, 12);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::RParen, ")", 3, 13);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::LBrace, "{", 3, 15);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Ident, "return", 3, 17);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Str, "\"hi\\n\"", 3, 24);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::Semi, ";", 3, 30);
+    check_tok(src, must_tok(lx.next_tok()), TokKind::RBrace, "}", 3, 32);
+    let eof1 = must_tok(lx.next_tok());
+    assert(tok_id(eof1.kind) == tok_id(TokKind::Eof));
+    assert(eof1.line == 3);
+    assert(eof1.col == 41);
+    let eof2 = must_tok(lx.next_tok());
+    assert(tok_id(eof2.kind) == tok_id(TokKind::Eof));
+}
+
+fn test_operators_and_json() {
+    let ops = "+ - * / = == ! != < > <= >= [ ] , :";
+    let mut lx = Lexer::new(ops);
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Plus));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Minus));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Star));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Slash));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Eq));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::EqEq));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Bang));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::BangEq));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Lt));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Gt));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::LtEq));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::GtEq));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::LBracket));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::RBracket));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Comma));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Colon));
+    assert(tok_id(must_tok(lx.next_tok()).kind) == tok_id(TokKind::Eof));
+
+    // Empty and comment-only inputs produce Eof immediately.
+    let mut e1 = Lexer::new("");
+    assert(tok_id(must_tok(e1.next_tok()).kind) == tok_id(TokKind::Eof));
+    let mut e2 = Lexer::new("   // only comment");
+    assert(tok_id(must_tok(e2.next_tok()).kind) == tok_id(TokKind::Eof));
+}
+
+fn test_errors() {
+    let mut l1 = Lexer::new("\"unterminated");
+    assert(tok_err(l1.next_tok()) == 1);
+    let mut l2 = Lexer::new("@");
+    assert(tok_err(l2.next_tok()) == 2);
+    let mut l3 = Lexer::new("\"line\nbreak\"");
+    assert(tok_err(l3.next_tok()) == 3);
+    let mut l4 = Lexer::new("\"bad\\q\"");
+    assert(tok_err(l4.next_tok()) == 4);
+    let mut l5 = Lexer::new("\"eof\\");
+    assert(tok_err(l5.next_tok()) == 4);
+    // Error after valid prefix preserves earlier tokens.
+    let mut l6 = Lexer::new("ok \"nope");
+    check_tok("ok \"nope", must_tok(l6.next_tok()), TokKind::Ident, "ok", 1, 1);
+    assert(tok_err(l6.next_tok()) == 1);
+}
+
+fn main() -> i32 {
+    test_program();
+    test_operators_and_json();
+    test_errors();
+    // 100-iter stress loop over JSON-like input.
+    let js = "{\"a\": [1, 2], \"b\": \"x\\\"y\"}";
+    for _ in 0..100 {
+        let mut lx = Lexer::new(js);
+        let mut count = 0;
+        let mut done = 0;
+        while done == 0 {
+            let t = must_tok(lx.next_tok());
+            if tok_id(t.kind) == tok_id(TokKind::Eof) { done = 1; } else { count += 1; }
+        }
+        assert(count == 13);
+    }
+    print_str("MINI_LEXER PASS\n");
+    0
+}

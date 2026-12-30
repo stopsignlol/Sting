@@ -1,0 +1,316 @@
+//! First integrated M7 application slice: a bounded, loopback-only BMP
+//! metadata service.
+//!
+//! Routes (sequential, one request at a time, 1 MiB body limit):
+//!   GET  /health        -> 200 "ok" (public liveness)
+//!   POST /images        -> 201 id (decimal text); requires Authorization
+//!   GET  /images/{1..4} -> 200 metadata text; owner only, else 404
+//!   GET  /quit          -> 204 and exit (test fixture shutdown)
+//!
+//! Identity is a local test provider only: `Authorization: Bearer tok-alice`
+//! is principal 1 and `Bearer tok-bob` is principal 2. Missing/invalid tokens
+//! fail closed with 401. Cross-tenant reads and missing images return the same
+//! 404 body. Metadata only: pixel bytes are validated by `bmp::decode` and
+//! never stored, allocated or decoded. Storage is bounded in memory (4 slots)
+//! and is not durable; a full store returns 503.
+//!
+//! Exit codes: 0 clean shutdown; 10..29 internal self-check/response failures.
+
+mod bmp;
+
+struct Slot {
+    owner: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    pixels: i32,
+    offset: i32,
+}
+
+struct Store {
+    s0: Slot,
+    s1: Slot,
+    s2: Slot,
+    s3: Slot,
+}
+
+fn empty_slot() -> Slot {
+    return Slot { owner: 0, width: 0, height: 0, stride: 0, pixels: 0, offset: 0 };
+}
+
+fn new_store() -> Store {
+    return Store {
+        s0: empty_slot(),
+        s1: empty_slot(),
+        s2: empty_slot(),
+        s3: empty_slot(),
+    };
+}
+
+fn find_free(st: &mut Store) -> i32 {
+    if st.s0.owner == 0 { return 1; }
+    if st.s1.owner == 0 { return 2; }
+    if st.s2.owner == 0 { return 3; }
+    if st.s3.owner == 0 { return 4; }
+    return 0;
+}
+
+fn set_slot(st: &mut Store, id: i32, owner: i32, info: &bmp::BmpInfo) -> i32 {
+    if id == 1 {
+        st.s0.owner = owner;
+        st.s0.width = info.width;
+        st.s0.height = info.height;
+        st.s0.stride = info.stride;
+        st.s0.pixels = info.pixel_bytes;
+        st.s0.offset = info.pixel_offset;
+        return 0;
+    }
+    if id == 2 {
+        st.s1.owner = owner;
+        st.s1.width = info.width;
+        st.s1.height = info.height;
+        st.s1.stride = info.stride;
+        st.s1.pixels = info.pixel_bytes;
+        st.s1.offset = info.pixel_offset;
+        return 0;
+    }
+    if id == 3 {
+        st.s2.owner = owner;
+        st.s2.width = info.width;
+        st.s2.height = info.height;
+        st.s2.stride = info.stride;
+        st.s2.pixels = info.pixel_bytes;
+        st.s2.offset = info.pixel_offset;
+        return 0;
+    }
+    if id == 4 {
+        st.s3.owner = owner;
+        st.s3.width = info.width;
+        st.s3.height = info.height;
+        st.s3.stride = info.stride;
+        st.s3.pixels = info.pixel_bytes;
+        st.s3.offset = info.pixel_offset;
+        return 0;
+    }
+    return -1;
+}
+
+fn slot_owner(st: &mut Store, id: i32) -> i32 {
+    if id == 1 { return st.s0.owner; }
+    if id == 2 { return st.s1.owner; }
+    if id == 3 { return st.s2.owner; }
+    if id == 4 { return st.s3.owner; }
+    return 0;
+}
+
+fn send_metadata(c: i32, st: &mut Store, id: i32) -> i32 {
+    let mut width: i32 = 0;
+    let mut height: i32 = 0;
+    let mut stride: i32 = 0;
+    let mut pixels: i32 = 0;
+    let mut offset: i32 = 0;
+    if id == 1 {
+        width = st.s0.width; height = st.s0.height; stride = st.s0.stride;
+        pixels = st.s0.pixels; offset = st.s0.offset;
+    } else if id == 2 {
+        width = st.s1.width; height = st.s1.height; stride = st.s1.stride;
+        pixels = st.s1.pixels; offset = st.s1.offset;
+    } else if id == 3 {
+        width = st.s2.width; height = st.s2.height; stride = st.s2.stride;
+        pixels = st.s2.pixels; offset = st.s2.offset;
+    } else {
+        width = st.s3.width; height = st.s3.height; stride = st.s3.stride;
+        pixels = st.s3.pixels; offset = st.s3.offset;
+    }
+    let b: Buf = buf_new(160);
+    if buf_len(b) < 0 { return -1; }
+    if append_str(b, "width=") != 0 { return -2; }
+    if append_i32(b, width) != 0 { return -3; }
+    if append_str(b, " height=") != 0 { return -4; }
+    if append_i32(b, height) != 0 { return -5; }
+    if append_str(b, " stride=") != 0 { return -6; }
+    if append_i32(b, stride) != 0 { return -7; }
+    if append_str(b, " pixels=") != 0 { return -8; }
+    if append_i32(b, pixels) != 0 { return -9; }
+    if append_str(b, " offset=") != 0 { return -10; }
+    if append_i32(b, offset) != 0 { return -11; }
+    if append_str(b, "\n") != 0 { return -12; }
+    let rc: i32 = http_respond(c, 200, "text/plain", b);
+    if buf_free(b) != 0 { return -13; }
+    if rc != 0 { return -14; }
+    return 0;
+}
+
+fn append_str(b: Buf, s: str) -> i32 {
+    let n: i32 = str_len(s);
+    let mut i: i32 = 0;
+    while i < n {
+        let ch: i32 = str_byte(s, i);
+        if ch < 0 { return -1; }
+        let rc: i32 = buf_push(b, ch);
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn append_i32(b: Buf, n: i32) -> i32 {
+    if n < 0 { return -1; }
+    if n == 0 {
+        return buf_push(b, 48);
+    }
+    let mut div: i32 = 1;
+    let mut growing: i32 = 1;
+    while div <= 100000000 && growing == 1 {
+        if n / div < 10 {
+            growing = 0;
+        } else {
+            if div > 214748364 {
+                growing = 0;
+            } else {
+                div = div * 10;
+            }
+        }
+    }
+    let mut left: i32 = n;
+    let mut cur: i32 = div;
+    while cur > 0 {
+        let digit: i32 = left / cur;
+        let rc: i32 = buf_push(b, 48 + digit);
+        if rc != 0 { return rc; }
+        left = left - digit * cur;
+        cur = cur / 10;
+    }
+    return 0;
+}
+
+fn principal(c: i32) -> i32 {
+    let auth: str = http_req_header(c, "Authorization");
+    if str_eq(auth, "Bearer tok-alice") == 1 { return 1; }
+    if str_eq(auth, "Bearer tok-bob") == 1 { return 2; }
+    return 0;
+}
+
+fn path_id(path: str) -> i32 {
+    if str_eq(path, "/images/1") == 1 { return 1; }
+    if str_eq(path, "/images/2") == 1 { return 2; }
+    if str_eq(path, "/images/3") == 1 { return 3; }
+    if str_eq(path, "/images/4") == 1 { return 4; }
+    return 0;
+}
+
+fn send_unauthorized(c: i32) -> i32 {
+    return http_respond_text(c, 401, "text/plain", "unauthorized");
+}
+
+fn send_not_found(c: i32) -> i32 {
+    return http_respond_text(c, 404, "text/plain", "not found");
+}
+
+fn handle_post_image(c: i32, st: &mut Store, who: i32) -> i32 {
+    if who == 0 { return send_unauthorized(c); }
+    let body: Buf = http_req_body(c);
+    if buf_len(body) < 0 { return -1; }
+    let info: bmp::BmpInfo = bmp::decode(body);
+    if info.status == 6 {
+        if buf_free(body) != 0 { return -1; }
+        if http_respond_text(c, 500, "text/plain", "internal") != 0 { return -1; }
+        return 0;
+    }
+    if info.status != 0 {
+        if buf_free(body) != 0 { return -1; }
+        if http_respond_text(c, 400, "text/plain", "invalid bmp") != 0 { return -1; }
+        return 0;
+    }
+    if buf_free(body) != 0 { return -1; }
+    let id: i32 = find_free(st);
+    if id == 0 {
+        if http_respond_text(c, 503, "text/plain", "store full") != 0 { return -1; }
+        return 0;
+    }
+    if set_slot(st, id, who, &info) != 0 { return -1; }
+    let out: Buf = buf_new(16);
+    if buf_len(out) < 0 { return -1; }
+    if append_i32(out, id) != 0 {
+        if buf_free(out) != 0 { return -1; }
+        return -1;
+    }
+    let rc: i32 = http_respond(c, 201, "text/plain", out);
+    if buf_free(out) != 0 { return -1; }
+    if rc != 0 { return -1; }
+    return 0;
+}
+
+fn handle_get_image(c: i32, st: &mut Store, path: str, who: i32) -> i32 {
+    if who == 0 { return send_unauthorized(c); }
+    let id: i32 = path_id(path);
+    if id == 0 { return send_not_found(c); }
+    let owner: i32 = slot_owner(st, id);
+    if owner == 0 || owner != who { return send_not_found(c); }
+    if send_metadata(c, st, id) != 0 { return -1; }
+    return 0;
+}
+
+fn handle_request(c: i32, st: &mut Store) -> i32 {
+    let method: str = http_req_method(c);
+    let path: str = http_req_path(c);
+    let who: i32 = principal(c);
+    if str_eq(path, "/health") == 1 {
+        if str_eq(method, "GET") != 1 {
+            return http_respond_text(c, 405, "text/plain", "method");
+        }
+        return http_respond_text(c, 200, "text/plain", "ok");
+    }
+    if str_eq(path, "/images") == 1 {
+        if str_eq(method, "POST") != 1 {
+            return http_respond_text(c, 405, "text/plain", "method");
+        }
+        return handle_post_image(c, st, who);
+    }
+    if path_id(path) != 0 {
+        if str_eq(method, "GET") != 1 {
+            return http_respond_text(c, 405, "text/plain", "method");
+        }
+        return handle_get_image(c, st, path, who);
+    }
+    return send_not_found(c);
+}
+
+fn write_port(path: str, port: i32) -> i32 {
+    let b: Buf = buf_new(2);
+    if buf_len(b) < 0 { return -1; }
+    let hi: i32 = port / 256;
+    let lo: i32 = port - hi * 256;
+    if buf_push(b, lo) != 0 { return -2; }
+    if buf_push(b, hi) != 0 { return -2; }
+    let rc: i32 = buf_write_file(path, b);
+    if buf_free(b) != 0 { return -3; }
+    return rc;
+}
+
+fn main() -> i32 {
+    let mut st: Store = new_store();
+    let l: i32 = http_listen(0, 1048576);
+    if l <= 0 { return 10; }
+    let p: i32 = http_listen_port(l);
+    if write_port("__PORT__", p) != 0 { return 11; }
+    let mut handled: i32 = 0;
+    while handled < 1000 {
+        let c: i32 = http_accept(l, 5000);
+        if c == 0 { return 12; }
+        if c < 0 {
+            handled = handled + 1;
+        } else {
+            let path: str = http_req_path(c);
+            if str_eq(path, "/quit") == 1 {
+                if http_respond_text(c, 204, "text/plain", "") != 0 { return 13; }
+                if http_listener_close(l) != 0 { return 14; }
+                return 0;
+            }
+            if handle_request(c, &mut st) != 0 { return 15; }
+            handled = handled + 1;
+        }
+    }
+    if http_listener_close(l) != 0 { return 16; }
+    return 17;
+}

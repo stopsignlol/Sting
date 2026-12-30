@@ -1,0 +1,227 @@
+{
+  "tokenizer": "tiktoken:o200k_base+cl100k_base",
+  "results": [
+    {
+      "task": "compute",
+      "variant": "sting",
+      "files": [
+        "bench/suite/workloads/compute/compute.sting"
+      ],
+      "lines": 100,
+      "nbnc": 92,
+      "bytes": 1973,
+      "code_toks": 556,
+      "o200k": 718,
+      "cl100k": 718
+    },
+    {
+      "task": "compute",
+      "variant": "rust_checked",
+      "files": [
+        "bench/suite/workloads/compute/compute_checked.rs"
+      ],
+      "lines": 141,
+      "nbnc": 128,
+      "bytes": 2947,
+      "code_toks": 824,
+      "o200k": 1000,
+      "cl100k": 999
+    },
+    {
+      "task": "compute",
+      "variant": "rust_release",
+      "files": [
+        "bench/suite/workloads/compute/compute_release.rs"
+      ],
+      "lines": 103,
+      "nbnc": 94,
+      "bytes": 1895,
+      "code_toks": 525,
+      "o200k": 671,
+      "cl100k": 671
+    },
+    {
+      "task": "compute",
+      "variant": "c_checked",
+      "files": [
+        "bench/suite/workloads/compute/compute_checked.c"
+      ],
+      "lines": 151,
+      "nbnc": 137,
+      "bytes": 3390,
+      "code_toks": 865,
+      "o200k": 1163,
+      "cl100k": 1153
+    },
+    {
+      "task": "compute",
+      "variant": "c_unchecked",
+      "files": [
+        "bench/suite/workloads/compute/compute_unchecked.c"
+      ],
+      "lines": 111,
+      "nbnc": 102,
+      "bytes": 2168,
+      "code_toks": 555,
+      "o200k": 764,
+      "cl100k": 764
+    },
+    {
+      "task": "kv_store",
+      "variant": "sting_v2",
+      "files": [
+        "examples/kv_store.sting"
+      ],
+      "lines": 305,
+      "nbnc": 243,
+      "bytes": 10209,
+      "code_toks": 2568,
+      "o200k": 3397,
+      "cl100k": 3398
+    },
+    {
+      "task": "kv_store",
+      "variant": "sting_m63",
+      "files": [
+        "examples/kv_store_m63.sting"
+      ],
+      "lines": 109,
+      "nbnc": 97,
+      "bytes": 3955,
+      "code_toks": 1184,
+      "o200k": 1412,
+      "cl100k": 1414
+    },
+    {
+      "task": "kv_store",
+      "variant": "sting_m66",
+      "files": [
+        "examples/kv_store_m66.sting"
+      ],
+      "lines": 115,
+      "nbnc": 99,
+      "bytes": 4137,
+      "code_toks": 1299,
+      "o200k": 1487,
+      "cl100k": 1457
+    },
+    {
+      "task": "kv_store",
+      "variant": "sting_m68",
+      "files": [
+        "examples/kv_store_m68.sting"
+      ],
+      "lines": 116,
+      "nbnc": 100,
+      "bytes": 4010,
+      "code_toks": 1213,
+      "o200k": 1337,
+      "cl100k": 1337
+    },
+    {
+      "task": "kv_store",
+      "variant": "rust",
+      "files": [
+        "bench/suite/workloads/incremental_edit/kv_store_rs/src/main.rs"
+      ],
+      "lines": 142,
+      "nbnc": 124,
+      "bytes": 4219,
+      "code_toks": 1289,
+      "o200k": 1387,
+      "cl100k": 1384
+    },
+    {
+      "task": "bmp_decode",
+      "variant": "sting_v2",
+      "files": [
+        "examples/bmp.sting",
+        "examples/binary.sting"
+      ],
+      "lines": 392,
+      "nbnc": 304,
+      "bytes": 10872,
+      "code_toks": 2234,
+      "o200k": 3440,
+      "cl100k": 3449
+    },
+    {
+      "task": "bmp_decode",
+      "variant": "sting_m63",
+      "files": [
+        "examples/bmp_m63.sting"
+      ],
+      "lines": 119,
+      "nbnc": 103,
+      "bytes": 4279,
+      "code_toks": 1246,
+      "o200k": 1567,
+      "cl100k": 1557
+    },
+    {
+      "task": "bmp_decode",
+      "variant": "sting_m66",
+      "files": [
+        "examples/bmp_m66.sting"
+      ],
+      "lines": 125,
+      "nbnc": 104,
+      "bytes": 4182,
+      "code_toks": 1248,
+      "o200k": 1587,
+      "cl100k": 1577
+    },
+    {
+      "task": "bmp_decode",
+      "variant": "sting_m68",
+      "files": [
+        "examples/bmp_m68.sting"
+      ],
+      "lines": 128,
+      "nbnc": 107,
+      "bytes": 4156,
+      "code_toks": 1218,
+      "o200k": 1545,
+      "cl100k": 1536
+    },
+    {
+      "task": "bmp_decode",
+      "variant": "sting_m70",
+      "files": [
+        "examples/bmp_m70.sting"
+      ],
+      "lines": 87,
+      "nbnc": 73,
+      "bytes": 2900,
+      "code_toks": 837,
+      "o200k": 1061,
+      "cl100k": 1058
+    },
+    {
+      "task": "bmp_decode",
+      "variant": "rust",
+      "files": [
+        "bench/suite/workloads/incremental_edit/bmp_rs/src/main.rs"
+      ],
+      "lines": 157,
+      "nbnc": 147,
+      "bytes": 4593,
+      "code_toks": 1226,
+      "o200k": 1465,
+      "cl100k": 1462
+    },
+    {
+      "task": "showcase_m63",
+      "variant": "sting_m63",
+      "files": [
+        "examples/showcase_m63.sting"
+      ],
+      "lines": 68,
+      "nbnc": 56,
+      "bytes": 2017,
+      "code_toks": 451,
+      "o200k": 743,
+      "cl100k": 743
+    }
+  ]
+}

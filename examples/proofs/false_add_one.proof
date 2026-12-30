@@ -1,0 +1,9 @@
+# M4 proof fixture: a false claim with a well-formed certificate that does not
+# derive it. The only step is valid, so the certificate is not malformed; the
+# obligation itself is refuted by a checked counterexample (x = 0).
+# Expected outcome: disproved
+proposition: x + 1 = x
+types: x: int
+certificate: 32b31cfc29aa82cfeb2ffd2802c6f4e8ee3b6e04c73a9e573fb111b5fdf394c5
+steps:
+  s1: x + 1 = x + 1 by refl

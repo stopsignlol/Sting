@@ -1,0 +1,278 @@
+// examples/rpn_vm.sting
+// Checked stack-based RPN arithmetic bytecode VM.
+// Exercises: unit `enum Op`, exhaustive `match` inside a `for` loop, `Vec<Op>` +
+// `Vec<i64>` auto-`Drop`, `Option<i64>` from `Vec::pop`, `Result<i64, i32>` + `?`,
+// `i64::MIN / -1` and `i64::MIN % -1` guards, and a 100-iter multi-program stress loop.
+// Error codes: 1 = underflow, 2 = div/mod by zero, 3 = bad final depth,
+//   4 = Push past literal pool, 5 = i64 div/mod overflow (i64::MIN with -1).
+// Note: keeps trailing `};` on statement-position `match` for M81 compatibility.
+// Pre-graduation snapshot (`app-rpn-vm`, autodev_rpn_vm.sting, attempt 3):
+//   check=6.02ms, build=220.9ms, run_med=1.099ms, stripped=18,568B, loc=314, nbnc=276.
+
+enum Op {
+    Push,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Dup,
+    Swap,
+}
+
+struct Vm {
+    prog: Vec<Op>,
+    lits: Vec<i64>,
+    li: i32,
+    stack: Vec<i64>,
+    err: i32,
+}
+
+fn i64_min() -> i64 {
+    (0 as i64) - (922337203685477580 as i64) * (10 as i64) - (8 as i64)
+}
+
+fn err_code(r: Result<i64, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+impl Vm {
+    fn new() -> Self {
+        Self {
+            prog: Vec::new::<Op>(),
+            lits: Vec::new::<i64>(),
+            li: 0,
+            stack: Vec::new::<i64>(),
+            err: 0,
+        }
+    }
+
+    fn emit(&mut self, op: Op) {
+        self.prog.push(op);
+    }
+
+    fn emit_lit(&mut self, v: i64) {
+        self.prog.push(Op::Push);
+        self.lits.push(v);
+    }
+
+    fn pop(&mut self) -> Result<i64, i32> {
+        let top = self.stack.pop();
+        if top.is_none() {
+            self.err = 1;
+            return Err(1);
+        }
+        Ok(top.unwrap_or(0 as i64))
+    }
+
+    fn run(&mut self) -> Result<i64, i32> {
+        let mn = i64_min();
+        for pc in 0..self.prog.len() {
+            let op = self.prog[pc];
+            match op {
+                Op::Push => {
+                    if self.li >= self.lits.len() {
+                        self.err = 4;
+                        return Err(4);
+                    }
+                    let lit = self.lits[self.li];
+                    self.li += 1;
+                    self.stack.push(lit);
+                }
+                Op::Add => {
+                    let add_b = self.pop()?;
+                    let add_a = self.pop()?;
+                    self.stack.push(add_a + add_b);
+                }
+                Op::Sub => {
+                    let sub_b = self.pop()?;
+                    let sub_a = self.pop()?;
+                    self.stack.push(sub_a - sub_b);
+                }
+                Op::Mul => {
+                    let mul_b = self.pop()?;
+                    let mul_a = self.pop()?;
+                    self.stack.push(mul_a * mul_b);
+                }
+                Op::Div => {
+                    let div_b = self.pop()?;
+                    let div_a = self.pop()?;
+                    if div_b == (0 as i64) {
+                        self.err = 2;
+                        return Err(2);
+                    }
+                    if div_a == mn && div_b == (-1 as i64) {
+                        self.err = 5;
+                        return Err(5);
+                    }
+                    self.stack.push(div_a / div_b);
+                }
+                Op::Mod => {
+                    let mod_b = self.pop()?;
+                    let mod_a = self.pop()?;
+                    if mod_b == (0 as i64) {
+                        self.err = 2;
+                        return Err(2);
+                    }
+                    if mod_a == mn && mod_b == (-1 as i64) {
+                        self.err = 5;
+                        return Err(5);
+                    }
+                    self.stack.push(mod_a % mod_b);
+                }
+                Op::Dup => {
+                    let dup_v = self.pop()?;
+                    self.stack.push(dup_v);
+                    self.stack.push(dup_v);
+                }
+                Op::Swap => {
+                    let sw_b = self.pop()?;
+                    let sw_a = self.pop()?;
+                    self.stack.push(sw_b);
+                    self.stack.push(sw_a);
+                }
+            };
+        }
+        if self.stack.len() != 1 {
+            self.err = 3;
+            return Err(3);
+        }
+        Ok(self.stack[0])
+    }
+}
+
+fn check_bin_err(a: i64, b: i64, op: Op, want_err: i32) {
+    let mut vm = Vm::new();
+    vm.emit_lit(a);
+    vm.emit_lit(b);
+    vm.emit(op);
+    let r = vm.run();
+    assert(err_code(r) == want_err);
+    assert(vm.err == want_err);
+}
+
+fn check_bin_ok(a: i64, b: i64, op: Op, want: i64) {
+    let mut vm = Vm::new();
+    vm.emit_lit(a);
+    vm.emit_lit(b);
+    vm.emit(op);
+    let r = vm.run();
+    assert(r.is_ok());
+    assert(r.unwrap_or(0 as i64) == want);
+    assert(vm.stack.len() == 1);
+}
+
+fn test_errors() {
+    let mn = i64_min();
+
+    // Underflow on Add, Sub, Dup, Swap.
+    let mut u_add = Vm::new(); u_add.emit_lit(7 as i64); u_add.emit(Op::Add);
+    assert(err_code(u_add.run()) == 1); assert(u_add.err == 1);
+    let mut u_sub = Vm::new(); u_sub.emit_lit(5 as i64); u_sub.emit(Op::Sub);
+    assert(err_code(u_sub.run()) == 1); assert(u_sub.err == 1);
+    let mut u_dup = Vm::new(); u_dup.emit(Op::Dup);
+    assert(err_code(u_dup.run()) == 1); assert(u_dup.err == 1);
+    let mut u_sw = Vm::new(); u_sw.emit_lit(5 as i64); u_sw.emit(Op::Swap);
+    assert(err_code(u_sw.run()) == 1); assert(u_sw.err == 1);
+
+    // Div/Mod by zero and i64::MIN with -1 overflow.
+    check_bin_err(5 as i64, 0 as i64, Op::Div, 2);
+    check_bin_err(5 as i64, 0 as i64, Op::Mod, 2);
+    check_bin_err(mn, -1 as i64, Op::Div, 5);
+    check_bin_err(mn, -1 as i64, Op::Mod, 5);
+
+    // Bad final stack depth (2 left over, 0 on empty program).
+    let mut d2 = Vm::new(); d2.emit_lit(2 as i64); d2.emit_lit(3 as i64);
+    assert(err_code(d2.run()) == 3); assert(d2.err == 3);
+    let mut d0 = Vm::new();
+    assert(err_code(d0.run()) == 3); assert(d0.err == 3);
+
+    // Push past literal pool.
+    let mut oob = Vm::new(); oob.emit_lit(1 as i64); oob.emit(Op::Push);
+    assert(err_code(oob.run()) == 4); assert(oob.err == 4);
+}
+
+fn test_happy() {
+    // (3 + 4) dup mul == 49
+    let mut sq = Vm::new();
+    sq.emit_lit(3 as i64); sq.emit_lit(4 as i64); sq.emit(Op::Add);
+    sq.emit(Op::Dup); sq.emit(Op::Mul);
+    let sq_r = sq.run();
+    assert(sq_r.is_ok());
+    assert(sq_r.unwrap_or(-1 as i64) == 49 as i64);
+    assert(sq.stack.len() == 1);
+
+    // (2 + 3) * 4 - 5 == 15
+    let mut ex = Vm::new();
+    ex.emit_lit(2 as i64); ex.emit_lit(3 as i64); ex.emit(Op::Add);
+    ex.emit_lit(4 as i64); ex.emit(Op::Mul);
+    ex.emit_lit(5 as i64); ex.emit(Op::Sub);
+    let ex_r = ex.run();
+    assert(ex_r.is_ok());
+    assert(ex_r.unwrap_or(-1 as i64) == 15 as i64);
+
+    // All binary ops including non-commutative Sub, truncating Div, and Mod.
+    check_bin_ok(10 as i64, 3 as i64, Op::Sub, 7 as i64);
+    check_bin_ok(20 as i64, 4 as i64, Op::Div, 5 as i64);
+    check_bin_ok(-7 as i64, 2 as i64, Op::Div, -3 as i64);
+    check_bin_ok(10 as i64, 3 as i64, Op::Mod, 1 as i64);
+
+    // Swap reorders (3, 10 -> 10, 3 -> sub == 7); Dup squares (6 * 6 == 36).
+    let mut sw = Vm::new();
+    sw.emit_lit(3 as i64); sw.emit_lit(10 as i64); sw.emit(Op::Swap); sw.emit(Op::Sub);
+    let sw_r = sw.run();
+    assert(sw_r.is_ok());
+    assert(sw_r.unwrap_or(-1 as i64) == 7 as i64);
+    let mut dp = Vm::new();
+    dp.emit_lit(6 as i64); dp.emit(Op::Dup); dp.emit(Op::Mul);
+    let dp_r = dp.run();
+    assert(dp_r.is_ok());
+    assert(dp_r.unwrap_or(-1 as i64) == 36 as i64);
+}
+
+fn test_stress() -> i32 {
+    let mut runs = 0;
+    for i in 0..100 {
+        let mut e_vm = Vm::new();
+        e_vm.emit_lit((i + 2) as i64);
+        e_vm.emit_lit(3 as i64);
+        e_vm.emit(Op::Add);
+        e_vm.emit_lit(4 as i64);
+        e_vm.emit(Op::Mul);
+        e_vm.emit_lit(5 as i64);
+        e_vm.emit(Op::Sub);
+        let e_res = e_vm.run();
+        assert(e_res.is_ok());
+        assert(e_res.unwrap_or(-1 as i64) == (i as i64) * (4 as i64) + (15 as i64));
+        runs += 1;
+
+        let d = ((i % 9) + 1) as i64;
+        let mut q_vm = Vm::new();
+        q_vm.emit_lit(1000 as i64); q_vm.emit_lit(d); q_vm.emit(Op::Div);
+        let q_res = q_vm.run();
+        assert(q_res.is_ok());
+        let q = q_res.unwrap_or(-1 as i64);
+        runs += 1;
+
+        let mut m_vm = Vm::new();
+        m_vm.emit_lit(1000 as i64); m_vm.emit_lit(d); m_vm.emit(Op::Mod);
+        let m_res = m_vm.run();
+        assert(m_res.is_ok());
+        let m = m_res.unwrap_or(-1 as i64);
+        assert(q * d + m == (1000 as i64));
+        runs += 1;
+    }
+    assert(runs == 300);
+    runs
+}
+
+fn main() -> i32 {
+    test_errors();
+    test_happy();
+    assert(test_stress() == 300);
+    print_str("RPN_VM PASS\n");
+    0
+}

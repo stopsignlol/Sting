@@ -1,0 +1,333 @@
+// examples/http_req_parse.sting
+// Strict offline bounded HTTP/1.1 request-line & header parser (no network I/O).
+// Exercises: unit `enum HttpMethod`, `copy struct HttpReq`, `Result<HttpReq, i32>`,
+// `str` + `Buf` validation (`defer { b.free(); }`), CRLF smuggling rejection,
+// case-insensitive ASCII header matching, duplicate `Host`/`Content-Length`
+// rejection, CL.TE smuggling rejection, and 25+ valid/adversarial vectors.
+// Error codes:
+//   1 = missing CRLFCRLF terminator    7 = too many headers
+//   2 = header block exceeds limit     8 = malformed header line/name/value
+//   3 = bare CR/LF, NUL, or CTL byte   9 = missing, empty, or invalid/dup Host
+//   4 = unsupported/bad method        10 = duplicate Content-Length
+//   5 = invalid request target        11 = invalid/overflow Content-Length
+//   6 = unsupported HTTP version      12 = Content-Length + Transfer-Encoding conflict
+
+enum HttpMethod { Get, Post, Put, Delete, Head }
+
+fn method_id(m: HttpMethod) -> i32 {
+    match m {
+        HttpMethod::Get => 1,
+        HttpMethod::Post => 2,
+        HttpMethod::Put => 3,
+        HttpMethod::Delete => 4,
+        HttpMethod::Head => 5,
+    }
+}
+
+copy struct HttpReq {
+    method: HttpMethod,
+    target_len: i32,
+    header_count: i32,
+    has_host: bool,
+    has_content_length: bool,
+    content_length: i64,
+    has_chunked: bool,
+    body_start: i32,
+}
+
+fn req_err(r: Result<HttpReq, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn must_req(r: Result<HttpReq, i32>) -> HttpReq {
+    assert(r.is_ok());
+    r.unwrap_or(HttpReq {
+        method: HttpMethod::Get,
+        target_len: 0, header_count: 0,
+        has_host: false, has_content_length: false,
+        content_length: 0, has_chunked: false, body_start: 0,
+    })
+}
+
+fn to_lower(b: i32) -> i32 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn is_tchar(b: i32) -> bool {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { return true; }
+    if b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 { return true; }
+    if b == 42 || b == 43 || b == 45 || b == 46 { return true; }
+    if b == 94 || b == 95 || b == 96 || b == 124 || b == 126 { return true; }
+    false
+}
+
+fn range_eq_exact(s: str, a: i32, b: i32, lit: str) -> bool {
+    let wl = str_len(lit);
+    if b - a != wl { return false; }
+    for i in 0..wl {
+        if str_byte(s, a + i) != str_byte(lit, i) { return false; }
+    }
+    true
+}
+
+fn range_eq_ci(s: str, a: i32, b: i32, lower_lit: str) -> bool {
+    let wl = str_len(lower_lit);
+    if b - a != wl { return false; }
+    for i in 0..wl {
+        if to_lower(str_byte(s, a + i)) != str_byte(lower_lit, i) { return false; }
+    }
+    true
+}
+
+fn parse_method(s: str, a: i32, b: i32) -> Result<HttpMethod, i32> {
+    if range_eq_exact(s, a, b, "GET") { return Ok(HttpMethod::Get); }
+    if range_eq_exact(s, a, b, "POST") { return Ok(HttpMethod::Post); }
+    if range_eq_exact(s, a, b, "PUT") { return Ok(HttpMethod::Put); }
+    if range_eq_exact(s, a, b, "DELETE") { return Ok(HttpMethod::Delete); }
+    if range_eq_exact(s, a, b, "HEAD") { return Ok(HttpMethod::Head); }
+    Err(4)
+}
+
+fn parse_cl(s: str, a: i32, b: i32) -> Result<i64, i32> {
+    if a >= b { return Err(11); }
+    let max_i64: i64 = (922337203685477580 as i64) * (10 as i64) + (7 as i64);
+    let mut val: i64 = 0;
+    for i in a..b {
+        let c = str_byte(s, i);
+        if c < 48 || c > 57 { return Err(11); }
+        let d = (c - 48) as i64;
+        if val > (max_i64 - d) / (10 as i64) { return Err(11); }
+        val = val * (10 as i64) + d;
+    }
+    Ok(val)
+}
+
+fn find_hdr_end(s: str, n: i32, max_hdr_bytes: i32) -> Result<i32, i32> {
+    let lim = if n < max_hdr_bytes { n } else { max_hdr_bytes };
+    let mut i = 0;
+    while i < lim {
+        let c = str_byte(s, i);
+        if c == 0 { return Err(3); }
+        if c == 13 {
+            if i + 1 >= n || str_byte(s, i + 1) != 10 { return Err(3); }
+            if i + 3 < n && str_byte(s, i + 2) == 13 && str_byte(s, i + 3) == 10 {
+                if i + 4 > max_hdr_bytes { return Err(2); }
+                return Ok(i + 4);
+            }
+            i += 2;
+        } else if c == 10 {
+            return Err(3); // bare LF
+        } else {
+            i += 1;
+        }
+    }
+    if n >= max_hdr_bytes { return Err(2); }
+    Err(1)
+}
+
+fn find_crlf(s: str, start: i32, limit: i32) -> Result<i32, i32> {
+    let mut i = start;
+    while i < limit {
+        let c = str_byte(s, i);
+        if c == 13 {
+            if i + 1 >= limit || str_byte(s, i + 1) != 10 { return Err(3); }
+            return Ok(i);
+        }
+        if c == 10 || c == 0 { return Err(3); }
+        i += 1;
+    }
+    Err(1)
+}
+
+fn parse_http_req(raw: str, max_hdr_bytes: i32, max_hdr_count: i32) -> Result<HttpReq, i32> {
+    let n = str_len(raw);
+    if max_hdr_bytes <= 0 || max_hdr_count < 0 { return Err(2); }
+    let body_start = find_hdr_end(raw, n, max_hdr_bytes)?;
+    let hdr_limit = body_start - 2; // includes trailing CRLF of last header (or request line)
+
+    // Request line: METHOD SP TARGET SP HTTP/1.1
+    let rl_end = find_crlf(raw, 0, body_start)?;
+    let mut sp1 = -1;
+    let mut sp2 = -1;
+    for i in 0..rl_end {
+        let c = str_byte(raw, i);
+        if c < 32 || c == 127 { return Err(3); }
+        if c == 32 {
+            if sp1 < 0 { sp1 = i; }
+            else if sp2 < 0 { sp2 = i; }
+            else { return Err(5); } // extra SP in request line
+        }
+    }
+    if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= rl_end { return Err(5); }
+    let method = parse_method(raw, 0, sp1)?;
+    let tgt_start = sp1 + 1;
+    if str_byte(raw, tgt_start) != 47 { return Err(5); } // must start with '/'
+    if !range_eq_exact(raw, sp2 + 1, rl_end, "HTTP/1.1") { return Err(6); }
+
+    let mut has_host = false;
+    let mut has_cl = false;
+    let mut cl: i64 = 0;
+    let mut has_chunked = false;
+    let mut hcount = 0;
+    let mut pos = rl_end + 2;
+
+    while pos < hdr_limit {
+        let line_end = find_crlf(raw, pos, body_start)?;
+        if line_end == pos { break; }
+        hcount += 1;
+        if hcount > max_hdr_count { return Err(7); }
+
+        let first = str_byte(raw, pos);
+        if first == 32 || first == 9 { return Err(8); } // obs-fold rejected
+        let mut colon = -1;
+        for i in pos..line_end {
+            if str_byte(raw, i) == 58 { colon = i; break; }
+        }
+        if colon <= pos { return Err(8); }
+        for i in pos..colon {
+            if !is_tchar(str_byte(raw, i)) { return Err(8); }
+        }
+        let mut va = colon + 1;
+        let mut vb = line_end;
+        while va < vb && (str_byte(raw, va) == 32 || str_byte(raw, va) == 9) { va += 1; }
+        while vb > va && (str_byte(raw, vb - 1) == 32 || str_byte(raw, vb - 1) == 9) { vb -= 1; }
+        for i in va..vb {
+            let c = str_byte(raw, i);
+            if c == 9 { continue; }
+            if c < 32 || c == 127 { return Err(3); }
+        }
+
+        if range_eq_ci(raw, pos, colon, "host") {
+            if has_host { return Err(9); }
+            if va >= vb { return Err(9); }
+            for i in va..vb {
+                let c = str_byte(raw, i);
+                if c <= 32 || c == 64 || c == 127 { return Err(9); }
+            }
+            has_host = true;
+        } else if range_eq_ci(raw, pos, colon, "content-length") {
+            if has_cl { return Err(10); }
+            cl = parse_cl(raw, va, vb)?;
+            has_cl = true;
+        } else if range_eq_ci(raw, pos, colon, "transfer-encoding") {
+            has_chunked = true;
+        }
+        pos = line_end + 2;
+    }
+
+    if !has_host { return Err(9); }
+    if has_cl && has_chunked { return Err(12); }
+
+    Ok(HttpReq {
+        method: method,
+        target_len: sp2 - tgt_start,
+        header_count: hcount,
+        has_host: has_host,
+        has_content_length: has_cl,
+        content_length: cl,
+        has_chunked: has_chunked,
+        body_start: body_start,
+    })
+}
+
+// Rejects embedded NUL bytes in binary mock buffers before delegating to str parser.
+fn check_buf_no_nul(b: Buf) -> Result<(), i32> {
+    let n = b.len();
+    for i in 0..n {
+        if b.get(i) == 0 { return Err(3); }
+    }
+    Ok(())
+}
+
+fn test_valid() {
+    let r1 = must_req(parse_http_req("GET /health HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", 1024, 32));
+    assert(method_id(r1.method) == method_id(HttpMethod::Get));
+    assert(r1.target_len == 7 && r1.header_count == 1);
+    assert(r1.has_host && !r1.has_content_length);
+
+    let raw2 = "POST /api/items HTTP/1.1\r\nhOsT: localhost\r\ncOnTeNt-LeNgTh: 11\r\nX-Tag:\tfoo\t\r\n\r\nhello=world";
+    let r2 = must_req(parse_http_req(raw2, 1024, 32));
+    assert(method_id(r2.method) == method_id(HttpMethod::Post));
+    assert(r2.header_count == 3 && r2.content_length == (11 as i64));
+    assert(r2.has_content_length);
+    assert(str_len(raw2) - r2.body_start == 11);
+
+    let r3 = must_req(parse_http_req("PUT /v1/k HTTP/1.1\r\nHost: a.local\r\nContent-Length: 0\r\n\r\n", 1024, 32));
+    assert(method_id(r3.method) == method_id(HttpMethod::Put) && r3.content_length == (0 as i64));
+
+    let r4 = must_req(parse_http_req("DELETE /v1/k HTTP/1.1\r\nHost: a.local\r\n\r\n", 1024, 32));
+    assert(method_id(r4.method) == method_id(HttpMethod::Delete));
+
+    let r5 = must_req(parse_http_req("HEAD / HTTP/1.1\r\nHost: a.local\r\n\r\n", 1024, 32));
+    assert(method_id(r5.method) == method_id(HttpMethod::Head) && r5.target_len == 1);
+
+    let r6 = must_req(parse_http_req("POST /up HTTP/1.1\r\nHost: a.local\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 1024, 32));
+    assert(r6.has_chunked && !r6.has_content_length);
+}
+
+fn test_adversarial() {
+    // Truncated / missing CRLFCRLF and oversized header block.
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: x\r\n", 1024, 32)) == 1);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: x\r\n\r\n", 16, 32)) == 2);
+
+    // CRLF / bare LF / bare CR / CTL smuggling.
+    assert(req_err(parse_http_req("GET / HTTP/1.1\nHost: x\n\n", 1024, 32)) == 3);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\rHost: x\r\n\r\n", 1024, 32)) == 3);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: x\nEvil: 1\r\n\r\n", 1024, 32)) == 3);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: x\rEvil: 1\r\n\r\n", 1024, 32)) == 3);
+
+    // Bad methods, targets, and versions.
+    assert(req_err(parse_http_req("TRACE / HTTP/1.1\r\nHost: x\r\n\r\n", 1024, 32)) == 4);
+    assert(req_err(parse_http_req("get / HTTP/1.1\r\nHost: x\r\n\r\n", 1024, 32)) == 4);
+    assert(req_err(parse_http_req("GET  / HTTP/1.1\r\nHost: x\r\n\r\n", 1024, 32)) == 5);
+    assert(req_err(parse_http_req("GET foo HTTP/1.1\r\nHost: x\r\n\r\n", 1024, 32)) == 5);
+    assert(req_err(parse_http_req("GET / HTTP/1.0\r\nHost: x\r\n\r\n", 1024, 32)) == 6);
+    assert(req_err(parse_http_req("GET / HTTP/2.0\r\nHost: x\r\n\r\n", 1024, 32)) == 6);
+
+    // Header count / syntax / obs-fold.
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n\r\n", 1024, 1)) == 7);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: x\r\nNoColon\r\n\r\n", 1024, 32)) == 8);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost : x\r\n\r\n", 1024, 32)) == 8);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n", 1024, 32)) == 8);
+
+    // Host validation.
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nX-A: 1\r\n\r\n", 1024, 32)) == 9);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 1024, 32)) == 9);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost:   \r\n\r\n", 1024, 32)) == 9);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: user@host\r\n\r\n", 1024, 32)) == 9);
+    assert(req_err(parse_http_req("GET / HTTP/1.1\r\nHost: a b\r\n\r\n", 1024, 32)) == 9);
+
+    // Content-Length & CL.TE smuggling.
+    assert(req_err(parse_http_req("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", 1024, 32)) == 10);
+    assert(req_err(parse_http_req("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n", 1024, 32)) == 11);
+    assert(req_err(parse_http_req("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1,2\r\n\r\n", 1024, 32)) == 11);
+    assert(req_err(parse_http_req("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9223372036854775808\r\n\r\n", 1024, 32)) == 11);
+    assert(req_err(parse_http_req("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", 1024, 32)) == 12);
+
+    // Embedded NUL byte caught in offline mock Buf.
+    let b = buf_new(32);
+    defer { b.free(); }
+    assert(b.push(71) >= 0 && b.push(69) >= 0 && b.push(84) >= 0 && b.push(0) >= 0);
+    let nb = check_buf_no_nul(b);
+    assert(nb.is_err());
+}
+
+fn main() -> i32 {
+    test_valid();
+    test_adversarial();
+    let sample = "GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Mode: offline\r\n\r\n";
+    let slen = str_len(sample);
+    for _ in 0..100 {
+        let b = buf_new(slen + 1);
+        defer { b.free(); }
+        for i in 0..slen { assert(b.push(str_byte(sample, i)) >= 0); }
+        assert(check_buf_no_nul(b).is_ok());
+        let r = must_req(parse_http_req(sample, 1024, 16));
+        assert(r.header_count == 2 && r.target_len == 3);
+    }
+    print_str("HTTP_REQ_PARSE PASS\n");
+    0
+}

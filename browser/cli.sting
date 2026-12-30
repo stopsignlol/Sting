@@ -1,0 +1,846 @@
+//! Browser Track B1/B2/B3/B4/B5 · Standalone local HTML document CLI (`sting-dom`).
+//!
+//! Offline local file inspection only: zero network requests, zero script
+//! execution, zero Chromium/WebView dependencies.
+//!
+//! Usage:
+//!   sting-dom <file.html>                        Print deterministic DOM snapshot
+//!   sting-dom <file.html> snapshot               Print deterministic DOM snapshot
+//!   sting-dom <file.html> links                  Extract `<a href="...">` links
+//!   sting-dom <file.html> forms                  Extract `<form>` and `<input>` fields
+//!   sting-dom <file.html> <css-selector>         Print matching nodes & accessible names
+//!   sting-dom <file.html> --select <sel>         Print matching nodes & accessible names
+//!   sting-dom <file.html> layout [w h]           Print layout dump (B2/B4; default 800x600)
+//!   sting-dom <file.html> --layout [w h]         Same as `layout`
+//!   sting-dom <file.html> layout-ua [w h]        Print UA-styled layout dump (B5; default 800x600)
+//!   sting-dom <file.html> render [w h] <out>     Render to .bmp or .ppm (B3/B4/B5; default 800x600)
+//!   sting-dom <file.html> --render [w h] <out>   Same as `render`
+//!   sting-dom <file.html> hit <w> <h> <x> <y>    Hit-test viewport coordinate (B4)
+//!   sting-dom <file.html> --hit <w> <h> <x> <y>  Same as `hit`
+//!   sting-dom <file.html> audit [w h]            HTML/CSS diagnostics & a11y summary (B5)
+//!   sting-dom <file.html> --audit [w h]          Same as `audit`
+
+mod dom;
+mod html_parse;
+mod selector;
+mod layout;
+mod render;
+
+fn MAX_INPUT_BYTES() -> i32 { return 65536; }
+fn MAX_OUT_BYTES() -> i32 { return 131072; }
+
+fn print_usage() -> i32 {
+    let _u1: i32 = eprint_str("usage: sting-dom <file.html> [snapshot|links|forms|layout [w h]|layout-ua [w h]|render [w h] <out.bmp|out.ppm>|hit <w> <h> <x> <y>|audit [w h]|<selector>|--select <selector>]\n");
+    return 2;
+}
+
+// Returns 1 for .bmp, 2 for .ppm (ASCII case-insensitive), else 0.
+fn detect_image_ext(path: str) -> i32 {
+    let n: i32 = str_len(path);
+    if n < 4 { return 0; }
+    if str_byte(path, n - 4) == 46 {
+        let c1: i32 = dom::ascii_lower(str_byte(path, n - 3));
+        let c2: i32 = dom::ascii_lower(str_byte(path, n - 2));
+        let c3: i32 = dom::ascii_lower(str_byte(path, n - 1));
+        if c1 == 98 && c2 == 109 && c3 == 112 { return 1; }
+        if c1 == 112 && c2 == 112 && c3 == 109 { return 2; }
+    }
+    return 0;
+}
+
+fn run_render(d: &dom::Dom, vw: i32, vh: i32, out_path: str, fmt: i32) -> i32 {
+    let canvas_cap: i32 = render::canvas_byte_size(vw, vh);
+    if canvas_cap < 0 {
+        if canvas_cap == render::ERR_VIEWPORT() {
+            let _e: i32 = eprint_str("error: render viewport must be 1..1024 x 1..1024\n");
+            return 2;
+        }
+        return print_dom_error("error: render viewport exceeds limit", canvas_cap);
+    }
+    let mut img_cap: i32 = canvas_cap + 64;
+    if fmt == 1 {
+        let bfs: i32 = render::bmp_file_size(vw, vh);
+        if bfs < 0 {
+            return print_dom_error("error: BMP size exceeds limit", bfs);
+        }
+        img_cap = bfs;
+    }
+    let canvas: Buf = buf_new(canvas_cap);
+    if buf_len(canvas) < 0 {
+        let _e: i32 = eprint_str("error: failed to allocate canvas buffer\n");
+        return 1;
+    }
+    let rrc: i32 = render::render_document_ua(d, vw, vh, canvas, layout::DEFAULT_FONT_W(), layout::DEFAULT_LINE_H());
+    if rrc != 0 {
+        let _fc: i32 = buf_free(canvas);
+        return print_dom_error("error: render failed", rrc);
+    }
+    let img: Buf = buf_new(img_cap);
+    if buf_len(img) < 0 {
+        let _fc: i32 = buf_free(canvas);
+        let _e: i32 = eprint_str("error: failed to allocate image output buffer\n");
+        return 1;
+    }
+    let mut erc: i32 = 0;
+    if fmt == 1 {
+        erc = render::encode_bmp(canvas, vw, vh, img);
+    } else {
+        erc = render::encode_ppm(canvas, vw, vh, img);
+    }
+    let _fc: i32 = buf_free(canvas);
+    if erc != 0 {
+        let _fi: i32 = buf_free(img);
+        return print_dom_error("error: image encode failed", erc);
+    }
+    let wrc: i32 = buf_write_file(out_path, img);
+    let _fi: i32 = buf_free(img);
+    if wrc != 0 {
+        return print_dom_error("error: failed to write output image", wrc);
+    }
+    return 0;
+}
+
+fn print_dom_error(prefix: str, code: i32) -> i32 {
+    let _p: i32 = eprint_str(prefix);
+    let _c: i32 = eprint_str(": code ");
+    let _n: i32 = print_i32(code);
+    let _nl: i32 = eprint_str("\n");
+    return 1;
+}
+
+// Parses a positive decimal viewport dimension (1..1000000); -1 on error.
+fn parse_dim_arg(s: str) -> i32 {
+    let n: i32 = str_len(s);
+    if n <= 0 || n > 7 { return -1; }
+    let mut v: i32 = 0;
+    let mut i: i32 = 0;
+    while i < n {
+        let ch: i32 = str_byte(s, i);
+        if dom::ascii_is_digit(ch) == 0 { return -1; }
+        v = v * 10 + (ch - 48);
+        i = i + 1;
+    }
+    if v <= 0 || v > 1000000 { return -1; }
+    return v;
+}
+
+// Parses a signed decimal coordinate (-1000000..1000000). Sets `ok_out` via return >= -1000000;
+// returns -2000000 on invalid syntax.
+fn parse_coord_arg(s: str) -> i32 {
+    let n: i32 = str_len(s);
+    if n <= 0 || n > 8 { return -2000000; }
+    let mut i: i32 = 0;
+    let mut neg: i32 = 0;
+    if str_byte(s, 0) == 45 {
+        if n == 1 { return -2000000; }
+        neg = 1;
+        i = 1;
+    }
+    let mut v: i32 = 0;
+    while i < n {
+        let ch: i32 = str_byte(s, i);
+        if dom::ascii_is_digit(ch) == 0 { return -2000000; }
+        v = v * 10 + (ch - 48);
+        if v > 1000000 { return -2000000; }
+        i = i + 1;
+    }
+    if neg == 1 { return 0 - v; }
+    return v;
+}
+
+fn run_hit(d: &dom::Dom, vw: i32, vh: i32, hx: i32, hy: i32, out: Buf) -> i32 {
+    if hx < 0 || hy < 0 || hx >= vw || hy >= vh {
+        return dom::out_push_str(out, "MISS\n");
+    }
+    let boxes: Buf = buf_new(layout::MAX_BOXES() * layout::BOX_FIELDS() * 4 + 16);
+    if buf_len(boxes) < 0 { return layout::ERR_ALLOC(); }
+    let lrc: i32 = layout::layout_compute(d, vw, vh, boxes);
+    if lrc != 0 {
+        let _fb: i32 = buf_free(boxes);
+        return lrc;
+    }
+    let hit_node: i32 = layout::layout_hit_test(d, boxes, hx, hy);
+    if hit_node < 0 {
+        let _fb: i32 = buf_free(boxes);
+        return dom::out_push_str(out, "MISS\n");
+    }
+    let _r0: i32 = dom::out_push_str(out, "HIT ");
+    let _r1: i32 = dom::out_push_pool(out, d, dom::node_name_off(d, hit_node), dom::node_name_len(d, hit_node));
+    let id_attr: i32 = dom::node_find_attr(d, hit_node, "id");
+    if id_attr >= 0 && dom::attr_val_len(d, id_attr) > 0 {
+        let _ri0: i32 = dom::out_push_str(out, " #");
+        let _ri1: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, id_attr), dom::attr_val_len(d, id_attr));
+    }
+    let cls_attr: i32 = dom::node_find_attr(d, hit_node, "class");
+    if cls_attr >= 0 && dom::attr_val_len(d, cls_attr) > 0 {
+        let _rc0: i32 = dom::out_push_str(out, " class=\"");
+        let _rc1: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, cls_attr), dom::attr_val_len(d, cls_attr));
+        let _rc2: i32 = dom::out_push_str(out, "\"");
+    }
+    let href_buf: Buf = buf_new(1024);
+    if buf_len(href_buf) >= 0 {
+        let lnk: i32 = layout::layout_link_at(d, boxes, hx, hy, href_buf);
+        if lnk >= 0 {
+            let _lh0: i32 = dom::out_push_str(out, " href=\"");
+            let hn: i32 = buf_len(href_buf);
+            let mut hi: i32 = 0;
+            while hi < hn {
+                let _hp: i32 = buf_push(out, buf_get(href_buf, hi));
+                hi = hi + 1;
+            }
+            let _lh1: i32 = dom::out_push_str(out, "\"");
+        }
+        let _fh: i32 = buf_free(href_buf);
+    }
+    let _fb: i32 = buf_free(boxes);
+    return buf_push(out, 10);
+}
+
+// ---- Track B5: Offline HTML/CSS diagnostics & accessibility audit ----
+
+fn audit_buf_eq_ci(src: Buf, start: i32, end: i32, lit: str) -> i32 {
+    let n: i32 = str_len(lit);
+    if end - start != n { return 0; }
+    let mut i: i32 = 0;
+    while i < n {
+        if dom::ascii_lower(buf_get(src, start + i)) != dom::ascii_lower(str_byte(lit, i)) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn audit_is_void_tag(src: Buf, s: i32, e: i32) -> i32 {
+    let n: i32 = e - s;
+    if n == 2 {
+        if audit_buf_eq_ci(src, s, e, "br") == 1 || audit_buf_eq_ci(src, s, e, "hr") == 1 { return 1; }
+    } else if n == 3 {
+        if audit_buf_eq_ci(src, s, e, "img") == 1 || audit_buf_eq_ci(src, s, e, "col") == 1
+            || audit_buf_eq_ci(src, s, e, "wbr") == 1 { return 1; }
+    } else if n == 4 {
+        if audit_buf_eq_ci(src, s, e, "meta") == 1 || audit_buf_eq_ci(src, s, e, "link") == 1
+            || audit_buf_eq_ci(src, s, e, "area") == 1 || audit_buf_eq_ci(src, s, e, "base") == 1 { return 1; }
+    } else if n == 5 {
+        if audit_buf_eq_ci(src, s, e, "input") == 1 || audit_buf_eq_ci(src, s, e, "embed") == 1
+            || audit_buf_eq_ci(src, s, e, "param") == 1 || audit_buf_eq_ci(src, s, e, "track") == 1 { return 1; }
+    } else if n == 6 {
+        if audit_buf_eq_ci(src, s, e, "source") == 1 { return 1; }
+    }
+    return 0;
+}
+
+fn audit_stack_eq(names: Buf, off: i32, len: i32, src: Buf, s: i32, e: i32) -> i32 {
+    if e - s != len { return 0; }
+    let mut i: i32 = 0;
+    while i < len {
+        if buf_get(names, off + i) != dom::ascii_lower(buf_get(src, s + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn audit_skip_raw_text(src: Buf, pos: i32, end: i32, tag: str) -> i32 {
+    let mut p: i32 = pos;
+    let tlen: i32 = str_len(tag);
+    while p < end {
+        if buf_get(src, p) == 60 && p + 2 + tlen < end && buf_get(src, p + 1) == 47 {
+            if audit_buf_eq_ci(src, p + 2, p + 2 + tlen, tag) == 1 {
+                let after: i32 = buf_get(src, p + 2 + tlen);
+                if after == 62 || dom::ascii_is_ws(after) == 1 || after == 47 {
+                    let mut q: i32 = p + 2 + tlen;
+                    while q < end && buf_get(src, q) != 62 { q = q + 1; }
+                    if q < end { return q + 1; }
+                    return end;
+                }
+            }
+        }
+        p = p + 1;
+    }
+    return end;
+}
+
+// Counts unclosed start tags in raw HTML bytes (skipping comments, declarations,
+// void elements, self-closing tags, and inert <script>/<style> bodies).
+pub fn count_unclosed_tags(src: Buf) -> i32 {
+    let end: i32 = buf_len(src);
+    if end <= 0 { return 0; }
+    let offs: Buf = buf_new(256 * 8);
+    let names: Buf = buf_new(4096);
+    if buf_len(offs) < 0 || buf_len(names) < 0 {
+        if buf_len(offs) >= 0 { let _f: i32 = buf_free(offs); }
+        if buf_len(names) >= 0 { let _f: i32 = buf_free(names); }
+        return 0;
+    }
+    let mut depth: i32 = 0;
+    let mut unclosed: i32 = 0;
+    let mut p: i32 = 0;
+    while p < end {
+        let ch: i32 = buf_get(src, p);
+        if ch == 60 && p + 1 < end {
+            let next: i32 = buf_get(src, p + 1);
+            if next == 33 {
+                if p + 3 < end && buf_get(src, p + 2) == 45 && buf_get(src, p + 3) == 45 {
+                    let mut c: i32 = p + 4;
+                    while c + 2 < end {
+                        if buf_get(src, c) == 45 && buf_get(src, c + 1) == 45 && buf_get(src, c + 2) == 62 {
+                            break;
+                        }
+                        c = c + 1;
+                    }
+                    if c + 2 < end { p = c + 3; } else { p = end; }
+                } else {
+                    p = p + 2;
+                    while p < end && buf_get(src, p) != 62 { p = p + 1; }
+                    if p < end { p = p + 1; }
+                }
+            } else if next == 63 {
+                p = p + 2;
+                while p < end && buf_get(src, p) != 62 { p = p + 1; }
+                if p < end { p = p + 1; }
+            } else if next == 47 {
+                let ns: i32 = p + 2;
+                let mut ne: i32 = ns;
+                while ne < end && dom::ascii_is_tag_char(buf_get(src, ne)) == 1 { ne = ne + 1; }
+                if ne > ns {
+                    let mut k: i32 = depth - 1;
+                    let mut found: i32 = -1;
+                    while k >= 0 {
+                        let o: i32 = dom::buf_get_u32_le(offs, k * 8);
+                        let l: i32 = dom::buf_get_u32_le(offs, k * 8 + 4);
+                        if audit_stack_eq(names, o, l, src, ns, ne) == 1 {
+                            found = k;
+                            break;
+                        }
+                        k = k - 1;
+                    }
+                    if found >= 0 {
+                        unclosed = unclosed + (depth - 1 - found);
+                        depth = found;
+                    }
+                }
+                p = ne;
+                while p < end && buf_get(src, p) != 62 { p = p + 1; }
+                if p < end { p = p + 1; }
+            } else if dom::ascii_is_alpha(next) == 1 {
+                let ns: i32 = p + 1;
+                let mut ne: i32 = ns;
+                while ne < end && dom::ascii_is_tag_char(buf_get(src, ne)) == 1 { ne = ne + 1; }
+                let mut q: i32 = ne;
+                let mut quote: i32 = 0;
+                let mut self_close: i32 = 0;
+                while q < end {
+                    let qc: i32 = buf_get(src, q);
+                    if quote != 0 {
+                        if qc == quote { quote = 0; }
+                    } else if qc == 34 || qc == 39 {
+                        quote = qc;
+                    } else if qc == 47 && q + 1 < end && buf_get(src, q + 1) == 62 {
+                        self_close = 1;
+                        q = q + 2;
+                        break;
+                    } else if qc == 62 {
+                        q = q + 1;
+                        break;
+                    }
+                    q = q + 1;
+                }
+                p = q;
+                if self_close == 0 {
+                    if audit_buf_eq_ci(src, ns, ne, "script") == 1 {
+                        p = audit_skip_raw_text(src, p, end, "script");
+                    } else if audit_buf_eq_ci(src, ns, ne, "style") == 1 {
+                        p = audit_skip_raw_text(src, p, end, "style");
+                    } else if audit_is_void_tag(src, ns, ne) == 0 && depth < 256 {
+                        let o_start: i32 = buf_len(names);
+                        let nlen: i32 = ne - ns;
+                        if o_start >= 0 && o_start + nlen <= 4096 {
+                            let mut i: i32 = ns;
+                            while i < ne {
+                                let _pb: i32 = buf_push(names, dom::ascii_lower(buf_get(src, i)));
+                                i = i + 1;
+                            }
+                            if depth * 8 < buf_len(offs) {
+                                let _s0: i32 = dom::buf_set_u32_le(offs, depth * 8, o_start);
+                                let _s1: i32 = dom::buf_set_u32_le(offs, depth * 8 + 4, nlen);
+                            } else {
+                                let _p0: i32 = dom::buf_push_u32_le(offs, o_start);
+                                let _p1: i32 = dom::buf_push_u32_le(offs, nlen);
+                            }
+                            depth = depth + 1;
+                        }
+                    }
+                }
+            } else {
+                p = p + 1;
+            }
+        } else {
+            p = p + 1;
+        }
+    }
+    unclosed = unclosed + depth;
+    let _fn: i32 = buf_free(names);
+    let _fo: i32 = buf_free(offs);
+    return unclosed;
+}
+
+fn audit_heading_level(d: &dom::Dom, node: i32) -> i32 {
+    if dom::node_name_len(d, node) != 2 { return 0; }
+    let off: i32 = dom::node_name_off(d, node);
+    if dom::pool_byte(d, off) != 104 { return 0; } // 'h'
+    let d1: i32 = dom::pool_byte(d, off + 1);
+    if d1 >= 49 && d1 <= 54 { return d1 - 48; } // '1'..'6'
+    return 0;
+}
+
+fn audit_has_nonws_buf(b: Buf) -> i32 {
+    let n: i32 = buf_len(b);
+    let mut i: i32 = 0;
+    while i < n {
+        if dom::ascii_is_ws(buf_get(b, i)) == 0 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn run_audit(d: &dom::Dom, src: Buf, vw: i32, vh: i32, out: Buf) -> i32 {
+    let unclosed: i32 = count_unclosed_tags(src);
+    let boxes: Buf = buf_new(layout::MAX_BOXES() * layout::BOX_FIELDS() * 4 + 16);
+    let styles: Buf = buf_new(layout::MAX_BOXES() * layout::STYLE_FIELDS() * 4 + 16);
+    let tmp: Buf = buf_new(512);
+    let title_buf: Buf = buf_new(512);
+    if buf_len(boxes) < 0 || buf_len(styles) < 0 || buf_len(tmp) < 0 || buf_len(title_buf) < 0 {
+        if buf_len(title_buf) >= 0 { let _f: i32 = buf_free(title_buf); }
+        if buf_len(tmp) >= 0 { let _f: i32 = buf_free(tmp); }
+        if buf_len(styles) >= 0 { let _f: i32 = buf_free(styles); }
+        if buf_len(boxes) >= 0 { let _f: i32 = buf_free(boxes); }
+        return layout::ERR_ALLOC();
+    }
+    let lrc: i32 = layout::layout_compute_styled_ua(d, vw, vh, boxes, styles);
+    if lrc != 0 {
+        let _f1: i32 = buf_free(title_buf);
+        let _f2: i32 = buf_free(tmp);
+        let _f3: i32 = buf_free(styles);
+        let _f4: i32 = buf_free(boxes);
+        return lrc;
+    }
+
+    let mut has_title: i32 = 0;
+    let mut images: i32 = 0;
+    let mut images_missing_alt: i32 = 0;
+    let mut links: i32 = 0;
+    let mut links_empty_name: i32 = 0;
+    let mut h1: i32 = 0;
+    let mut h2: i32 = 0;
+    let mut h3: i32 = 0;
+    let mut h4: i32 = 0;
+    let mut h5: i32 = 0;
+    let mut h6: i32 = 0;
+    let mut prev_h: i32 = 0;
+    let mut h_skips: i32 = 0;
+    let mut max_depth: i32 = 0;
+
+    let mut cur: i32 = dom::next_in_subtree(d, 0, 0);
+    while cur >= 0 {
+        let dep: i32 = dom::node_depth(d, cur);
+        if dep > max_depth { max_depth = dep; }
+        if dom::node_kind(d, cur) == dom::NODE_ELEMENT() {
+            if has_title == 0 && dom::node_tag_eq(d, cur, "title") == 1 {
+                let _ct: i32 = buf_clear(title_buf);
+                let _tn: i32 = selector::append_accessible_name(d, cur, title_buf);
+                if audit_has_nonws_buf(title_buf) == 1 {
+                    has_title = 1;
+                }
+            }
+            if dom::node_tag_eq(d, cur, "img") == 1 {
+                images = images + 1;
+                let aid: i32 = dom::node_find_attr(d, cur, "alt");
+                if aid < 0 || dom::attr_val_len(d, aid) == 0 {
+                    images_missing_alt = images_missing_alt + 1;
+                }
+            }
+            if dom::node_tag_eq(d, cur, "a") == 1 {
+                let hid: i32 = dom::node_find_attr(d, cur, "href");
+                if hid >= 0 {
+                    links = links + 1;
+                    let _ct: i32 = buf_clear(tmp);
+                    let _ln: i32 = selector::append_accessible_name(d, cur, tmp);
+                    if audit_has_nonws_buf(tmp) == 0 {
+                        links_empty_name = links_empty_name + 1;
+                    }
+                }
+            }
+            let hl: i32 = audit_heading_level(d, cur);
+            if hl > 0 {
+                if hl == 1 { h1 = h1 + 1; }
+                if hl == 2 { h2 = h2 + 1; }
+                if hl == 3 { h3 = h3 + 1; }
+                if hl == 4 { h4 = h4 + 1; }
+                if hl == 5 { h5 = h5 + 1; }
+                if hl == 6 { h6 = h6 + 1; }
+                if prev_h > 0 && hl > prev_h + 1 { h_skips = h_skips + 1; }
+                if prev_h == 0 && hl > 1 { h_skips = h_skips + 1; }
+                prev_h = hl;
+            }
+        }
+        cur = dom::next_in_subtree(d, 0, cur);
+    }
+
+    let box_cnt: i32 = layout::layout_box_count(boxes);
+    let ov_hidden: i32 = layout::count_overflow_hidden_boxes(styles);
+    let clipped: i32 = layout::count_clipped_boxes(boxes);
+    let missing_title: i32 = 1 - has_title;
+    let issues: i32 = unclosed + missing_title + images_missing_alt + links_empty_name + h_skips;
+
+    let _a0: i32 = dom::out_push_str(out, "AUDIT_VIEWPORT\t");
+    let _a1: i32 = layout::append_i32(out, vw);
+    let _a2: i32 = buf_push(out, 9);
+    let _a3: i32 = layout::append_i32(out, vh);
+    let _a4: i32 = buf_push(out, 10);
+
+    let _t0: i32 = dom::out_push_str(out, "TITLE\t");
+    if has_title == 1 {
+        let _t1: i32 = dom::out_push_str(out, "present\t");
+        let tlen: i32 = buf_len(title_buf);
+        let mut ti: i32 = 0;
+        while ti < tlen {
+            let _tp: i32 = buf_push(out, buf_get(title_buf, ti));
+            ti = ti + 1;
+        }
+    } else {
+        let _t1: i32 = dom::out_push_str(out, "missing");
+    }
+    let _t2: i32 = buf_push(out, 10);
+
+    let _u0: i32 = dom::out_push_str(out, "UNCLOSED_TAGS\t");
+    let _u1: i32 = layout::append_i32(out, unclosed);
+    let _u2: i32 = buf_push(out, 10);
+
+    let _i0: i32 = dom::out_push_str(out, "IMAGES\t");
+    let _i1: i32 = layout::append_i32(out, images);
+    let _i2: i32 = dom::out_push_str(out, "\tMISSING_ALT\t");
+    let _i3: i32 = layout::append_i32(out, images_missing_alt);
+    let _i4: i32 = buf_push(out, 10);
+
+    let _l0: i32 = dom::out_push_str(out, "LINKS\t");
+    let _l1: i32 = layout::append_i32(out, links);
+    let _l2: i32 = dom::out_push_str(out, "\tEMPTY_NAME\t");
+    let _l3: i32 = layout::append_i32(out, links_empty_name);
+    let _l4: i32 = buf_push(out, 10);
+
+    let _h0: i32 = dom::out_push_str(out, "HEADINGS\th1=");
+    let _h1: i32 = layout::append_i32(out, h1);
+    let _h2: i32 = dom::out_push_str(out, " h2=");
+    let _h3: i32 = layout::append_i32(out, h2);
+    let _h4: i32 = dom::out_push_str(out, " h3=");
+    let _h5: i32 = layout::append_i32(out, h3);
+    let _h6: i32 = dom::out_push_str(out, " h4=");
+    let _h7: i32 = layout::append_i32(out, h4);
+    let _h8: i32 = dom::out_push_str(out, " h5=");
+    let _h9: i32 = layout::append_i32(out, h5);
+    let _ha: i32 = dom::out_push_str(out, " h6=");
+    let _hb: i32 = layout::append_i32(out, h6);
+    let _hc: i32 = dom::out_push_str(out, "\tSKIPS\t");
+    let _hd: i32 = layout::append_i32(out, h_skips);
+    let _he: i32 = buf_push(out, 10);
+
+    let _d0: i32 = dom::out_push_str(out, "DOM_NODES\t");
+    let _d1: i32 = layout::append_i32(out, dom::dom_node_count(d));
+    let _d2: i32 = buf_push(out, 10);
+
+    let _dp0: i32 = dom::out_push_str(out, "DOM_DEPTH\t");
+    let _dp1: i32 = layout::append_i32(out, max_depth);
+    let _dp2: i32 = buf_push(out, 10);
+
+    let _b0: i32 = dom::out_push_str(out, "BOX_COUNT\t");
+    let _b1: i32 = layout::append_i32(out, box_cnt);
+    let _b2: i32 = buf_push(out, 10);
+
+    let _o0: i32 = dom::out_push_str(out, "OVERFLOW_HIDDEN\t");
+    let _o1: i32 = layout::append_i32(out, ov_hidden);
+    let _o2: i32 = buf_push(out, 10);
+
+    let _c0: i32 = dom::out_push_str(out, "CLIPPED_BOXES\t");
+    let _c1: i32 = layout::append_i32(out, clipped);
+    let _c2: i32 = buf_push(out, 10);
+
+    let _s0: i32 = dom::out_push_str(out, "ISSUES\t");
+    let _s1: i32 = layout::append_i32(out, issues);
+    let _s2: i32 = buf_push(out, 10);
+
+    let _f1: i32 = buf_free(title_buf);
+    let _f2: i32 = buf_free(tmp);
+    let _f3: i32 = buf_free(styles);
+    let _f4: i32 = buf_free(boxes);
+    return 0;
+}
+
+fn run_selector(d: &dom::Dom, sel: str, out: Buf) -> i32 {    let matches_buf: Buf = buf_new(dom::dom_node_count(d) * 4);
+    if buf_len(matches_buf) < 0 {
+        let _e: i32 = eprint_str("error: allocation failed\n");
+        return 1;
+    }
+    let cnt: i32 = selector::select_all_str(d, sel, matches_buf);
+    if cnt < 0 {
+        let _f: i32 = buf_free(matches_buf);
+        if cnt == selector::SEL_ERR_SYNTAX() {
+            let _e: i32 = eprint_str("error: invalid CSS selector syntax\n");
+            return 2;
+        }
+        if cnt == selector::SEL_ERR_TOO_COMPLEX() {
+            let _e: i32 = eprint_str("error: CSS selector exceeds complexity limit\n");
+            return 2;
+        }
+        return print_dom_error("error: selector failed", cnt);
+    }
+    let mut i: i32 = 0;
+    while i < cnt {
+        let nid: i32 = dom::buf_get_u32_le(matches_buf, i * 4);
+        let r1: i32 = selector::serialize_node_line(d, nid, out);
+        if r1 != 0 {
+            let _f: i32 = buf_free(matches_buf);
+            return print_dom_error("error: output failed", r1);
+        }
+        let r2: i32 = dom::out_push_str(out, " | name=\"");
+        if r2 != 0 {
+            let _f: i32 = buf_free(matches_buf);
+            return print_dom_error("error: output failed", r2);
+        }
+        let r3: i32 = selector::append_accessible_name(d, nid, out);
+        if r3 < 0 {
+            let _f: i32 = buf_free(matches_buf);
+            return print_dom_error("error: accessible name failed", r3);
+        }
+        let r4: i32 = dom::out_push_str(out, "\"\n");
+        if r4 != 0 {
+            let _f: i32 = buf_free(matches_buf);
+            return print_dom_error("error: output failed", r4);
+        }
+        i = i + 1;
+    }
+    let _f: i32 = buf_free(matches_buf);
+    return 0;
+}
+
+fn main() -> i32 {
+    let argc: i32 = arg_count();
+    if argc < 2 {
+        return print_usage();
+    }
+    let path: str = arg_get(1);
+    if str_len(path) <= 0 {
+        return print_usage();
+    }
+    if str_eq(path, "--help") == 1 || str_eq(path, "-h") == 1 {
+        let _h: i32 = print_usage();
+        return 0;
+    }
+    let src: Buf = buf_from_file(path, MAX_INPUT_BYTES());
+    let src_len: i32 = buf_len(src);
+    if src_len == -2 {
+        let _e: i32 = eprint_str("error: HTML input exceeds 65536-byte limit\n");
+        return 1;
+    }
+    if src_len < 0 {
+        let _e: i32 = eprint_str("error: cannot read input file\n");
+        return 1;
+    }
+
+    let mut d: dom::Dom = dom::dom_new();
+    if dom::dom_status(&d) != 0 {
+        let _f0: i32 = buf_free(src);
+        let _f1: i32 = dom::dom_free(&mut d);
+        let _e: i32 = eprint_str("error: failed to allocate DOM arena\n");
+        return 1;
+    }
+
+    let prc: i32 = html_parse::parse_html(&mut d, src);
+    if prc != 0 {
+        let _fs: i32 = buf_free(src);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return print_dom_error("error: HTML parse limit/failure", prc);
+    }
+
+    let out: Buf = buf_new(MAX_OUT_BYTES());
+    if buf_len(out) < 0 {
+        let _fs: i32 = buf_free(src);
+        let _fd: i32 = dom::dom_free(&mut d);
+        let _e: i32 = eprint_str("error: failed to allocate output buffer\n");
+        return 1;
+    }
+
+    let mut rc: i32 = 0;
+    if argc == 2 {
+        rc = selector::serialize_snapshot(&d, out);
+    } else {
+        let mode: str = arg_get(2);
+        if str_eq(mode, "snapshot") == 1 || str_eq(mode, "--snapshot") == 1 {
+            rc = selector::serialize_snapshot(&d, out);
+        } else if str_eq(mode, "links") == 1 || str_eq(mode, "--links") == 1 {
+            let cnt: i32 = selector::extract_links(&d, out);
+            if cnt < 0 { rc = cnt; }
+        } else if str_eq(mode, "forms") == 1 || str_eq(mode, "--forms") == 1 {
+            let cnt: i32 = selector::extract_forms(&d, out);
+            if cnt < 0 { rc = cnt; }
+        } else if str_eq(mode, "layout") == 1 || str_eq(mode, "--layout") == 1
+            || str_eq(mode, "layout-ua") == 1 || str_eq(mode, "--layout-ua") == 1 {
+            if argc == 4 || argc > 5 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                return print_usage();
+            }
+            let mut vw: i32 = 800;
+            let mut vh: i32 = 600;
+            if argc == 5 {
+                vw = parse_dim_arg(arg_get(3));
+                vh = parse_dim_arg(arg_get(4));
+                if vw < 0 || vh < 0 {
+                    let _fo: i32 = buf_free(out);
+                    let _fs: i32 = buf_free(src);
+                    let _fd: i32 = dom::dom_free(&mut d);
+                    let _e: i32 = eprint_str("error: layout viewport must be positive integers (width height)\n");
+                    return 2;
+                }
+            }
+            let boxes: Buf = buf_new(layout::MAX_BOXES() * layout::BOX_FIELDS() * 4 + 16);
+            if buf_len(boxes) < 0 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                let _e: i32 = eprint_str("error: failed to allocate layout buffer\n");
+                return 1;
+            }
+            let mut lrc: i32 = 0;
+            if str_eq(mode, "layout-ua") == 1 || str_eq(mode, "--layout-ua") == 1 {
+                lrc = layout::layout_compute_ua(&d, vw, vh, boxes);
+            } else {
+                lrc = layout::layout_compute(&d, vw, vh, boxes);
+            }
+            if lrc != 0 {
+                let _fb: i32 = buf_free(boxes);
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                if lrc == layout::ERR_VIEWPORT() {
+                    let _e: i32 = eprint_str("error: invalid layout viewport\n");
+                    return 2;
+                }
+                return print_dom_error("error: layout failed", lrc);
+            }
+            rc = layout::serialize_layout_dump(&d, boxes, out);
+            let _fb: i32 = buf_free(boxes);
+        } else if str_eq(mode, "audit") == 1 || str_eq(mode, "--audit") == 1 {
+            if argc == 4 || argc > 5 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                return print_usage();
+            }
+            let mut vw: i32 = 800;
+            let mut vh: i32 = 600;
+            if argc == 5 {
+                vw = parse_dim_arg(arg_get(3));
+                vh = parse_dim_arg(arg_get(4));
+                if vw < 0 || vh < 0 {
+                    let _fo: i32 = buf_free(out);
+                    let _fs: i32 = buf_free(src);
+                    let _fd: i32 = dom::dom_free(&mut d);
+                    let _e: i32 = eprint_str("error: audit viewport must be positive integers (width height)\n");
+                    return 2;
+                }
+            }
+            rc = run_audit(&d, src, vw, vh, out);
+        } else if str_eq(mode, "render") == 1 || str_eq(mode, "--render") == 1 {
+            if argc != 4 && argc != 6 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                return print_usage();
+            }
+            let mut vw: i32 = 800;
+            let mut vh: i32 = 600;
+            let mut out_path: str = "";
+            if argc == 4 {
+                out_path = arg_get(3);
+            } else {
+                vw = parse_dim_arg(arg_get(3));
+                vh = parse_dim_arg(arg_get(4));
+                out_path = arg_get(5);
+                if vw < 0 || vh < 0 || vw > render::MAX_WIDTH() || vh > render::MAX_HEIGHT() {
+                    let _fo: i32 = buf_free(out);
+                    let _fs: i32 = buf_free(src);
+                    let _fd: i32 = dom::dom_free(&mut d);
+                    let _e: i32 = eprint_str("error: render viewport must be integers in 1..1024\n");
+                    return 2;
+                }
+            }
+            let fmt: i32 = detect_image_ext(out_path);
+            if fmt == 0 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                let _e: i32 = eprint_str("error: output file must end in .bmp or .ppm\n");
+                return 2;
+            }
+            let _fo: i32 = buf_free(out);
+            let _fs: i32 = buf_free(src);
+            let rrc: i32 = run_render(&d, vw, vh, out_path, fmt);
+            let _fd: i32 = dom::dom_free(&mut d);
+            return rrc;
+        } else if str_eq(mode, "hit") == 1 || str_eq(mode, "--hit") == 1 {
+            if argc != 7 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                return print_usage();
+            }
+            let vw: i32 = parse_dim_arg(arg_get(3));
+            let vh: i32 = parse_dim_arg(arg_get(4));
+            let hx: i32 = parse_coord_arg(arg_get(5));
+            let hy: i32 = parse_coord_arg(arg_get(6));
+            if vw < 0 || vh < 0 || hx < -1000000 || hy < -1000000 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                let _e: i32 = eprint_str("error: hit requires positive <w> <h> and integer <x> <y>\n");
+                return 2;
+            }
+            rc = run_hit(&d, vw, vh, hx, hy, out);
+        } else if str_eq(mode, "--select") == 1 {
+            if argc < 4 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                return print_usage();
+            }
+            rc = run_selector(&d, arg_get(3), out);
+            if rc != 0 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                return rc;
+            }
+        } else {
+            rc = run_selector(&d, mode, out);
+            if rc != 0 {
+                let _fo: i32 = buf_free(out);
+                let _fs: i32 = buf_free(src);
+                let _fd: i32 = dom::dom_free(&mut d);
+                return rc;
+            }
+        }
+    }
+
+    let _fs: i32 = buf_free(src);
+    if rc != 0 {
+        let _fo: i32 = buf_free(out);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return print_dom_error("error: document command failed", rc);
+    }
+
+    let _w: i32 = dom::write_buf_stdout(out);
+    let _fo: i32 = buf_free(out);
+    let _fd: i32 = dom::dom_free(&mut d);
+    return 0;
+}

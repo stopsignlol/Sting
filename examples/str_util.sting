@@ -1,0 +1,283 @@
+//! Bounded `Buf` text formatting and scanning helpers for Sting programs.
+//!
+//! This is a reusable library module (no `fn main()`). Load it from a crate
+//! root with `mod str_util;` and call helpers as `str_util::<name>(...)`.
+//!
+//! Error conventions match `Buf`:
+//!   0   success (for `append_*`)
+//!   1/0 boolean result (for `buf_eq_str`, `buf_slice_eq_str`, `is_ws`)
+//!   -1  invalid argument/handle (or not found in `find_byte`)
+//!   -2  buffer capacity limit exceeded
+//!   -3  index or range out of bounds
+//!   -4  no free buffer slot or memory (propagated from `Buf`)
+//!   -5  I/O failure (propagated from `Buf`)
+
+/// Return 1 if `ch` is ASCII whitespace (space, tab, LF, CR), else 0.
+pub fn is_ws(ch: i32) -> i32 {
+    if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+        return 1;
+    }
+    return 0;
+}
+
+fn hex_digit(nibble: i32) -> i32 {
+    if nibble < 10 {
+        return 48 + nibble;
+    }
+    return 87 + nibble;
+}
+
+/// Append all bytes of `s` to `b`.
+pub fn append_str(b: Buf, s: str) -> i32 {
+    let blen: i32 = buf_len(b);
+    if blen < 0 {
+        return blen;
+    }
+    let n: i32 = str_len(s);
+    if n < 0 {
+        return n;
+    }
+    let mut i: i32 = 0;
+    while i < n {
+        let ch: i32 = str_byte(s, i);
+        if ch < 0 {
+            return ch;
+        }
+        let rc: i32 = buf_push(b, ch);
+        if rc != 0 {
+            return rc;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// Append signed decimal `i32` text to `b` without using `%` or overflowing
+/// on `INT32_MIN` (-2147483648).
+pub fn append_i32(b: Buf, n: i32) -> i32 {
+    let blen: i32 = buf_len(b);
+    if blen < 0 {
+        return blen;
+    }
+    if n < -2147483647 {
+        return append_str(b, "-2147483648");
+    }
+    let mut pos_n: i32 = n;
+    if pos_n < 0 {
+        let rc_neg: i32 = buf_push(b, 45);
+        if rc_neg != 0 {
+            return rc_neg;
+        }
+        pos_n = 0 - pos_n;
+    }
+    if pos_n == 0 {
+        return buf_push(b, 48);
+    }
+    let mut div: i32 = 1;
+    let mut growing: i32 = 1;
+    while div <= 100000000 && growing == 1 {
+        if pos_n / div < 10 {
+            growing = 0;
+        } else {
+            div = div * 10;
+        }
+    }
+    let mut left: i32 = pos_n;
+    let mut cur: i32 = div;
+    while cur > 0 {
+        let digit: i32 = left / cur;
+        let rc: i32 = buf_push(b, 48 + digit);
+        if rc != 0 {
+            return rc;
+        }
+        left = left - digit * cur;
+        cur = cur / 10;
+    }
+    return 0;
+}
+
+/// Append one byte (`0..=255`) as two lowercase ASCII hex digits.
+pub fn append_hex_byte(b: Buf, byte: i32) -> i32 {
+    let blen: i32 = buf_len(b);
+    if blen < 0 {
+        return blen;
+    }
+    if byte < 0 || byte > 255 {
+        return -1;
+    }
+    let hi: i32 = byte / 16;
+    let lo: i32 = byte - hi * 16;
+    let rc1: i32 = buf_push(b, hex_digit(hi));
+    if rc1 != 0 {
+        return rc1;
+    }
+    return buf_push(b, hex_digit(lo));
+}
+
+/// Append a 32-bit value as 8 lowercase ASCII hex digits (two's-complement for
+/// negative `i32`, without bitwise ops or overflow).
+pub fn append_hex_u32(b: Buf, n: i32) -> i32 {
+    let blen: i32 = buf_len(b);
+    if blen < 0 {
+        return blen;
+    }
+    let mut hi16: i32 = 0;
+    let mut lo16: i32 = 0;
+    if n < -2147483647 {
+        hi16 = 32768;
+        lo16 = 0;
+    } else if n < 0 {
+        let m: i32 = n + 2147483647;
+        let mut mh: i32 = m / 65536;
+        let mut ml: i32 = m - mh * 65536;
+        ml = ml + 1;
+        if ml == 65536 {
+            ml = 0;
+            mh = mh + 1;
+        }
+        hi16 = mh + 32768;
+        lo16 = ml;
+    } else {
+        hi16 = n / 65536;
+        lo16 = n - hi16 * 65536;
+    }
+    let b3: i32 = hi16 / 256;
+    let b2: i32 = hi16 - b3 * 256;
+    let b1: i32 = lo16 / 256;
+    let b0: i32 = lo16 - b1 * 256;
+    let rc3: i32 = append_hex_byte(b, b3);
+    if rc3 != 0 {
+        return rc3;
+    }
+    let rc2: i32 = append_hex_byte(b, b2);
+    if rc2 != 0 {
+        return rc2;
+    }
+    let rc1: i32 = append_hex_byte(b, b1);
+    if rc1 != 0 {
+        return rc1;
+    }
+    return append_hex_byte(b, b0);
+}
+
+/// Return 1 if the entire contents of `b` equal `s`, 0 if unequal, or a
+/// negative error code if `b` or `s` is invalid.
+pub fn buf_eq_str(b: Buf, s: str) -> i32 {
+    let bn: i32 = buf_len(b);
+    if bn < 0 {
+        return bn;
+    }
+    let sn: i32 = str_len(s);
+    if sn < 0 {
+        return sn;
+    }
+    if bn != sn {
+        return 0;
+    }
+    let mut i: i32 = 0;
+    while i < bn {
+        let bv: i32 = buf_get(b, i);
+        if bv < 0 {
+            return bv;
+        }
+        let sv: i32 = str_byte(s, i);
+        if sv < 0 {
+            return sv;
+        }
+        if bv != sv {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+/// Return 1 if `b[start..end]` equals `s`, 0 if unequal, -3 if the range is
+/// invalid, or a negative error code propagated from `Buf`/`str`.
+pub fn buf_slice_eq_str(b: Buf, start: i32, end: i32, s: str) -> i32 {
+    let bn: i32 = buf_len(b);
+    if bn < 0 {
+        return bn;
+    }
+    if start < 0 || end < start || end > bn {
+        return -3;
+    }
+    let sn: i32 = str_len(s);
+    if sn < 0 {
+        return sn;
+    }
+    if end - start != sn {
+        return 0;
+    }
+    let mut i: i32 = 0;
+    while i < sn {
+        let bv: i32 = buf_get(b, start + i);
+        if bv < 0 {
+            return bv;
+        }
+        let sv: i32 = str_byte(s, i);
+        if sv < 0 {
+            return sv;
+        }
+        if bv != sv {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+/// Find the first index `>= start` where `buf_get(b, i) == target`.
+/// Returns index `>= 0` if found, -1 if not found (or `target` outside
+/// `0..=255`), -3 if `start < 0 || start > buf_len(b)`, or a propagated `Buf`
+/// error code.
+pub fn find_byte(b: Buf, start: i32, target: i32) -> i32 {
+    let n: i32 = buf_len(b);
+    if n < 0 {
+        return n;
+    }
+    if start < 0 || start > n {
+        return -3;
+    }
+    if target < 0 || target > 255 {
+        return -1;
+    }
+    let mut i: i32 = start;
+    while i < n {
+        let ch: i32 = buf_get(b, i);
+        if ch < 0 {
+            return ch;
+        }
+        if ch == target {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Advance past ASCII whitespace (` `, `\t`, `\n`, `\r`) in `b[pos..end]`.
+/// Returns the first non-whitespace index (or `end`), -3 if the range is
+/// invalid, or a propagated `Buf` error code.
+pub fn skip_ws(b: Buf, pos: i32, end: i32) -> i32 {
+    let n: i32 = buf_len(b);
+    if n < 0 {
+        return n;
+    }
+    if pos < 0 || end < pos || end > n {
+        return -3;
+    }
+    let mut i: i32 = pos;
+    while i < end {
+        let ch: i32 = buf_get(b, i);
+        if ch < 0 {
+            return ch;
+        }
+        if is_ws(ch) == 1 {
+            i = i + 1;
+        } else {
+            return i;
+        }
+    }
+    return i;
+}

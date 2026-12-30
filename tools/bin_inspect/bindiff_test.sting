@@ -1,0 +1,224 @@
+// tools/bin_inspect/bindiff_test.sting
+// Test suite for tools/bin_inspect/bindiff.sting:
+// synthetic ELF64 pairs, section/entropy/symbol diffs, shifted x86-64 CFG
+// matching, SYSCALL/INT 0x80/prologue detection, JSON+DOT emitters, and
+// malformed/truncated bounds rejection.
+
+mod bindiff;
+
+fn push_cstr(b: Buf, s: str) {
+    let mut i: i32 = 0;
+    while i < str_len(s) {
+        assert(buf_push(b, str_byte(s, i)) == 0);
+        i = i + 1;
+    }
+    assert(buf_push(b, 0) == 0);
+}
+
+fn push_zeros(b: Buf, n: i32) {
+    let mut i: i32 = 0;
+    while i < n { assert(buf_push(b, 0) == 0); i = i + 1; }
+}
+
+// Build a minimal valid ELF64 image with sections: "", ".shstrtab", ".text", ".symtab", ".strtab" (+ optional ".extra")
+fn build_elf(out: Buf, text_byte: i32, sym2_size: u64, with_extra: i32) {
+    let mut shnum: i32 = 5;
+    if with_extra == 1 { shnum = 6; }
+    let shoff: i32 = 64;
+    let sh_bytes: i32 = shnum * 64;
+    let shstr_off: i32 = shoff + sh_bytes;
+
+    let shstr: Buf = buf_new(128);
+    push_cstr(shstr, "");          // 0
+    push_cstr(shstr, ".shstrtab"); // 1
+    push_cstr(shstr, ".text");     // 11
+    push_cstr(shstr, ".symtab");   // 17
+    push_cstr(shstr, ".strtab");   // 25
+    if with_extra == 1 { push_cstr(shstr, ".extra"); } // 33
+    let shstr_sz: i32 = buf_len(shstr);
+
+    let text_off: i32 = shstr_off + shstr_sz;
+    let text_sz: i32 = 16;
+
+    let strtab: Buf = buf_new(128);
+    push_cstr(strtab, "");     // 0
+    push_cstr(strtab, "foo");  // 1
+    push_cstr(strtab, "bar");  // 5
+    if with_extra == 1 { push_cstr(strtab, "baz"); } // 9
+    let strtab_sz: i32 = buf_len(strtab);
+
+    let sym_off: i32 = text_off + text_sz;
+    let mut nsyms: i32 = 3;
+    if with_extra == 1 { nsyms = 4; }
+    let sym_sz: i32 = nsyms * 24;
+    let strtab_off: i32 = sym_off + sym_sz;
+    let extra_off: i32 = strtab_off + strtab_sz;
+
+    let eh: bindiff::Elf64Ehdr = bindiff::Elf64Ehdr {
+        ei_mag0: 0x7F, ei_mag1: 0x45, ei_mag2: 0x4C, ei_mag3: 0x46,
+        ei_class: 2, ei_data: 1, ei_version: 1, ei_osabi: 0, ei_pad0: 0,
+        e_type: 2, e_machine: 62, e_version: 1,
+        e_entry: 0x1000, e_phoff: 0, e_shoff: shoff as u64,
+        e_flags: 0, e_ehsize: 64, e_phentsize: 0, e_phnum: 0,
+        e_shentsize: 64, e_shnum: shnum as u32, e_shstrndx: 1,
+    };
+    assert(eh.encode(out).is_ok());
+
+    // [0] SHT_NULL
+    let s0: bindiff::Elf64Shdr = bindiff::Elf64Shdr {
+        sh_name: 0, sh_type: 0, sh_flags: 0, sh_addr: 0, sh_offset: 0, sh_size: 0,
+        sh_link: 0, sh_info: 0, sh_addralign: 0, sh_entsize: 0,
+    };
+    assert(s0.encode(out).is_ok());
+    // [1] .shstrtab
+    let s1: bindiff::Elf64Shdr = bindiff::Elf64Shdr {
+        sh_name: 1, sh_type: 3, sh_flags: 0, sh_addr: 0, sh_offset: shstr_off as u64, sh_size: shstr_sz as u64,
+        sh_link: 0, sh_info: 0, sh_addralign: 1, sh_entsize: 0,
+    };
+    assert(s1.encode(out).is_ok());
+    // [2] .text
+    let s2: bindiff::Elf64Shdr = bindiff::Elf64Shdr {
+        sh_name: 11, sh_type: 1, sh_flags: 6, sh_addr: 0x1000, sh_offset: text_off as u64, sh_size: text_sz as u64,
+        sh_link: 0, sh_info: 0, sh_addralign: 16, sh_entsize: 0,
+    };
+    assert(s2.encode(out).is_ok());
+    // [3] .symtab
+    let s3: bindiff::Elf64Shdr = bindiff::Elf64Shdr {
+        sh_name: 17, sh_type: 2, sh_flags: 0, sh_addr: 0, sh_offset: sym_off as u64, sh_size: sym_sz as u64,
+        sh_link: 4, sh_info: 1, sh_addralign: 8, sh_entsize: 24,
+    };
+    assert(s3.encode(out).is_ok());
+    // [4] .strtab
+    let s4: bindiff::Elf64Shdr = bindiff::Elf64Shdr {
+        sh_name: 25, sh_type: 3, sh_flags: 0, sh_addr: 0, sh_offset: strtab_off as u64, sh_size: strtab_sz as u64,
+        sh_link: 0, sh_info: 0, sh_addralign: 1, sh_entsize: 0,
+    };
+    assert(s4.encode(out).is_ok());
+    if with_extra == 1 {
+        let s5: bindiff::Elf64Shdr = bindiff::Elf64Shdr {
+            sh_name: 33, sh_type: 1, sh_flags: 2, sh_addr: 0x2000, sh_offset: extra_off as u64, sh_size: 4,
+            sh_link: 0, sh_info: 0, sh_addralign: 4, sh_entsize: 0,
+        };
+        assert(s5.encode(out).is_ok());
+    }
+
+    // Write .shstrtab
+    let mut i: i32 = 0;
+    while i < shstr_sz { buf_push(out, buf_get(shstr, i)); i = i + 1; }
+    // Write .text (16 bytes; first 8 belong to foo, next 8 to bar)
+    i = 0;
+    while i < 8 { buf_push(out, 0x90); i = i + 1; }
+    i = 0;
+    while i < 8 { buf_push(out, text_byte); i = i + 1; }
+    // Write .symtab
+    let sym0: bindiff::Elf64Sym = bindiff::Elf64Sym { st_name: 0, st_info: 0, st_other: 0, st_shndx: 0, st_value: 0, st_size: 0 };
+    assert(sym0.encode(out).is_ok());
+    let sym_foo: bindiff::Elf64Sym = bindiff::Elf64Sym { st_name: 1, st_info: 0x12, st_other: 0, st_shndx: 2, st_value: 0x1000, st_size: 8 };
+    assert(sym_foo.encode(out).is_ok());
+    let sym_bar: bindiff::Elf64Sym = bindiff::Elf64Sym { st_name: 5, st_info: 0x12, st_other: 0, st_shndx: 2, st_value: 0x1008, st_size: sym2_size };
+    assert(sym_bar.encode(out).is_ok());
+    if with_extra == 1 {
+        let sym_baz: bindiff::Elf64Sym = bindiff::Elf64Sym { st_name: 9, st_info: 0x12, st_other: 0, st_shndx: 2, st_value: 0x1000, st_size: 4 };
+        assert(sym_baz.encode(out).is_ok());
+    }
+    // Write .strtab
+    i = 0;
+    while i < strtab_sz { buf_push(out, buf_get(strtab, i)); i = i + 1; }
+    if with_extra == 1 {
+        push_zeros(out, 4);
+    }
+
+    buf_free(strtab);
+    buf_free(shstr);
+}
+
+fn test_elf_diff() {
+    let ea: Buf = buf_new(4096);
+    let eb: Buf = buf_new(4096);
+    build_elf(ea, 0x90, 8, 0);
+    build_elf(eb, 0xC3, 4, 1);
+
+    let secd: bindiff::SecDiff = bindiff::diff_sections(ea, eb).unwrap();
+    assert(secd.added == 1 && secd.removed == 0 && secd.changed == 4 && secd.unchanged == 0);
+    assert(secd.max_entropy_delta > 0);
+
+    let symd: bindiff::SymDiff = bindiff::diff_symbols(ea, eb).unwrap();
+    assert(symd.unchanged == 1 && symd.resized == 1 && symd.added == 1 && symd.removed == 0);
+
+    // Bytes-changed (same size, different content)
+    let ec: Buf = buf_new(4096);
+    build_elf(ec, 0xCC, 8, 0);
+    let symd2: bindiff::SymDiff = bindiff::diff_symbols(ea, ec).unwrap();
+    assert(symd2.unchanged == 1 && symd2.bytes_changed == 1 && symd2.resized == 0);
+
+    // Truncated / malformed ELF rejected cleanly
+    let bad: Buf = buf_new(64);
+    push_zeros(bad, 16);
+    assert(bindiff::diff_sections(bad, ea).is_err());
+    assert(bindiff::diff_symbols(bad, ea).is_err());
+
+    buf_free(bad); buf_free(ec); buf_free(eb); buf_free(ea);
+}
+
+fn test_cfg_and_emit() {
+    // Code A: push rbp; mov rbp, rsp; call +0x10; syscall; int 0x80; ret
+    let ca: Buf = buf_new(128);
+    buf_push(ca, 0x55); buf_push(ca, 0x48); buf_push(ca, 0x89); buf_push(ca, 0xE5);
+    buf_push(ca, 0xE8); buf_push(ca, 0x10); buf_push(ca, 0x00); buf_push(ca, 0x00); buf_push(ca, 0x00);
+    buf_push(ca, 0x0F); buf_push(ca, 0x05);
+    buf_push(ca, 0xCD); buf_push(ca, 0x80);
+    buf_push(ca, 0xC3);
+
+    // Code B: identical except shifted call displacement (+0x42) -> must match normalized!
+    let cb: Buf = buf_new(128);
+    buf_push(cb, 0x55); buf_push(cb, 0x48); buf_push(cb, 0x89); buf_push(cb, 0xE5);
+    buf_push(cb, 0xE8); buf_push(cb, 0x42); buf_push(cb, 0x00); buf_push(cb, 0x00); buf_push(cb, 0x00);
+    buf_push(cb, 0x0F); buf_push(cb, 0x05);
+    buf_push(cb, 0xCD); buf_push(cb, 0x80);
+    buf_push(cb, 0xC3);
+
+    let ba: Buf = buf_new(1024);
+    let ea: Buf = buf_new(1024);
+    let bb: Buf = buf_new(1024);
+    let eb: Buf = buf_new(1024);
+
+    let sa: bindiff::CfgStats = bindiff::build_cfg(ca, ba, ea);
+    let sb: bindiff::CfgStats = bindiff::build_cfg(cb, bb, eb);
+    assert(sa.blocks == 1 && sa.prologues == 1 && sa.syscalls == 1 && sa.int80 == 1);
+    assert(sb.blocks == 1);
+
+    let cd: bindiff::CfgDiff = bindiff::diff_cfg_blocks(ba, bb);
+    assert(cd.matched == 1 && cd.added == 0 && cd.removed == 0);
+
+    // Branch CFG: jmp rel8 +2; nop; nop; ret -> multiple blocks + edges
+    let cc: Buf = buf_new(128);
+    buf_push(cc, 0xEB); buf_push(cc, 0x01); // jmp +1 (skips nop at 2 -> lands at 3)
+    buf_push(cc, 0x90);
+    buf_push(cc, 0xC3);
+    let bc: Buf = buf_new(1024);
+    let ec: Buf = buf_new(1024);
+    let sc: bindiff::CfgStats = bindiff::build_cfg(cc, bc, ec);
+    assert(sc.blocks == 3 && sc.edges >= 1);
+
+    // Deterministic JSON + DOT emission
+    let jbuf: Buf = buf_new(1024);
+    let dbuf: Buf = buf_new(1024);
+    let secd: bindiff::SecDiff = bindiff::SecDiff { added: 1, removed: 0, changed: 2, unchanged: 3, max_entropy_delta: 100 };
+    let symd: bindiff::SymDiff = bindiff::SymDiff { added: 1, removed: 0, resized: 1, bytes_changed: 0, unchanged: 2 };
+    bindiff::emit_diff_json(secd, symd, cd, jbuf);
+    bindiff::emit_cfg_dot(bc, ec, dbuf);
+    assert(buf_len(jbuf) > 40 && buf_get(jbuf, 0) == 123); // '{'
+    assert(buf_len(dbuf) > 20 && buf_get(dbuf, 0) == 100); // 'd' of "digraph"
+
+    buf_free(dbuf); buf_free(jbuf);
+    buf_free(ec); buf_free(bc); buf_free(cc);
+    buf_free(eb); buf_free(bb); buf_free(ea); buf_free(ba);
+    buf_free(cb); buf_free(ca);
+}
+
+fn main() -> i32 {
+    test_elf_diff();
+    test_cfg_and_emit();
+    println("BINDIFF_TEST PASS (elf64 wire, sec/entropy/sym diff, shifted x86-64 cfg, syscall/int80/prologue, json/dot)");
+    return 0;
+}

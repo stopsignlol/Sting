@@ -1,0 +1,554 @@
+// stdlib/ws.sting
+// Pure-Sting RFC 6455 WebSocket Protocol Library (pure `needs()`).
+// Includes FIPS 180-4 SHA-1, RFC 4648 Base64 encoder, handshake validator &
+// Sec-WebSocket-Accept generator, strict wire frame codec (FIN, RSV1-3 reject,
+// opcodes, 4-byte XOR masking, 7/16/64-bit minimal-length encoding, control
+// frame rules, close status code validation, max-payload cap, atomic decode),
+// and a fragmentation reassembler supporting interleaved control frames.
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_INVALID_HANDSHAKE
+//   2 = ERR_NEED_MORE_DATA
+//   3 = ERR_BAD_RSV_OR_OPCODE
+//   4 = ERR_BAD_CONTROL_FRAME
+//   5 = ERR_BAD_LENGTH
+//   6 = ERR_PAYLOAD_TOO_LARGE
+//   7 = ERR_BAD_CLOSE_CODE
+//   8 = ERR_BAD_FRAGMENT
+//   9 = ERR_BUF_FAILED
+
+pub const WS_OP_CONT: i32 = 0;
+pub const WS_OP_TEXT: i32 = 1;
+pub const WS_OP_BIN: i32 = 2;
+pub const WS_OP_CLOSE: i32 = 8;
+pub const WS_OP_PING: i32 = 9;
+pub const WS_OP_PONG: i32 = 10;
+
+pub const WS_ERR_HANDSHAKE: i32 = 1;
+pub const WS_ERR_NEED_MORE: i32 = 2;
+pub const WS_ERR_BAD_FRAME: i32 = 3;
+pub const WS_ERR_BAD_CONTROL: i32 = 4;
+pub const WS_ERR_BAD_LENGTH: i32 = 5;
+pub const WS_ERR_TOO_LARGE: i32 = 6;
+pub const WS_ERR_BAD_CLOSE: i32 = 7;
+pub const WS_ERR_BAD_FRAG: i32 = 8;
+pub const WS_ERR_BUF: i32 = 9;
+
+pub copy struct WsFrame {
+    fin: i32,
+    opcode: i32,
+    masked: i32,
+    payload_len: i32,
+    frame_len: i32,
+}
+
+pub struct WsAssembler {
+    active: i32,
+    opcode: i32,
+    max_bytes: i32,
+    buf: Buf,
+}
+
+copy struct Sha1State {
+    h: [u32; 5],
+    blk: [i32; 64],
+    blen: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Pure FIPS 180-4 SHA-1 (for RFC 6455 Sec-WebSocket-Accept)
+// ---------------------------------------------------------------------------
+
+fn sha1_compress(st: &mut Sha1State) needs() {
+    let mut w: [u32; 80] = [0; 80];
+    let s1: u32 = 1;
+    let s5: u32 = 5;
+    let s8: u32 = 8;
+    let s16: u32 = 16;
+    let s24: u32 = 24;
+    let s30: u32 = 30;
+    let mask_all: u32 = 0xFFFFFFFF;
+    let mut i: i32 = 0;
+    while i < 16 {
+        let j: i32 = i * 4;
+        let b0: u32 = (st.blk[j] as u32) << s24;
+        let b1: u32 = (st.blk[j + 1] as u32) << s16;
+        let b2: u32 = (st.blk[j + 2] as u32) << s8;
+        let b3: u32 = st.blk[j + 3] as u32;
+        w[i] = b0 | b1 | b2 | b3;
+        i = i + 1;
+    }
+    while i < 80 {
+        let x: u32 = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+        w[i] = u32_rotl(x, s1);
+        i = i + 1;
+    }
+    let mut a: u32 = st.h[0];
+    let mut b: u32 = st.h[1];
+    let mut c: u32 = st.h[2];
+    let mut d: u32 = st.h[3];
+    let mut e: u32 = st.h[4];
+    i = 0;
+    while i < 80 {
+        let mut f: u32 = 0;
+        let mut k: u32 = 0;
+        if i < 20 {
+            f = (b & c) | ((b ^ mask_all) & d);
+            k = 0x5A827999 as u32;
+        } else if i < 40 {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1 as u32;
+        } else if i < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDC as u32;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6 as u32;
+        }
+        let t1: u32 = u32_wrapping_add(u32_rotl(a, s5), f);
+        let t2: u32 = u32_wrapping_add(e, k);
+        let temp: u32 = u32_wrapping_add(u32_wrapping_add(t1, t2), w[i]);
+        e = d;
+        d = c;
+        c = u32_rotl(b, s30);
+        b = a;
+        a = temp;
+        i = i + 1;
+    }
+    st.h[0] = u32_wrapping_add(st.h[0], a);
+    st.h[1] = u32_wrapping_add(st.h[1], b);
+    st.h[2] = u32_wrapping_add(st.h[2], c);
+    st.h[3] = u32_wrapping_add(st.h[3], d);
+    st.h[4] = u32_wrapping_add(st.h[4], e);
+}
+
+pub fn sha1_digest(data: str, out: Buf) -> i32 needs() {
+    let mut st: Sha1State = Sha1State {
+        h: [0; 5],
+        blk: [0; 64],
+        blen: 0,
+    };
+    st.h[0] = 0x67452301 as u32;
+    st.h[1] = 0xEFCDAB89 as u32;
+    st.h[2] = 0x98BADCFE as u32;
+    st.h[3] = 0x10325476 as u32;
+    st.h[4] = 0xC3D2E1F0 as u32;
+    let n: i32 = str_len(data);
+    let mut i: i32 = 0;
+    while i < n {
+        st.blk[st.blen] = str_byte(data, i);
+        st.blen = st.blen + 1;
+        if st.blen == 64 {
+            sha1_compress(&mut st);
+            st.blen = 0;
+        }
+        i = i + 1;
+    }
+    st.blk[st.blen] = 128;
+    st.blen = st.blen + 1;
+    if st.blen > 56 {
+        while st.blen < 64 { st.blk[st.blen] = 0; st.blen = st.blen + 1; }
+        sha1_compress(&mut st);
+        st.blen = 0;
+    }
+    while st.blen < 56 { st.blk[st.blen] = 0; st.blen = st.blen + 1; }
+    let bits: u64 = (n as u64) * 8;
+    let mut k: i32 = 0;
+    while k < 8 {
+        let sh: u64 = ((7 - k) * 8) as u64;
+        st.blk[56 + k] = ((bits >> sh) & 255) as i32;
+        k = k + 1;
+    }
+    sha1_compress(&mut st);
+    let mask8: u32 = 255;
+    let mut hi: i32 = 0;
+    while hi < 5 {
+        let v: u32 = st.h[hi];
+        let s24: u32 = 24;
+        let s16: u32 = 16;
+        let s8: u32 = 8;
+        if buf_push(out, ((v >> s24) & mask8) as i32) != 0 { return WS_ERR_BUF; }
+        if buf_push(out, ((v >> s16) & mask8) as i32) != 0 { return WS_ERR_BUF; }
+        if buf_push(out, ((v >> s8) & mask8) as i32) != 0 { return WS_ERR_BUF; }
+        if buf_push(out, (v & mask8) as i32) != 0 { return WS_ERR_BUF; }
+        hi = hi + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Pure RFC 4648 Base64 Encoder (for Sec-WebSocket-Accept)
+// ---------------------------------------------------------------------------
+
+fn b64_char(v: i32) -> i32 needs() {
+    if v < 26 { return 65 + v; }      // A-Z
+    if v < 52 { return 97 + v - 26; } // a-z
+    if v < 62 { return 48 + v - 52; } // 0-9
+    if v == 62 { return 43; }         // '+'
+    return 47;                        // '/'
+}
+
+fn b64_val(c: i32) -> i32 needs() {
+    if c >= 65 && c <= 90 { return c - 65; }
+    if c >= 97 && c <= 122 { return c - 97 + 26; }
+    if c >= 48 && c <= 57 { return c - 48 + 52; }
+    if c == 43 { return 62; }
+    if c == 47 { return 63; }
+    return -1;
+}
+
+pub fn base64_encode_buf(src: Buf, out: Buf) -> i32 needs() {
+    let n: i32 = buf_len(src);
+    let mut i: i32 = 0;
+    while i < n {
+        let b0: i32 = buf_get(src, i);
+        let rem: i32 = n - i;
+        let mut b1: i32 = 0;
+        let mut b2: i32 = 0;
+        if rem >= 2 { b1 = buf_get(src, i + 1); }
+        if rem >= 3 { b2 = buf_get(src, i + 2); }
+        let c0: i32 = b0 / 4;
+        let c1: i32 = (b0 - c0 * 4) * 16 + b1 / 16;
+        let c2: i32 = (b1 - (b1 / 16) * 16) * 4 + b2 / 64;
+        let c3: i32 = b2 - (b2 / 64) * 64;
+        if buf_push(out, b64_char(c0)) != 0 { return WS_ERR_BUF; }
+        if buf_push(out, b64_char(c1)) != 0 { return WS_ERR_BUF; }
+        if rem >= 2 {
+            if buf_push(out, b64_char(c2)) != 0 { return WS_ERR_BUF; }
+        } else {
+            if buf_push(out, 61) != 0 { return WS_ERR_BUF; }
+        }
+        if rem >= 3 {
+            if buf_push(out, b64_char(c3)) != 0 { return WS_ERR_BUF; }
+        } else {
+            if buf_push(out, 61) != 0 { return WS_ERR_BUF; }
+        }
+        i = i + 3;
+    }
+    return 0;
+}
+
+fn ascii_lower(c: i32) -> i32 needs() {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn str_eq_ci(a: str, b: str) -> i32 needs() {
+    let na: i32 = str_len(a);
+    let nb: i32 = str_len(b);
+    if na != nb { return 0; }
+    let mut i: i32 = 0;
+    while i < na {
+        if ascii_lower(str_byte(a, i)) != ascii_lower(str_byte(b, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn str_contains_ci(hay: str, needle: str) -> i32 needs() {
+    let nh: i32 = str_len(hay);
+    let nn: i32 = str_len(needle);
+    if nn == 0 { return 1; }
+    if nn > nh { return 0; }
+    let mut i: i32 = 0;
+    while i <= nh - nn {
+        let mut ok: i32 = 1;
+        let mut j: i32 = 0;
+        while j < nn {
+            if ascii_lower(str_byte(hay, i + j)) != ascii_lower(str_byte(needle, j)) {
+                ok = 0;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok == 1 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 Handshake Validator & Sec-WebSocket-Accept Generator
+// ---------------------------------------------------------------------------
+
+pub fn ws_valid_client_key(key: str) -> i32 needs() {
+    if str_len(key) != 24 { return 0; }
+    if str_byte(key, 22) != 61 || str_byte(key, 23) != 61 { return 0; }
+    let mut i: i32 = 0;
+    while i < 22 {
+        if b64_val(str_byte(key, i)) < 0 { return 0; }
+        i = i + 1;
+    }
+    let last: i32 = b64_val(str_byte(key, 21));
+    if (last % 16) != 0 { return 0; }
+    return 1;
+}
+
+pub fn ws_accept_key(client_key: str) -> Result<String, i32> needs() {
+    if ws_valid_client_key(client_key) == 0 {
+        return Err(WS_ERR_HANDSHAKE);
+    }
+    let concat: Buf = buf_new(128);
+    let mut i: i32 = 0;
+    while i < str_len(client_key) {
+        if buf_push(concat, str_byte(client_key, i)) != 0 { buf_free(concat); return Err(WS_ERR_BUF); }
+        i = i + 1;
+    }
+    let guid: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    i = 0;
+    while i < str_len(guid) {
+        if buf_push(concat, str_byte(guid, i)) != 0 { buf_free(concat); return Err(WS_ERR_BUF); }
+        i = i + 1;
+    }
+    let combined: String = buf_to_str(concat, 0, buf_len(concat));
+    buf_free(concat);
+    let digest: Buf = buf_new(32);
+    let sr: i32 = sha1_digest(combined.as_str(), digest);
+    if sr != 0 {
+        buf_free(digest);
+        return Err(sr);
+    }
+    let enc: Buf = buf_new(64);
+    let br: i32 = base64_encode_buf(digest, enc);
+    buf_free(digest);
+    if br != 0 {
+        buf_free(enc);
+        return Err(br);
+    }
+    let out: String = buf_to_str(enc, 0, buf_len(enc));
+    buf_free(enc);
+    return Ok(out);
+}
+
+pub fn ws_validate_handshake(method: str, upgrade: str, connection: str, version: str, key: str) -> Result<String, i32> needs() {
+    if str_eq(method, "GET") == 0 { return Err(WS_ERR_HANDSHAKE); }
+    if str_eq_ci(upgrade, "websocket") == 0 { return Err(WS_ERR_HANDSHAKE); }
+    if str_contains_ci(connection, "upgrade") == 0 { return Err(WS_ERR_HANDSHAKE); }
+    if str_eq(version, "13") == 0 { return Err(WS_ERR_HANDSHAKE); }
+    return ws_accept_key(key);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 Wire Frame Codec
+// ---------------------------------------------------------------------------
+
+pub fn ws_valid_opcode(op: i32) -> i32 needs() {
+    if op == WS_OP_CONT || op == WS_OP_TEXT || op == WS_OP_BIN
+        || op == WS_OP_CLOSE || op == WS_OP_PING || op == WS_OP_PONG {
+        return 1;
+    }
+    return 0;
+}
+
+pub fn ws_valid_close_code(code: i32) -> i32 needs() {
+    if code >= 1000 && code <= 1003 { return 1; }
+    if code >= 1007 && code <= 1011 { return 1; }
+    if code >= 3000 && code <= 4999 { return 1; }
+    return 0;
+}
+
+pub fn ws_decode_frame(buf: Buf, off: i32, max_payload: i32, out_payload: Buf) -> Result<WsFrame, i32> needs() {
+    let total: i32 = buf_len(buf);
+    if off < 0 || total < 0 || off > total || total - off < 2 { return Err(WS_ERR_NEED_MORE); }
+    let b0: i32 = buf_get(buf, off);
+    let b1: i32 = buf_get(buf, off + 1);
+    if b0 < 0 || b1 < 0 { return Err(WS_ERR_BUF); }
+    let rsv: i32 = (b0 / 16) % 8;
+    if rsv != 0 { return Err(WS_ERR_BAD_FRAME); }
+    let fin: i32 = b0 / 128;
+    let opcode: i32 = b0 % 16;
+    if ws_valid_opcode(opcode) == 0 { return Err(WS_ERR_BAD_FRAME); }
+    let masked: i32 = b1 / 128;
+    let len7: i32 = b1 % 128;
+    let mut pos: i32 = off + 2;
+    let mut plen: i64 = len7 as i64;
+    if len7 == 126 {
+        if total - pos < 2 { return Err(WS_ERR_NEED_MORE); }
+        let e0: i32 = buf_get(buf, pos);
+        let e1: i32 = buf_get(buf, pos + 1);
+        plen = ((e0 * 256) + e1) as i64;
+        if plen < 126 { return Err(WS_ERR_BAD_LENGTH); }
+        pos = pos + 2;
+    } else if len7 == 127 {
+        if total - pos < 8 { return Err(WS_ERR_NEED_MORE); }
+        let first: i32 = buf_get(buf, pos);
+        if first >= 128 { return Err(WS_ERR_BAD_LENGTH); }
+        let mut acc: u64 = 0;
+        let mut k: i32 = 0;
+        while k < 8 {
+            let s8: u64 = 8;
+            acc = (acc << s8) | (buf_get(buf, pos + k) as u64);
+            k = k + 1;
+        }
+        if acc < 65536 { return Err(WS_ERR_BAD_LENGTH); }
+        if max_payload >= 0 && acc > (max_payload as u64) { return Err(WS_ERR_TOO_LARGE); }
+        if acc > 2147483647 { return Err(WS_ERR_TOO_LARGE); }
+        plen = acc as i64;
+        pos = pos + 8;
+    }
+    if opcode >= 8 {
+        if fin == 0 || plen > 125 { return Err(WS_ERR_BAD_CONTROL); }
+    }
+    if max_payload >= 0 && plen > (max_payload as i64) { return Err(WS_ERR_TOO_LARGE); }
+    let mut m0: i32 = 0;
+    let mut m1: i32 = 0;
+    let mut m2: i32 = 0;
+    let mut m3: i32 = 0;
+    if masked == 1 {
+        if total - pos < 4 { return Err(WS_ERR_NEED_MORE); }
+        m0 = buf_get(buf, pos);
+        m1 = buf_get(buf, pos + 1);
+        m2 = buf_get(buf, pos + 2);
+        m3 = buf_get(buf, pos + 3);
+        pos = pos + 4;
+    }
+    let plen_i32: i32 = plen as i32;
+    if total - pos < plen_i32 { return Err(WS_ERR_NEED_MORE); }
+    // Validate close status code before mutating out_payload (atomic error).
+    if opcode == WS_OP_CLOSE && plen_i32 > 0 {
+        if plen_i32 == 1 { return Err(WS_ERR_BAD_CLOSE); }
+        let mut c0: u32 = buf_get(buf, pos) as u32;
+        let mut c1: u32 = buf_get(buf, pos + 1) as u32;
+        if masked == 1 {
+            c0 = c0 ^ (m0 as u32);
+            c1 = c1 ^ (m1 as u32);
+        }
+        let code: i32 = (c0 as i32) * 256 + (c1 as i32);
+        if ws_valid_close_code(code) == 0 { return Err(WS_ERR_BAD_CLOSE); }
+    }
+    let mut i: i32 = 0;
+    while i < plen_i32 {
+        let raw: u32 = buf_get(buf, pos + i) as u32;
+        let mut mv: u32 = 0;
+        if masked == 1 {
+            let slot: i32 = i % 4;
+            if slot == 0 { mv = m0 as u32; }
+            else if slot == 1 { mv = m1 as u32; }
+            else if slot == 2 { mv = m2 as u32; }
+            else { mv = m3 as u32; }
+        }
+        let dec: i32 = (raw ^ mv) as i32;
+        if buf_push(out_payload, dec) != 0 { return Err(WS_ERR_BUF); }
+        i = i + 1;
+    }
+    let f: WsFrame = WsFrame {
+        fin: fin,
+        opcode: opcode,
+        masked: masked,
+        payload_len: plen_i32,
+        frame_len: (pos + plen_i32) - off,
+    };
+    return Ok(f);
+}
+
+pub fn ws_encode_frame(fin: i32, opcode: i32, mask_key: u32, use_mask: i32, payload: Buf, out: Buf) -> Result<(), i32> needs() {
+    if ws_valid_opcode(opcode) == 0 { return Err(WS_ERR_BAD_FRAME); }
+    let plen: i32 = buf_len(payload);
+    if plen < 0 { return Err(WS_ERR_BUF); }
+    if opcode >= 8 && (fin == 0 || plen > 125) { return Err(WS_ERR_BAD_CONTROL); }
+    if opcode == WS_OP_CLOSE && plen > 0 {
+        if plen == 1 { return Err(WS_ERR_BAD_CLOSE); }
+        let code: i32 = buf_get(payload, 0) * 256 + buf_get(payload, 1);
+        if ws_valid_close_code(code) == 0 { return Err(WS_ERR_BAD_CLOSE); }
+    }
+    let mut b0: i32 = opcode;
+    if fin != 0 { b0 = b0 + 128; }
+    if buf_push(out, b0) != 0 { return Err(WS_ERR_BUF); }
+    let mut mbit: i32 = 0;
+    if use_mask != 0 { mbit = 128; }
+    if plen < 126 {
+        if buf_push(out, mbit + plen) != 0 { return Err(WS_ERR_BUF); }
+    } else if plen <= 65535 {
+        if buf_push(out, mbit + 126) != 0 { return Err(WS_ERR_BUF); }
+        if buf_push(out, (plen / 256) % 256) != 0 { return Err(WS_ERR_BUF); }
+        if buf_push(out, plen % 256) != 0 { return Err(WS_ERR_BUF); }
+    } else {
+        if buf_push(out, mbit + 127) != 0 { return Err(WS_ERR_BUF); }
+        let p64: u64 = plen as u64;
+        let mut k: i32 = 0;
+        while k < 8 {
+            let sh: u64 = ((7 - k) * 8) as u64;
+            if buf_push(out, ((p64 >> sh) & 255) as i32) != 0 { return Err(WS_ERR_BUF); }
+            k = k + 1;
+        }
+    }
+    let mask8: u32 = 255;
+    let s24: u32 = 24;
+    let s16: u32 = 16;
+    let s8: u32 = 8;
+    let m0: u32 = (mask_key >> s24) & mask8;
+    let m1: u32 = (mask_key >> s16) & mask8;
+    let m2: u32 = (mask_key >> s8) & mask8;
+    let m3: u32 = mask_key & mask8;
+    if use_mask != 0 {
+        if buf_push(out, m0 as i32) != 0 { return Err(WS_ERR_BUF); }
+        if buf_push(out, m1 as i32) != 0 { return Err(WS_ERR_BUF); }
+        if buf_push(out, m2 as i32) != 0 { return Err(WS_ERR_BUF); }
+        if buf_push(out, m3 as i32) != 0 { return Err(WS_ERR_BUF); }
+    }
+    let mut i: i32 = 0;
+    while i < plen {
+        let raw: u32 = buf_get(payload, i) as u32;
+        let mut mv: u32 = 0;
+        if use_mask != 0 {
+            let slot: i32 = i % 4;
+            if slot == 0 { mv = m0; }
+            else if slot == 1 { mv = m1; }
+            else if slot == 2 { mv = m2; }
+            else { mv = m3; }
+        }
+        if buf_push(out, (raw ^ mv) as i32) != 0 { return Err(WS_ERR_BUF); }
+        i = i + 1;
+    }
+    return Ok(());
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 Fragmentation Reassembler (supports interleaved control frames)
+// ---------------------------------------------------------------------------
+
+pub fn assembler_new(max_bytes: i32) -> WsAssembler needs() {
+    let mut cap: i32 = max_bytes;
+    if cap < 1 { cap = 1; }
+    return WsAssembler { active: 0, opcode: 0, max_bytes: cap, buf: buf_new(cap + 16) };
+}
+
+pub fn assembler_free(a: &mut WsAssembler) -> i32 needs() {
+    a.active = 0;
+    return buf_free(a.buf);
+}
+
+// Returns:
+//   Ok(0) = fragment buffered, awaiting continuation
+//   Ok(1) = complete data message ready in `a.buf`
+//   Ok(2) = interleaved control frame (does not disturb active message)
+pub fn assembler_push(a: &mut WsAssembler, frame: WsFrame, payload: Buf) -> Result<i32, i32> needs() {
+    if frame.opcode >= 8 {
+        if frame.fin == 0 { return Err(WS_ERR_BAD_CONTROL); }
+        return Ok(2);
+    }
+    if frame.opcode == WS_OP_CONT {
+        if a.active == 0 { return Err(WS_ERR_BAD_FRAG); }
+    } else {
+        if a.active == 1 { return Err(WS_ERR_BAD_FRAG); }
+        a.active = 1;
+        a.opcode = frame.opcode;
+        let _c: i32 = buf_clear(a.buf);
+    }
+    let cur_len: i32 = buf_len(a.buf);
+    let add_len: i32 = buf_len(payload);
+    if cur_len < 0 || add_len < 0 || a.max_bytes - cur_len < add_len {
+        a.active = 0;
+        return Err(WS_ERR_TOO_LARGE);
+    }
+    let mut i: i32 = 0;
+    while i < add_len {
+        if buf_push(a.buf, buf_get(payload, i)) != 0 { return Err(WS_ERR_BUF); }
+        i = i + 1;
+    }
+    if frame.fin == 1 {
+        a.active = 0;
+        return Ok(1);
+    }
+    return Ok(0);
+}

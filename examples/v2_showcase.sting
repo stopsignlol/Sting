@@ -1,0 +1,77 @@
+// Sting Core Language v2 showcase:
+// bool literals, Option<T>, Result<T, E>, the postfix `?` operator, `%`,
+// `break`/`continue`, and the console output builtins.
+
+fn parse_digit(c: i32) -> Result<i32, i32> {
+    if c < 48 || c > 57 {
+        return Err(1);
+    }
+    return Ok(c - 48);
+}
+
+fn parse_two(a: i32, b: i32) -> Result<i32, i32> {
+    let x: i32 = parse_digit(a)?;
+    let y: i32 = parse_digit(b)?;
+    return Ok(x * 10 + y);
+}
+
+fn first_positive(a: i32, b: i32) -> Option<i32> {
+    if a > 0 {
+        return Some(a);
+    }
+    if b > 0 {
+        return Some(b);
+    }
+    return None;
+}
+
+fn is_even(n: i32) -> bool {
+    let r: i32 = n % 2;
+    if r == 0 {
+        return true;
+    }
+    return false;
+}
+
+fn main() -> i32 {
+    let value: i32 = match parse_two(52, 51) {
+        Result::Ok(v) => v,
+        Result::Err(code) => 0 - code,
+    };
+    if is_even(value) {
+        print_str("unexpected parity\n");
+        return 1;
+    }
+    let picked: i32 = match first_positive(0, 7) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let mut sum: i32 = 0;
+    let mut i: i32 = 0;
+    while i < 10 {
+        i = i + 1;
+        if i % 3 == 0 {
+            continue;
+        }
+        if i > 8 {
+            break;
+        }
+        if i % 2 == 0 {
+            sum = sum + i;
+        }
+    }
+    println("v2 showcase ok");
+    print_i32(value);
+    print_str(" ");
+    print_i32(picked);
+    print_str(" ");
+    print_i32(sum);
+    print_str("\n");
+    if value != 43 { return 1; }
+    if picked != 7 { return 2; }
+    if sum != 14 { return 3; }
+    if true {
+        return 0;
+    }
+    return 1;
+}

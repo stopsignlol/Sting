@@ -1,0 +1,157 @@
+// Headless Browser B4 End-to-End Automation & Mini-WPT Scorecard
+// Composes browser/{dom,html_parse,selector,layout,render,events}.sting.
+// Zero leaks across 50 full parse/layout/interact/render/teardown cycles.
+
+mod dom;
+mod html_parse;
+mod selector;
+mod layout;
+mod render;
+mod events;
+
+struct Stats {
+    passed: i32,
+    failed: i32,
+}
+
+fn wpt_ok(cond: bool, label: str, st: &mut Stats) -> i32 {
+    if cond {
+        st.passed = st.passed + 1;
+        return 0;
+    }
+    print_str("FAIL: ");
+    println(label);
+    st.failed = st.failed + 1;
+    return -1;
+}
+
+fn run_once(check_full: i32, st: &mut Stats) -> i32 {
+    let html: str = "<html><body><form action=\"/submit\"><input id=\"q\" name=\"q\" style=\"display:block;width:160px;height:24px;background-color:#ff0000\"></input><button id=\"go\" style=\"display:block;width:100px;height:24px;background-color:#0000ff\">Go</button></form><a href=\"#top\" style=\"display:block;height:20px\">Top</a><a href=\"https://elsewhere.invalid/\" style=\"display:block;height:20px\">Away</a></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let pr: i32 = html_parse::parse_html_str(&mut d, html);
+    if check_full == 1 { wpt_ok(pr == 0, "parse_html", st); }
+    else { assert(pr == 0); }
+
+    let boxes: Buf = buf_new(layout::MAX_BOXES() * layout::BOX_FIELDS() * 4 + 16);
+    let styles: Buf = buf_new(layout::MAX_BOXES() * layout::STYLE_FIELDS() * 4 + 16);
+    let lr: i32 = layout::layout_compute_styled_ua(&d, 200, 200, boxes, styles);
+    if check_full == 1 {
+        wpt_ok(lr == 0, "layout_compute", st);
+        let q_node: i32 = selector::first_match_str(&d, "#q");
+        let go_node: i32 = selector::first_match_str(&d, "#go");
+        wpt_ok(q_node >= 0 && dom::node_tag_eq(&d, q_node, "input") == 1, "sel_input", st);
+        wpt_ok(go_node >= 0 && dom::node_tag_eq(&d, go_node, "button") == 1, "sel_button", st);
+        wpt_ok(selector::count_matches_str(&d, "a") == 2, "sel_links", st);
+
+        let forms_buf: Buf = buf_new(4096);
+        let nforms: i32 = selector::extract_forms(&d, forms_buf);
+        wpt_ok(nforms >= 1 && buf_len(forms_buf) > 0, "extract_forms", st);
+        buf_free(forms_buf);
+
+        let links_buf: Buf = buf_new(4096);
+        let nlinks: i32 = selector::extract_links(&d, links_buf);
+        wpt_ok(nlinks == 2 && buf_len(links_buf) > 0, "extract_links", st);
+        buf_free(links_buf);
+
+        let name_buf: Buf = buf_new(256);
+        let nr: i32 = selector::append_accessible_name(&d, go_node, name_buf);
+        wpt_ok(nr == 2 && buf_len(name_buf) == 2 && buf_get(name_buf, 0) == 71 && buf_get(name_buf, 1) == 111, "a11y_name", st);
+        buf_free(name_buf);
+
+        // Layout box audit
+        let bcnt: i32 = layout::layout_box_count(boxes);
+        let clipped: i32 = layout::count_clipped_boxes(boxes);
+        wpt_ok(bcnt >= 5 && clipped == 0, "layout_audit", st);
+        let hit_in: i32 = layout::layout_hit_test(&d, boxes, 10, 10);
+        let hit_btn: i32 = layout::layout_hit_test(&d, boxes, 10, 34);
+        wpt_ok(hit_in == q_node && hit_btn == go_node, "hit_test", st);
+
+        // Headless automation session: focus -> fill -> submit -> FIFO timers -> origin isolation
+        let mut s: events::Session = events::open(1);
+        wpt_ok(events::write(&mut s, 1, 0, 1234) == 0, "storage_write_ok", st);
+        wpt_ok(events::write(&mut s, 2, 0, 9999) < 0, "storage_write_deny", st);
+        wpt_ok(events::read(&s, 2, 0) < 0 && events::read(&s, 1, 0) == 1234, "storage_read_iso", st);
+
+        // Click input to focus, type "ok", click button to submit
+        wpt_ok(events::click(&mut s, 1, &d, boxes, 10, 10) == 0, "click_input", st);
+        wpt_ok(events::keypress(&mut s, 1, 111) == 0, "key_o", st);
+        wpt_ok(events::keypress(&mut s, 1, 107) == 0, "key_k", st);
+        wpt_ok(events::click(&mut s, 1, &d, boxes, 10, 34) == 0, "click_btn", st);
+        // Fragment link allowed; external navigation denied
+        wpt_ok(events::click(&mut s, 1, &d, boxes, 10, 56) == 0, "click_frag", st);
+        wpt_ok(events::click(&mut s, 1, &d, boxes, 10, 76) < 0, "click_ext_deny", st);
+
+        // Out-of-order timers drain strictly by deadline + FIFO tie-break
+        wpt_ok(events::timer(&mut s, 1, 20, 300) == 0, "timer_300", st);
+        wpt_ok(events::timer(&mut s, 1, 5, 100) == 0, "timer_100", st);
+        wpt_ok(events::timer(&mut s, 1, 5, 101) == 0, "timer_101", st);
+        wpt_ok(events::timer(&mut s, 1, 12, 200) == 0, "timer_200", st);
+
+        wpt_ok(events::poll(&mut s, 1, 0) == 1 && s.target == q_node, "poll_focus", st);
+        wpt_ok(events::poll(&mut s, 1, 0) == 2 && s.target == q_node && s.value == 111, "poll_o", st);
+        wpt_ok(events::poll(&mut s, 1, 0) == 2 && s.target == q_node && s.value == 107, "poll_k", st);
+        wpt_ok(events::poll(&mut s, 1, 0) == 1 && s.target == go_node, "poll_btn", st);
+        wpt_ok(events::poll(&mut s, 1, 0) == 4, "poll_frag", st);
+        wpt_ok(events::poll(&mut s, 1, 5) == 3 && s.value == 100, "poll_t100", st);
+        wpt_ok(events::poll(&mut s, 1, 5) == 3 && s.value == 101, "poll_t101", st);
+        wpt_ok(events::poll(&mut s, 1, 12) == 3 && s.value == 200, "poll_t200", st);
+        wpt_ok(events::poll(&mut s, 1, 20) == 3 && s.value == 300, "poll_t300", st);
+        wpt_ok(events::poll(&mut s, 1, 20) == 0, "poll_idle", st);
+        wpt_ok(events::close(&mut s) == 0, "session_close", st);
+    } else {
+        assert(lr == 0);
+        let mut s2: events::Session = events::open(1);
+        assert(events::click(&mut s2, 1, &d, boxes, 10, 10) == 0);
+        assert(events::keypress(&mut s2, 1, 120) == 0);
+        assert(events::poll(&mut s2, 1, 0) == 1);
+        assert(events::poll(&mut s2, 1, 0) == 2);
+        assert(events::close(&mut s2) == 0);
+    }
+
+    // Offscreen rasterization + sampled pixels + BMP encoding verification
+    let w: i32 = 200;
+    let h: i32 = 120;
+    let csz: i32 = render::canvas_byte_size(w, h);
+    let canvas: Buf = buf_new(csz + 16);
+    let bmp_sz: i32 = render::bmp_file_size(w, h);
+    let bmp: Buf = buf_new(bmp_sz + 16);
+    let rr: i32 = render::render_document_ua(&d, w, h, canvas, layout::DEFAULT_FONT_W(), layout::DEFAULT_LINE_H());
+    let br: i32 = render::encode_bmp(canvas, w, h, bmp);
+    if check_full == 1 {
+        wpt_ok(rr == 0, "render_ua", st);
+        wpt_ok(br == 0 && buf_len(bmp) == bmp_sz && buf_get(bmp, 0) == 66 && buf_get(bmp, 1) == 77, "bmp_header", st);
+        let p_in: i32 = render::canvas_get_rgb(canvas, w, h, 10, 10);
+        let p_btn: i32 = render::canvas_get_rgb(canvas, w, h, 80, 34);
+        wpt_ok(p_in == 16711680, "px_input_red", st);
+        wpt_ok(p_btn == 255, "px_btn_blue", st);
+    } else {
+        assert(rr == 0 && br == 0 && buf_len(bmp) == bmp_sz);
+    }
+
+    buf_free(bmp);
+    buf_free(canvas);
+    buf_free(styles);
+    buf_free(boxes);
+    dom::dom_free(&mut d);
+    return 0;
+}
+
+fn main() -> i32 {
+    let mut st: Stats = Stats { passed: 0, failed: 0 };
+    let _r0: i32 = run_once(1, &mut st);
+
+    let mut iter: i32 = 0;
+    while iter < 50 {
+        let _ri: i32 = run_once(0, &mut st);
+        iter = iter + 1;
+    }
+    wpt_ok(iter == 50, "teardown_50", &mut st);
+
+    print_str("B4_AUTO_WPT: passed=");
+    print_i32(st.passed);
+    print_str(" failed=");
+    print_i32(st.failed);
+    println(" skipped=0");
+    if st.failed != 0 { return 1; }
+    return 0;
+}

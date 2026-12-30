@@ -1,0 +1,80 @@
+// DESIGN PROTOTYPE (not yet compiled) — bmp_decode + declarative binary layout struct.
+// Uses declarative little-endian header decoding (zero hand-counted offsets) + Drop + ==.
+// Strict 1:1 behavioral and test-assertion match to bmp_m66.sting / bmp_rs.
+
+struct BmpInfo {
+    status: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    pixel_bytes: i32,
+    pixel_offset: i32,
+}
+
+impl BmpInfo {
+    fn fail(status: i32) -> Self {
+        Self { status, width: 0, height: 0, stride: 0, pixel_bytes: 0, pixel_offset: 0 }
+    }
+}
+
+layout(le) struct BmpHeader {
+    magic: [u8; 2],
+    declared: u32,
+    _reserved: u32,
+    pixel_offset: u32,
+    dib_size: u32,
+    width: u32,
+    height: u32,
+    planes: u16,
+    bpp: u16,
+    compression: u32,
+}
+
+fn decode_inner(buf: &[u8]) -> Result<BmpInfo, i32> {
+    let file_len = buf.len();
+    if file_len < 54 { return Err(2); }
+    let h = BmpHeader::read_from(buf) or Err(6)?;
+    if h.magic != b"BM" { return Err(1); }
+    let declared = i32::try_from(h.declared) or Err(3)?;
+    let pixel_offset = i32::try_from(h.pixel_offset) or Err(7)?;
+    if h.dib_size != 40 { return Err(4); }
+    let width = i32::try_from(h.width) or Err(4)?;
+    let height = i32::try_from(h.height) or Err(4)?;
+    if width <= 0 || height <= 0 || h.planes != 1 || h.bpp != 24 || h.compression != 0 {
+        return Err(4);
+    }
+    if pixel_offset < 54 || pixel_offset > file_len { return Err(7); }
+    if width > 100_000_000 || height > 100_000_000 { return Err(5); }
+
+    let stride = (width.checked_mul(3) or Err(5)? + 3) / 4 * 4;
+    let pixel_bytes = stride.checked_mul(height) or Err(5)?;
+    if pixel_bytes > file_len - pixel_offset { return Err(2); }
+    if declared < 54 { return Err(3); }
+    if declared > file_len { return Err(2); }
+    if declared < pixel_bytes || pixel_offset > declared - pixel_bytes { return Err(8); }
+    Ok(BmpInfo { status: 0, width, height, stride, pixel_bytes, pixel_offset })
+}
+
+fn decode_bmp(buf: &[u8]) -> BmpInfo {
+    decode_inner(buf).unwrap_or_else(BmpInfo::fail)
+}
+
+fn main() -> i32 {
+    let mut b = Buf::zeros(78);
+    BmpHeader {
+        magic: *b"BM", declared: 78, _reserved: 0, pixel_offset: 54,
+        dib_size: 40, width: 3, height: 2, planes: 1, bpp: 24, compression: 0,
+    }.write_to(&mut b);
+
+    assert(decode_bmp(&b) == BmpInfo { status: 0, width: 3, height: 2, stride: 12, pixel_bytes: 24, pixel_offset: 54 });
+
+    let mut bad_sig = b.clone();
+    bad_sig[0] = b'X';
+    assert(decode_bmp(&bad_sig).status == 1);
+    assert(decode_bmp(&b[..77]).status == 2);
+    assert(decode_bmp(&b[..10]).status == 2);
+
+    b.put_u32_le(10, 10);
+    assert(decode_bmp(&b).status == 7);
+    0
+}

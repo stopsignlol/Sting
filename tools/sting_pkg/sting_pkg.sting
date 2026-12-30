@@ -1,0 +1,1688 @@
+// tools/sting_pkg/sting_pkg.sting
+// Offline first-party Sting package manifest validator, deterministic dependency
+// resolver, and deterministic SHA-256 lockfile generator/verifier.
+// Pure M80/M81 baseline (zero M83 deps, zero network calls, zero shell exec,
+// zero Buf handles). Uses sibling-only `mod` convention; core SemVer, safe POSIX
+// path, SHA-256, and strict TOML-subset algorithms are adapted directly from
+// `stdlib/{semver,path,sha256,toml_lite}.sting` (no cross-dir `mod` in seed).
+//
+// Error codes (`Result<_, i32>`):
+//    1 = ERR_NULL_OR_EMPTY
+//    2 = ERR_TOML_SYNTAX    (unclosed '[', dup key/sec, bad escape, CTL, bare '\r', trailing)
+//    3 = ERR_BAD_MANIFEST   (missing/unknown field, invalid pkg name, edition, or .sting entry)
+//    4 = ERR_BAD_SEMVER     (invalid strict MAJOR.MINOR.PATCH)
+//    5 = ERR_BAD_CONSTRAINT (invalid =/^/~/>=/< constraint expression)
+//    6 = ERR_BAD_PATH       (NUL/CTL/'\\', absolute path dep, or '..' traversal escape)
+//    7 = ERR_MISSING_DEP    (required package absent from offline registry)
+//    8 = ERR_CONFLICT       (no version satisfies all accumulated constraints)
+//    9 = ERR_CYCLE          (dependency cycle detected during topological sort)
+//   10 = ERR_LOCK_INVALID   (malformed sting.lock, unsupported version, bad 64-hex digest)
+//   11 = ERR_TAMPERED       (lockfile differs from manifest/registry graph or SHA-256 digests)
+//   12 = ERR_DUPLICATE_PKG  (duplicate (name, version) inserted into registry)
+
+pub fn err_empty() -> i32 { 1 }
+pub fn err_toml() -> i32 { 2 }
+pub fn err_manifest() -> i32 { 3 }
+pub fn err_semver() -> i32 { 4 }
+pub fn err_constraint() -> i32 { 5 }
+pub fn err_path() -> i32 { 6 }
+pub fn err_missing_dep() -> i32 { 7 }
+pub fn err_conflict() -> i32 { 8 }
+pub fn err_cycle() -> i32 { 9 }
+pub fn err_lock_invalid() -> i32 { 10 }
+pub fn err_tampered() -> i32 { 11 }
+pub fn err_dup_pkg() -> i32 { 12 }
+
+// ---- String pool (avoids Vec<String> indexing moves) ----
+
+pub struct StrPool {
+    data: String,
+    offs: Vec<i32>,
+    lens: Vec<i32>,
+}
+
+pub fn sp_new() -> StrPool {
+    StrPool {
+        data: String::new(),
+        offs: Vec::new::<i32>(),
+        lens: Vec::new::<i32>(),
+    }
+}
+
+pub fn sp_clear(sp: &mut StrPool) {
+    sp.data.clear();
+    sp.offs.clear();
+    sp.lens.clear();
+}
+
+pub fn sp_len(sp: &StrPool) -> i32 {
+    sp.offs.len()
+}
+
+pub fn sp_add(sp: &mut StrPool, s: str) -> i32 {
+    let id = sp.offs.len();
+    let off = sp.data.len();
+    let ln = str_len(s);
+    sp.data.push_str(s);
+    sp.offs.push(off);
+    sp.lens.push(ln);
+    id
+}
+
+pub fn sp_get(sp: &StrPool, id: i32, out: &mut String) {
+    out.clear();
+    let off = sp.offs[id];
+    let ln = sp.lens[id];
+    let s = sp.data.as_str();
+    for i in 0..ln {
+        out.push_byte(str_byte(s, off + i));
+    }
+}
+
+pub fn sp_eq(sp: &StrPool, id: i32, other: str) -> bool {
+    let ln = sp.lens[id];
+    if str_len(other) != ln { return false; }
+    let off = sp.offs[id];
+    let s = sp.data.as_str();
+    for i in 0..ln {
+        if str_byte(s, off + i) != str_byte(other, i) { return false; }
+    }
+    true
+}
+
+pub fn sp_cmp(sp: &StrPool, a: i32, b: i32) -> i32 {
+    let oa = sp.offs[a];
+    let la = sp.lens[a];
+    let ob = sp.offs[b];
+    let lb = sp.lens[b];
+    let s = sp.data.as_str();
+    let lim = if la < lb { la } else { lb };
+    for i in 0..lim {
+        let ba = str_byte(s, oa + i);
+        let bb = str_byte(s, ob + i);
+        if ba < bb { return -1; }
+        if ba > bb { return 1; }
+    }
+    if la < lb { return -1; }
+    if la > lb { return 1; }
+    0
+}
+
+pub fn str_cmp_lex(a: str, b: str) -> i32 {
+    let la = str_len(a);
+    let lb = str_len(b);
+    let lim = if la < lb { la } else { lb };
+    for i in 0..lim {
+        let ba = str_byte(a, i);
+        let bb = str_byte(b, i);
+        if ba < bb { return -1; }
+        if ba > bb { return 1; }
+    }
+    if la < lb { return -1; }
+    if la > lb { return 1; }
+    0
+}
+
+// ---- Byte classifiers (i32 0/1 for homogeneous && / ||) ----
+
+fn is_ws(b: i32) -> i32 {
+    if b == 32 || b == 9 { 1 } else { 0 }
+}
+
+fn is_digit(b: i32) -> i32 {
+    if b >= 48 && b <= 57 { 1 } else { 0 }
+}
+
+fn is_alpha(b: i32) -> i32 {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { 1 } else { 0 }
+}
+
+fn is_key_char(b: i32) -> i32 {
+    if is_alpha(b) != 0 || (is_digit(b) != 0) || b == 95 || b == 45 { 1 } else { 0 }
+}
+
+fn is_hex_lower(b: i32) -> i32 {
+    if (b >= 48 && b <= 57) || (b >= 97 && b <= 102) { 1 } else { 0 }
+}
+
+fn hex_char_lower(n: i32) -> i32 {
+    if n < 10 { return 48 + n; }
+    97 + (n - 10)
+}
+
+fn skip_ws(src: str, pos: i32, end: i32) -> i32 {
+    let mut i = pos;
+    while i < end && (is_ws(str_byte(src, i)) != 0) { i += 1; }
+    i
+}
+
+fn is_valid_pkg_name(name: str) -> bool {
+    let n = str_len(name);
+    if n <= 0 || n > 64 { return false; }
+    if is_alpha(str_byte(name, 0)) == 0 { return false; }
+    for i in 1..n {
+        if is_key_char(str_byte(name, i)) == 0 { return false; }
+    }
+    true
+}
+
+fn is_valid_sha256_hex(s: str) -> bool {
+    if str_len(s) != 64 { return false; }
+    for i in 0..64 {
+        if is_hex_lower(str_byte(s, i)) == 0 { return false; }
+    }
+    true
+}
+
+fn str_ends_with(s: str, suffix: str) -> bool {
+    let ns = str_len(s);
+    let nf = str_len(suffix);
+    if nf > ns { return false; }
+    let off = ns - nf;
+    for i in 0..nf {
+        if str_byte(s, off + i) != str_byte(suffix, i) { return false; }
+    }
+    true
+}
+
+fn push_nonneg_i32(v: i32, out: &mut String) {
+    if v == 0 {
+        out.push_byte(48);
+        return ();
+    }
+    let mut x = v;
+    let mut digits = Vec::new::<i32>();
+    while x > 0 {
+        digits.push(48 + (x % 10));
+        x = x / 10;
+    }
+    let mut i = digits.len() - 1;
+    while i >= 0 {
+        out.push_byte(digits[i]);
+        i -= 1;
+    }
+}
+
+// ---- Strict SemVer & Constraints (from stdlib/semver.sting) ----
+
+pub copy struct SemVer {
+    major: i32,
+    minor: i32,
+    patch: i32,
+}
+
+pub fn semver_new(major: i32, minor: i32, patch: i32) -> SemVer {
+    SemVer { major, minor, patch }
+}
+
+pub fn semver_cmp(a: SemVer, b: SemVer) -> i32 {
+    if a.major < b.major { return -1; }
+    if a.major > b.major { return 1; }
+    if a.minor < b.minor { return -1; }
+    if a.minor > b.minor { return 1; }
+    if a.patch < b.patch { return -1; }
+    if a.patch > b.patch { return 1; }
+    0
+}
+
+fn parse_sv_comp(s: str, start: i32, end: i32) -> Result<i32, i32> {
+    if start >= end { return Err(4); }
+    for i in start..end {
+        if is_digit(str_byte(s, i)) == 0 { return Err(4); }
+    }
+    if end - start > 1 && str_byte(s, start) == 48 { return Err(4); }
+    let max_i32 = 2147483647;
+    let mut val = 0;
+    for i in start..end {
+        let d = str_byte(s, i) - 48;
+        if val > (max_i32 - d) / 10 { return Err(4); }
+        val = val * 10 + d;
+    }
+    Ok(val)
+}
+
+pub fn parse_semver(s: str) -> Result<SemVer, i32> {
+    let n = str_len(s);
+    if n <= 0 { return Err(4); }
+    let mut dots = 0;
+    let mut d0 = -1;
+    let mut d1 = -1;
+    for i in 0..n {
+        if str_byte(s, i) == 46 {
+            if dots == 0 { d0 = i; }
+            else if dots == 1 { d1 = i; }
+            dots += 1;
+        }
+    }
+    if dots != 2 { return Err(4); }
+    let major = parse_sv_comp(s, 0, d0)?;
+    let minor = parse_sv_comp(s, d0 + 1, d1)?;
+    let patch = parse_sv_comp(s, d1 + 1, n)?;
+    Ok(SemVer { major, minor, patch })
+}
+
+pub fn format_semver(v: SemVer, out: &mut String) {
+    push_nonneg_i32(v.major, out);
+    out.push_byte(46);
+    push_nonneg_i32(v.minor, out);
+    out.push_byte(46);
+    push_nonneg_i32(v.patch, out);
+}
+
+pub copy struct Constraint {
+    has_eq: i32,
+    eq_v: SemVer,
+    has_ge: i32,
+    ge_v: SemVer,
+    has_lt: i32,
+    lt_v: SemVer,
+}
+
+fn constraint_empty() -> Constraint {
+    let z = semver_new(0, 0, 0);
+    Constraint { has_eq: 0, eq_v: z, has_ge: 0, ge_v: z, has_lt: 0, lt_v: z }
+}
+
+fn apply_clause(raw: str, start: i32, end: i32, c: &mut Constraint) -> Result<(), i32> {
+    let mut s = skip_ws(raw, start, end);
+    let mut e = end;
+    while e > s && (is_ws(str_byte(raw, e - 1)) != 0) { e -= 1; }
+    if s >= e { return Err(5); }
+
+    let c0 = str_byte(raw, s);
+    let mut op = 0; // 0=exact, 1=caret, 2=tilde, 3=ge, 4=lt
+    if c0 == 61 { op = 0; s += 1; }       // '='
+    else if c0 == 94 { op = 1; s += 1; }  // '^'
+    else if c0 == 126 { op = 2; s += 1; } // '~'
+    else if c0 == 62 {                    // '>='
+        if s + 1 >= e || str_byte(raw, s + 1) != 61 { return Err(5); }
+        op = 3;
+        s += 2;
+    } else if c0 == 60 {                  // '<'
+        op = 4;
+        s += 1;
+    }
+    if s >= e { return Err(5); }
+
+    let mut vs = String::new();
+    for i in s..e { vs.push_byte(str_byte(raw, i)); }
+    let v = match parse_semver(vs.as_str()) {
+        Ok(sv) => sv,
+        Err(_) => { return Err(5); },
+    };
+
+    let max_i32 = 2147483647;
+    if op == 0 {
+        if c.has_eq == 1 && semver_cmp(c.eq_v, v) != 0 { return Err(5); }
+        c.has_eq = 1;
+        c.eq_v = v;
+    } else if op == 1 { // '^' caret
+        if v.major > 0 {
+            if v.major == max_i32 { return Err(5); }
+            c.has_ge = 1;
+            c.ge_v = v;
+            c.has_lt = 1;
+            c.lt_v = semver_new(v.major + 1, 0, 0);
+        } else if v.minor > 0 {
+            if v.minor == max_i32 { return Err(5); }
+            c.has_ge = 1;
+            c.ge_v = v;
+            c.has_lt = 1;
+            c.lt_v = semver_new(0, v.minor + 1, 0);
+        } else {
+            c.has_eq = 1;
+            c.eq_v = v;
+        }
+    } else if op == 2 { // '~' tilde
+        if v.minor == max_i32 { return Err(5); }
+        c.has_ge = 1;
+        c.ge_v = v;
+        c.has_lt = 1;
+        c.lt_v = semver_new(v.major, v.minor + 1, 0);
+    } else if op == 3 { // '>='
+        if c.has_ge == 0 || semver_cmp(v, c.ge_v) > 0 {
+            c.has_ge = 1;
+            c.ge_v = v;
+        }
+    } else { // '<'
+        if c.has_lt == 0 || semver_cmp(v, c.lt_v) < 0 {
+            c.has_lt = 1;
+            c.lt_v = v;
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_constraint(raw: str) -> Result<Constraint, i32> {
+    let n = str_len(raw);
+    if n <= 0 { return Err(5); }
+    let mut c = constraint_empty();
+    let mut comma = -1;
+    let mut commas = 0;
+    for i in 0..n {
+        if str_byte(raw, i) == 44 {
+            if commas == 0 { comma = i; }
+            commas += 1;
+        }
+    }
+    if commas > 1 { return Err(5); }
+    if commas == 1 {
+        apply_clause(raw, 0, comma, &mut c)?;
+        apply_clause(raw, comma + 1, n, &mut c)?;
+    } else {
+        apply_clause(raw, 0, n, &mut c)?;
+    }
+    if c.has_ge == 1 && c.has_lt == 1 && semver_cmp(c.ge_v, c.lt_v) >= 0 {
+        return Err(5);
+    }
+    if c.has_eq == 1 {
+        if !constraint_matches(c, c.eq_v) { return Err(5); }
+    }
+    Ok(c)
+}
+
+pub fn constraint_matches(c: Constraint, v: SemVer) -> bool {
+    if c.has_eq == 1 && semver_cmp(v, c.eq_v) != 0 { return false; }
+    if c.has_ge == 1 && semver_cmp(v, c.ge_v) < 0 { return false; }
+    if c.has_lt == 1 && semver_cmp(v, c.lt_v) >= 0 { return false; }
+    true
+}
+
+// ---- Safe normalized relative path (from stdlib/path.sting) ----
+
+pub fn normalize_safe_rel_path(p: str, out: &mut String) -> Result<(), i32> {
+    let n = str_len(p);
+    if n <= 0 { return Err(6); }
+    for i in 0..n {
+        let b = str_byte(p, i);
+        if b <= 0 { return Err(6); }
+        if b < 32 || b == 127 || b == 92 { return Err(6); }
+    }
+    if str_byte(p, 0) == 47 { return Err(6); } // absolute path rejected
+
+    let mut seg_starts = Vec::new::<i32>();
+    let mut seg_lens = Vec::new::<i32>();
+    let mut i = 0;
+    while i < n {
+        while i < n && str_byte(p, i) == 47 { i += 1; }
+        if i >= n { break; }
+        let st = i;
+        while i < n && str_byte(p, i) != 47 { i += 1; }
+        let ln = i - st;
+        if ln == 1 && str_byte(p, st) == 46 { continue; }
+        if ln == 2 && str_byte(p, st) == 46 && str_byte(p, st + 1) == 46 {
+            if seg_starts.len() == 0 { return Err(6); }
+            seg_starts.pop();
+            seg_lens.pop();
+        } else {
+            seg_starts.push(st);
+            seg_lens.push(ln);
+        }
+    }
+    let count = seg_starts.len();
+    if count == 0 { return Err(6); } // rejects "." / "a/.."
+    out.clear();
+    for k in 0..count {
+        if k > 0 { out.push_byte(47); }
+        let st = seg_starts[k];
+        let ln = seg_lens[k];
+        for j in 0..ln {
+            out.push_byte(str_byte(p, st + j));
+        }
+    }
+    Ok(())
+}
+
+// ---- FIPS 180-4 SHA-256 (from stdlib/sha256.sting) ----
+
+copy struct Sha256 {
+    h: [u32; 8],
+    block: [i32; 64],
+    block_len: i32,
+    total_bytes: u64,
+}
+
+fn sha256_k(i: i32) -> u32 {
+    match i {
+        0 => 0x428a2f98 as u32,  1 => 0x71374491 as u32,  2 => 0xb5c0fbcf as u32,  3 => 0xe9b5dba5 as u32,
+        4 => 0x3956c25b as u32,  5 => 0x59f111f1 as u32,  6 => 0x923f82a4 as u32,  7 => 0xab1c5ed5 as u32,
+        8 => 0xd807aa98 as u32,  9 => 0x12835b01 as u32, 10 => 0x243185be as u32, 11 => 0x550c7dc3 as u32,
+       12 => 0x72be5d74 as u32, 13 => 0x80deb1fe as u32, 14 => 0x9bdc06a7 as u32, 15 => 0xc19bf174 as u32,
+       16 => 0xe49b69c1 as u32, 17 => 0xefbe4786 as u32, 18 => 0x0fc19dc6 as u32, 19 => 0x240ca1cc as u32,
+       20 => 0x2de92c6f as u32, 21 => 0x4a7484aa as u32, 22 => 0x5cb0a9dc as u32, 23 => 0x76f988da as u32,
+       24 => 0x983e5152 as u32, 25 => 0xa831c66d as u32, 26 => 0xb00327c8 as u32, 27 => 0xbf597fc7 as u32,
+       28 => 0xc6e00bf3 as u32, 29 => 0xd5a79147 as u32, 30 => 0x06ca6351 as u32, 31 => 0x14292967 as u32,
+       32 => 0x27b70a85 as u32, 33 => 0x2e1b2138 as u32, 34 => 0x4d2c6dfc as u32, 35 => 0x53380d13 as u32,
+       36 => 0x650a7354 as u32, 37 => 0x766a0abb as u32, 38 => 0x81c2c92e as u32, 39 => 0x92722c85 as u32,
+       40 => 0xa2bfe8a1 as u32, 41 => 0xa81a664b as u32, 42 => 0xc24b8b70 as u32, 43 => 0xc76c51a3 as u32,
+       44 => 0xd192e819 as u32, 45 => 0xd6990624 as u32, 46 => 0xf40e3585 as u32, 47 => 0x106aa070 as u32,
+       48 => 0x19a4c116 as u32, 49 => 0x1e376c08 as u32, 50 => 0x2748774c as u32, 51 => 0x34b0bcb5 as u32,
+       52 => 0x391c0cb3 as u32, 53 => 0x4ed8aa4a as u32, 54 => 0x5b9cca4f as u32, 55 => 0x682e6ff3 as u32,
+       56 => 0x748f82ee as u32, 57 => 0x78a5636f as u32, 58 => 0x84c87814 as u32, 59 => 0x8cc70208 as u32,
+       60 => 0x90befffa as u32, 61 => 0xa4506ceb as u32, 62 => 0xbef9a3f7 as u32,  _ => 0xc67178f2 as u32,
+    }
+}
+
+fn sha_compress(st: &mut Sha256) {
+    let zero: u32 = 0;
+    let mask8: u32 = 0xFF;
+    let mask_all: u32 = 0xFFFFFFFF;
+    let mut w: [u32; 64] = [zero; 64];
+    for i in 0..16 {
+        let j = i * 4;
+        let b0 = (st.block[j] as u32) & mask8;
+        let b1 = (st.block[j + 1] as u32) & mask8;
+        let b2 = (st.block[j + 2] as u32) & mask8;
+        let b3 = (st.block[j + 3] as u32) & mask8;
+        w[i] = (b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3;
+    }
+    for i in 16..64 {
+        let x15 = w[i - 15];
+        let s0 = u32_rotr(x15, 7 as u32) ^ u32_rotr(x15, 18 as u32) ^ (x15 >> (3 as u32));
+        let x2 = w[i - 2];
+        let s1 = u32_rotr(x2, 17 as u32) ^ u32_rotr(x2, 19 as u32) ^ (x2 >> (10 as u32));
+        w[i] = u32_wrapping_add(u32_wrapping_add(w[i - 16], s0), u32_wrapping_add(w[i - 7], s1));
+    }
+    let mut a = st.h[0]; let mut b = st.h[1]; let mut c = st.h[2]; let mut d = st.h[3];
+    let mut e = st.h[4]; let mut f = st.h[5]; let mut g = st.h[6]; let mut h = st.h[7];
+    for i in 0..64 {
+        let bs1 = u32_rotr(e, 6 as u32) ^ u32_rotr(e, 11 as u32) ^ u32_rotr(e, 25 as u32);
+        let ch = (e & f) ^ ((e ^ mask_all) & g);
+        let t1 = u32_wrapping_add(u32_wrapping_add(u32_wrapping_add(h, bs1), u32_wrapping_add(ch, sha256_k(i))), w[i]);
+        let bs0 = u32_rotr(a, 2 as u32) ^ u32_rotr(a, 13 as u32) ^ u32_rotr(a, 22 as u32);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = u32_wrapping_add(bs0, maj);
+        h = g; g = f; f = e; e = u32_wrapping_add(d, t1);
+        d = c; c = b; b = a; a = u32_wrapping_add(t1, t2);
+    }
+    st.h[0] = u32_wrapping_add(st.h[0], a); st.h[1] = u32_wrapping_add(st.h[1], b);
+    st.h[2] = u32_wrapping_add(st.h[2], c); st.h[3] = u32_wrapping_add(st.h[3], d);
+    st.h[4] = u32_wrapping_add(st.h[4], e); st.h[5] = u32_wrapping_add(st.h[5], f);
+    st.h[6] = u32_wrapping_add(st.h[6], g); st.h[7] = u32_wrapping_add(st.h[7], h);
+}
+
+fn sha_push(st: &mut Sha256, byte: i32) {
+    let idx = st.block_len;
+    st.block[idx] = byte & 255;
+    st.block_len = idx + 1;
+    st.total_bytes = u64_wrapping_add(st.total_bytes, 1 as u64);
+    if st.block_len == 64 {
+        sha_compress(st);
+        st.block_len = 0;
+    }
+}
+
+pub fn sha256_hex(src: str) -> String {
+    let mut st = Sha256 {
+        h: [
+            0x6a09e667 as u32, 0xbb67ae85 as u32, 0x3c6ef372 as u32, 0xa54ff53a as u32,
+            0x510e527f as u32, 0x9b05688c as u32, 0x1f83d9ab as u32, 0x5be0cd19 as u32,
+        ],
+        block: [0; 64],
+        block_len: 0,
+        total_bytes: 0 as u64,
+    };
+    let n = str_len(src);
+    for i in 0..n { sha_push(&mut st, str_byte(src, i)); }
+    let bit_len: u64 = st.total_bytes << (3 as u64);
+    sha_push(&mut st, 128);
+    while st.block_len != 56 { sha_push(&mut st, 0); }
+    let mask8_64: u64 = 0xFF;
+    let mut sh = 56;
+    while sh >= 0 {
+        sha_push(&mut st, ((bit_len >> (sh as u64)) & mask8_64) as i32);
+        sh -= 8;
+    }
+    let mut out = String::new();
+    let mask8: u32 = 0xFF;
+    for i in 0..8 {
+        let word = st.h[i];
+        let mut ws = 24;
+        while ws >= 0 {
+            let b = ((word >> (ws as u32)) & mask8) as i32;
+            out.push_byte(hex_char_lower((b >> 4) & 15));
+            out.push_byte(hex_char_lower(b & 15));
+            ws -= 8;
+        }
+    }
+    out
+}
+
+// ---- Strict TOML helpers (from stdlib/toml_lite.sting) ----
+
+fn check_trailing(src: str, pos: i32, end: i32, err_code: i32) -> Result<(), i32> {
+    let i = skip_ws(src, pos, end);
+    if i < end && str_byte(src, i) != 35 { return Err(err_code); }
+    Ok(())
+}
+
+fn parse_basic_str(src: str, pos: i32, end: i32, out: &mut String, err_code: i32) -> Result<i32, i32> {
+    let mut i = pos + 1;
+    out.clear();
+    while i < end {
+        let b = str_byte(src, i);
+        if b == 34 { return Ok(i + 1); }
+        if b < 32 || b == 127 { return Err(err_code); }
+        if b == 92 {
+            i += 1;
+            if i >= end { return Err(err_code); }
+            let esc = str_byte(src, i);
+            if esc == 34 { out.push_byte(34); }
+            else if esc == 92 { out.push_byte(92); }
+            else if esc == 110 { out.push_byte(10); }
+            else if esc == 114 { out.push_byte(13); }
+            else if esc == 116 { out.push_byte(9); }
+            else { return Err(err_code); }
+            i += 1;
+        } else {
+            out.push_byte(b);
+            i += 1;
+        }
+    }
+    Err(err_code)
+}
+
+fn parse_pos_i32_tok(src: str, start: i32, end: i32, err_code: i32) -> Result<i32, i32> {
+    if start >= end { return Err(err_code); }
+    let d0 = str_byte(src, start);
+    if is_digit(d0) == 0 { return Err(err_code); }
+    if d0 == 48 && start + 1 < end { return Err(err_code); }
+    let mut acc = 0;
+    let max_i32 = 2147483647;
+    for i in start..end {
+        let c = str_byte(src, i);
+        if is_digit(c) == 0 { return Err(err_code); }
+        let d = c - 48;
+        if acc > (max_i32 - d) / 10 { return Err(err_code); }
+        acc = acc * 10 + d;
+    }
+    Ok(acc)
+}
+
+fn next_line_end(src: str, pos: i32, n: i32, err_code: i32) -> Result<i32, i32> {
+    let mut e = pos;
+    while e < n {
+        let b = str_byte(src, e);
+        if b == 10 { break; }
+        if b == 13 {
+            if e + 1 >= n || str_byte(src, e + 1) != 10 { return Err(err_code); }
+            break;
+        }
+        if b < 32 && b != 9 { return Err(err_code); }
+        if b == 127 { return Err(err_code); }
+        e += 1;
+    }
+    Ok(e)
+}
+
+fn advance_line(src: str, line_end: i32, n: i32) -> i32 {
+    if line_end < n && str_byte(src, line_end) == 13 { line_end + 2 }
+    else if line_end < n { line_end + 1 }
+    else { n }
+}
+
+copy struct InlineDep {
+    next_pos: i32,
+    has_ver: i32,
+    has_path: i32,
+}
+
+// Parses `{ path = "...", version = "..." }` inline table for [dependencies].
+fn parse_dep_inline(
+    src: str,
+    pos: i32,
+    end: i32,
+    out_ver: &mut String,
+    out_path: &mut String,
+) -> Result<InlineDep, i32> {
+    out_ver.clear();
+    out_path.clear();
+    let mut has_v = 0;
+    let mut has_p = 0;
+    let mut i = skip_ws(src, pos + 1, end);
+    if i >= end { return Err(2); }
+    if str_byte(src, i) == 125 { return Err(3); } // empty {} rejected
+
+    while i < end {
+        let mut k = i;
+        while k < end && is_key_char(str_byte(src, k)) != 0 { k += 1; }
+        if k == i { return Err(2); }
+        let mut key = String::new();
+        for j in i..k { key.push_byte(str_byte(src, j)); }
+        i = skip_ws(src, k, end);
+        if i >= end || str_byte(src, i) != 61 { return Err(2); }
+        i = skip_ws(src, i + 1, end);
+        if i >= end || str_byte(src, i) != 34 { return Err(2); }
+        let mut val = String::new();
+        i = parse_basic_str(src, i, end, &mut val, 2)?;
+        if str_eq(key.as_str(), "version") == 1 {
+            if has_v == 1 { return Err(2); }
+            has_v = 1;
+            out_ver.push_str(val.as_str());
+        } else if str_eq(key.as_str(), "path") == 1 {
+            if has_p == 1 { return Err(2); }
+            has_p = 1;
+            out_path.push_str(val.as_str());
+        } else {
+            return Err(3); // unknown inline dep field
+        }
+        i = skip_ws(src, i, end);
+        if i >= end { return Err(2); }
+        let sep = str_byte(src, i);
+        if sep == 125 { // '}'
+            return Ok(InlineDep { next_pos: i + 1, has_ver: has_v, has_path: has_p });
+        }
+        if sep == 44 { // ','
+            i = skip_ws(src, i + 1, end);
+            if i >= end || str_byte(src, i) == 125 { return Err(2); }
+        } else {
+            return Err(2);
+        }
+    }
+    Err(2)
+}
+
+// ---- Manifest ----
+
+pub struct Manifest {
+    name: String,
+    version: SemVer,
+    edition: i32,
+    entry: String,
+    digest: String,
+    dep_names: StrPool,
+    dep_paths: StrPool,
+    dep_is_path: Vec<i32>,
+    dep_has_ver: Vec<i32>,
+    dep_cons: Vec<Constraint>,
+    dep_count: i32,
+}
+
+pub fn manifest_new() -> Manifest {
+    Manifest {
+        name: String::new(),
+        version: semver_new(0, 0, 0),
+        edition: 0,
+        entry: String::new(),
+        digest: String::new(),
+        dep_names: sp_new(),
+        dep_paths: sp_new(),
+        dep_is_path: Vec::new::<i32>(),
+        dep_has_ver: Vec::new::<i32>(),
+        dep_cons: Vec::new::<Constraint>(),
+        dep_count: 0,
+    }
+}
+
+fn manifest_clear(m: &mut Manifest) {
+    m.name.clear();
+    m.version = semver_new(0, 0, 0);
+    m.edition = 0;
+    m.entry.clear();
+    m.digest.clear();
+    m.dep_names.data.clear();
+    m.dep_names.offs.clear();
+    m.dep_names.lens.clear();
+    m.dep_paths.data.clear();
+    m.dep_paths.offs.clear();
+    m.dep_paths.lens.clear();
+    m.dep_is_path.clear();
+    m.dep_has_ver.clear();
+    m.dep_cons.clear();
+    m.dep_count = 0;
+}
+
+fn run_parse_manifest(src: str, out: &mut Manifest, commit: i32) -> Result<(), i32> {
+    let n = str_len(src);
+    if n <= 0 { return Err(1); }
+
+    let mut seen_secs = Map::new::<str, i32>();
+    let mut seen_pkg_keys = Map::new::<str, i32>();
+    let mut seen_deps = Map::new::<str, i32>();
+    let mut sec = 0; // 0=none, 1=package, 2=dependencies
+    let mut has_name = 0;
+    let mut has_ver = 0;
+    let mut has_ed = 0;
+    let mut has_entry = 0;
+    let mut m_name = String::new();
+    let mut m_ver = semver_new(0, 0, 0);
+    let mut m_ed = 0;
+    let mut m_entry = String::new();
+    let mut tmp = String::new();
+    let mut tmp2 = String::new();
+    let mut norm_p = String::new();
+
+    if commit == 1 { manifest_clear(out); }
+
+    let mut pos = 0;
+    while pos < n {
+        let line_end = next_line_end(src, pos, n, 2)?;
+        let next_pos = advance_line(src, line_end, n);
+        let i = skip_ws(src, pos, line_end);
+        if i >= line_end || str_byte(src, i) == 35 {
+            pos = next_pos;
+            continue;
+        }
+        if str_byte(src, i) == 91 { // '[' section header
+            let mut close = -1;
+            for j in (i + 1)..line_end {
+                if str_byte(src, j) == 93 { close = j; break; }
+            }
+            if close < 0 { return Err(2); }
+            let mut s = skip_ws(src, i + 1, close);
+            let mut e = close;
+            while e > s && (is_ws(str_byte(src, e - 1)) != 0) { e -= 1; }
+            if s >= e { return Err(2); }
+            tmp.clear();
+            for j in s..e { tmp.push_byte(str_byte(src, j)); }
+            check_trailing(src, close + 1, line_end, 2)?;
+            if seen_secs.contains(tmp.as_str()) { return Err(2); }
+            seen_secs.insert(tmp.as_str(), 1);
+            if str_eq(tmp.as_str(), "package") == 1 { sec = 1; }
+            else if str_eq(tmp.as_str(), "dependencies") == 1 { sec = 2; }
+            else { return Err(3); }
+            pos = next_pos;
+            continue;
+        }
+        if sec == 0 { return Err(3); }
+
+        let mut k = i;
+        while k < line_end && is_key_char(str_byte(src, k)) != 0 { k += 1; }
+        if k == i { return Err(2); }
+        let mut key = String::new();
+        for j in i..k { key.push_byte(str_byte(src, j)); }
+        let eq = skip_ws(src, k, line_end);
+        if eq >= line_end || str_byte(src, eq) != 61 { return Err(2); }
+        let vs = skip_ws(src, eq + 1, line_end);
+        if vs >= line_end || str_byte(src, vs) == 35 { return Err(2); }
+
+        if sec == 1 { // [package]
+            if seen_pkg_keys.contains(key.as_str()) { return Err(2); }
+            seen_pkg_keys.insert(key.as_str(), 1);
+            if str_eq(key.as_str(), "name") == 1 {
+                if str_byte(src, vs) != 34 { return Err(3); }
+                let after = parse_basic_str(src, vs, line_end, &mut tmp, 2)?;
+                check_trailing(src, after, line_end, 2)?;
+                if !is_valid_pkg_name(tmp.as_str()) { return Err(3); }
+                has_name = 1;
+                m_name.clear();
+                m_name.push_str(tmp.as_str());
+            } else if str_eq(key.as_str(), "version") == 1 {
+                if str_byte(src, vs) != 34 { return Err(4); }
+                let after = parse_basic_str(src, vs, line_end, &mut tmp, 2)?;
+                check_trailing(src, after, line_end, 2)?;
+                m_ver = parse_semver(tmp.as_str())?;
+                has_ver = 1;
+            } else if str_eq(key.as_str(), "edition") == 1 {
+                let mut ve = vs;
+                while ve < line_end && is_ws(str_byte(src, ve)) == 0 && str_byte(src, ve) != 35 { ve += 1; }
+                check_trailing(src, ve, line_end, 2)?;
+                let ed = parse_pos_i32_tok(src, vs, ve, 3)?;
+                if ed < 2024 || ed > 2030 { return Err(3); }
+                m_ed = ed;
+                has_ed = 1;
+            } else if str_eq(key.as_str(), "entry") == 1 {
+                if str_byte(src, vs) != 34 { return Err(3); }
+                let after = parse_basic_str(src, vs, line_end, &mut tmp, 2)?;
+                check_trailing(src, after, line_end, 2)?;
+                normalize_safe_rel_path(tmp.as_str(), &mut norm_p)?;
+                if !str_ends_with(norm_p.as_str(), ".sting") { return Err(3); }
+                m_entry.clear();
+                m_entry.push_str(norm_p.as_str());
+                has_entry = 1;
+            } else {
+                return Err(3);
+            }
+        } else { // [dependencies]
+            if !is_valid_pkg_name(key.as_str()) { return Err(3); }
+            if seen_deps.contains(key.as_str()) { return Err(2); }
+            seen_deps.insert(key.as_str(), 1);
+            let mut is_path = 0;
+            let mut has_cv = 0;
+            let mut cons = constraint_empty();
+            norm_p.clear();
+            let vb = str_byte(src, vs);
+            if vb == 34 { // version constraint string
+                let after = parse_basic_str(src, vs, line_end, &mut tmp, 2)?;
+                check_trailing(src, after, line_end, 2)?;
+                cons = parse_constraint(tmp.as_str())?;
+                has_cv = 1;
+            } else if vb == 123 { // inline table { path = "...", version = "..." }
+                let id_res = parse_dep_inline(src, vs, line_end, &mut tmp, &mut tmp2)?;
+                check_trailing(src, id_res.next_pos, line_end, 2)?;
+                if id_res.has_ver == 0 && id_res.has_path == 0 { return Err(3); }
+                if id_res.has_ver == 1 {
+                    cons = parse_constraint(tmp.as_str())?;
+                    has_cv = 1;
+                }
+                if id_res.has_path == 1 {
+                    normalize_safe_rel_path(tmp2.as_str(), &mut norm_p)?;
+                    is_path = 1;
+                }
+            } else {
+                return Err(5);
+            }
+            if commit == 1 {
+                let d_off = out.dep_names.data.len();
+                let d_ln = str_len(key.as_str());
+                out.dep_names.data.push_str(key.as_str());
+                out.dep_names.offs.push(d_off);
+                out.dep_names.lens.push(d_ln);
+                let p_off = out.dep_paths.data.len();
+                let p_ln = str_len(norm_p.as_str());
+                out.dep_paths.data.push_str(norm_p.as_str());
+                out.dep_paths.offs.push(p_off);
+                out.dep_paths.lens.push(p_ln);
+                out.dep_is_path.push(is_path);
+                out.dep_has_ver.push(has_cv);
+                out.dep_cons.push(cons);
+                out.dep_count += 1;
+            }
+        }
+        pos = next_pos;
+    }
+
+    if has_name == 0 || has_ver == 0 || has_ed == 0 || has_entry == 0 {
+        return Err(3);
+    }
+    if commit == 1 {
+        out.name.push_str(m_name.as_str());
+        out.version = m_ver;
+        out.edition = m_ed;
+        out.entry.push_str(m_entry.as_str());
+        let d = sha256_hex(src);
+        out.digest.push_str(d.as_str());
+    }
+    Ok(())
+}
+
+// Atomically parses and validates a `sting.toml` manifest (`out` untouched on error).
+pub fn parse_manifest(src: str, out: &mut Manifest) -> Result<(), i32> {
+    run_parse_manifest(src, out, 0)?;
+    run_parse_manifest(src, out, 1)
+}
+
+// ---- Offline Package Registry ----
+
+pub struct Registry {
+    names: StrPool,
+    versions: Vec<SemVer>,
+    digests: StrPool,
+    dep_start: Vec<i32>,
+    dep_count: Vec<i32>,
+    edge_owner: Vec<i32>,
+    edge_names: StrPool,
+    edge_cons: Vec<Constraint>,
+    count: i32,
+}
+
+pub fn registry_new() -> Registry {
+    Registry {
+        names: sp_new(),
+        versions: Vec::new::<SemVer>(),
+        digests: sp_new(),
+        dep_start: Vec::new::<i32>(),
+        dep_count: Vec::new::<i32>(),
+        edge_owner: Vec::new::<i32>(),
+        edge_names: sp_new(),
+        edge_cons: Vec::new::<Constraint>(),
+        count: 0,
+    }
+}
+
+pub fn registry_add_pkg(reg: &mut Registry, name: str, ver_str: str, payload: str) -> Result<i32, i32> {
+    if !is_valid_pkg_name(name) { return Err(3); }
+    let ver = parse_semver(ver_str)?;
+    for i in 0..reg.count {
+        if sp_eq(&reg.names, i, name) {
+            if semver_cmp(reg.versions[i], ver) == 0 {
+                return Err(12);
+            }
+        }
+    }
+    let id = reg.count;
+    let rn_off = reg.names.data.len();
+    let rn_ln = str_len(name);
+    reg.names.data.push_str(name);
+    reg.names.offs.push(rn_off);
+    reg.names.lens.push(rn_ln);
+    reg.versions.push(ver);
+    let dig = sha256_hex(payload);
+    let rd_off = reg.digests.data.len();
+    let rd_ln = str_len(dig.as_str());
+    reg.digests.data.push_str(dig.as_str());
+    reg.digests.offs.push(rd_off);
+    reg.digests.lens.push(rd_ln);
+    reg.dep_start.push(reg.edge_owner.len());
+    reg.dep_count.push(0);
+    reg.count += 1;
+    Ok(id)
+}
+
+pub fn registry_add_dep(reg: &mut Registry, pkg_id: i32, dep_name: str, con_str: str) -> Result<(), i32> {
+    if pkg_id < 0 || pkg_id >= reg.count { return Err(7); }
+    if !is_valid_pkg_name(dep_name) { return Err(3); }
+    let con = parse_constraint(con_str)?;
+    reg.edge_owner.push(pkg_id);
+    let en_off = reg.edge_names.data.len();
+    let en_ln = str_len(dep_name);
+    reg.edge_names.data.push_str(dep_name);
+    reg.edge_names.offs.push(en_off);
+    reg.edge_names.lens.push(en_ln);
+    reg.edge_cons.push(con);
+    reg.dep_count[pkg_id] = reg.dep_count[pkg_id] + 1;
+    Ok(())
+}
+
+// ---- Deterministic Resolver ----
+
+pub struct ResolvePlan {
+    names: StrPool,
+    versions: Vec<SemVer>,
+    sources: StrPool,    // "registry" or "path:<norm_rel>"
+    digests: StrPool,    // 64-hex SHA-256
+    deps_csv: StrPool,   // sorted comma-separated dep names
+    topo_order: StrPool, // canonical build order (deps before dependents, ending with root)
+    count: i32,
+}
+
+pub fn resolve_plan_new() -> ResolvePlan {
+    ResolvePlan {
+        names: sp_new(),
+        versions: Vec::new::<SemVer>(),
+        sources: sp_new(),
+        digests: sp_new(),
+        deps_csv: sp_new(),
+        topo_order: sp_new(),
+        count: 0,
+    }
+}
+
+fn resolve_plan_clear(p: &mut ResolvePlan) {
+    p.names.data.clear(); p.names.offs.clear(); p.names.lens.clear();
+    p.versions.clear();
+    p.sources.data.clear(); p.sources.offs.clear(); p.sources.lens.clear();
+    p.digests.data.clear(); p.digests.offs.clear(); p.digests.lens.clear();
+    p.deps_csv.data.clear(); p.deps_csv.offs.clear(); p.deps_csv.lens.clear();
+    p.topo_order.data.clear(); p.topo_order.offs.clear(); p.topo_order.lens.clear();
+    p.count = 0;
+}
+
+// Selects highest version of `name` in `reg` satisfying all constraints in `cons` targeting `name`.
+fn pick_best_version(
+    reg: &Registry,
+    name: str,
+    c_names: &StrPool,
+    c_vals: &Vec<Constraint>,
+) -> Result<i32, i32> {
+    let mut found_any = 0;
+    let mut best_id = -1;
+    let nc = c_vals.len();
+    for i in 0..reg.count {
+        if sp_eq(&reg.names, i, name) {
+            found_any = 1;
+            let v = reg.versions[i];
+            let mut ok = 1;
+            for j in 0..nc {
+                if sp_eq(c_names, j, name) && !constraint_matches(c_vals[j], v) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if ok == 1 {
+                if best_id < 0 || semver_cmp(v, reg.versions[best_id]) > 0 {
+                    best_id = i;
+                }
+            }
+        }
+    }
+    if found_any == 0 { return Err(7); }
+    if best_id < 0 { return Err(8); }
+    Ok(best_id)
+}
+
+fn find_in_pool(sp: &StrPool, name: str) -> i32 {
+    let n = sp_len(sp);
+    for i in 0..n {
+        if sp_eq(sp, i, name) { return i; }
+    }
+    -1
+}
+
+// Builds a sorted comma-separated string of unique names in `sp`.
+fn join_sorted_names(sp: &StrPool, out: &mut String) {
+    let n = sp_len(sp);
+    let mut used = Vec::new::<i32>();
+    for _ in 0..n { used.push(0); }
+    out.clear();
+    let mut nm = String::new();
+    let mut emitted = 0;
+    for _ in 0..n {
+        let mut best = -1;
+        for j in 0..n {
+            if used[j] == 0 {
+                if best < 0 || sp_cmp(sp, j, best) < 0 { best = j; }
+            }
+        }
+        used[best] = 1;
+        sp_get(sp, best, &mut nm);
+        if emitted > 0 { out.push_byte(44); }
+        out.push_str(nm.as_str());
+        emitted += 1;
+    }
+}
+
+pub fn resolve_deps(root: &Manifest, reg: &Registry, plan: &mut ResolvePlan) -> Result<(), i32> {
+    if str_len(root.name.as_str()) == 0 { return Err(3); }
+
+    // Separate path deps (no registry lookup needed unless also constrained) vs registry deps.
+    let mut sel_names = sp_new();
+    let mut sel_reg_id = Vec::new::<i32>(); // >=0 registry id, -1 path-only
+    let mut sel_is_path = Vec::new::<i32>();
+    let mut sel_src = sp_new();
+    let mut sel_digest = sp_new();
+    let mut sel_ver = Vec::new::<SemVer>();
+
+    let mut c_names = sp_new();
+    let mut c_vals = Vec::new::<Constraint>();
+    let mut work = sp_new();
+    let mut tmp = String::new();
+    let mut src_s = String::new();
+    let mut dep_n = String::new();
+
+    // Seed constraints from root manifest.
+    for i in 0..root.dep_count {
+        sp_get(&root.dep_names, i, &mut dep_n);
+        if str_eq(dep_n.as_str(), root.name.as_str()) == 1 {
+            return Err(9); // root depends on itself
+        }
+        if root.dep_is_path[i] == 1 {
+            let pid = sp_len(&sel_names);
+            sp_add(&mut sel_names, dep_n.as_str());
+            sel_reg_id.push(-1);
+            sel_is_path.push(1);
+            sp_get(&root.dep_paths, i, &mut tmp);
+            src_s.clear();
+            src_s.push_str("path:");
+            src_s.push_str(tmp.as_str());
+            sp_add(&mut sel_src, src_s.as_str());
+            let mut pd = String::from("path:");
+            pd.push_str(dep_n.as_str());
+            pd.push_str(":");
+            pd.push_str(tmp.as_str());
+            let pdig = sha256_hex(pd.as_str());
+            sp_add(&mut sel_digest, pdig.as_str());
+            let pver = if root.dep_has_ver[i] == 1 && root.dep_cons[i].has_eq == 1 {
+                root.dep_cons[i].eq_v
+            } else {
+                semver_new(0, 0, 0)
+            };
+            sel_ver.push(pver);
+            if root.dep_has_ver[i] == 1 {
+                if !constraint_matches(root.dep_cons[i], pver) {
+                    return Err(8);
+                }
+            }
+            let _unused_pid = pid;
+        } else {
+            sp_add(&mut c_names, dep_n.as_str());
+            c_vals.push(root.dep_cons[i]);
+            if find_in_pool(&work, dep_n.as_str()) < 0 {
+                sp_add(&mut work, dep_n.as_str());
+            }
+        }
+    }
+
+    // Iteratively resolve transitive registry deps; restart closure whenever a version shifts
+    // (handles diamond downgrades cleanly and detects incompatible diamond constraints!).
+    let max_iters = reg.count * 4 + 16;
+    let mut iter = 0;
+    let mut reg_names = sp_new();
+    let mut reg_chosen = Vec::new::<i32>();
+    while iter < max_iters {
+        iter += 1;
+        let mut changed = 0;
+        let nw = sp_len(&work);
+        for wi in 0..nw {
+            sp_get(&work, wi, &mut tmp);
+            if str_eq(tmp.as_str(), root.name.as_str()) == 1 { return Err(9); }
+            let chosen = pick_best_version(reg, tmp.as_str(), &c_names, &c_vals)?;
+            let idx = find_in_pool(&reg_names, tmp.as_str());
+            if idx < 0 {
+                sp_add(&mut reg_names, tmp.as_str());
+                reg_chosen.push(chosen);
+                changed = 1;
+            } else if reg_chosen[idx] != chosen {
+                reg_chosen[idx] = chosen;
+                changed = 1;
+            }
+        }
+        // Rebuild reachable constraints from root + currently chosen registry versions.
+        let mut next_c_names = sp_new();
+        let mut next_c_vals = Vec::new::<Constraint>();
+        let mut next_work = sp_new();
+        for i in 0..root.dep_count {
+            if root.dep_is_path[i] == 0 {
+                sp_get(&root.dep_names, i, &mut dep_n);
+                sp_add(&mut next_c_names, dep_n.as_str());
+                next_c_vals.push(root.dep_cons[i]);
+                if find_in_pool(&next_work, dep_n.as_str()) < 0 {
+                    sp_add(&mut next_work, dep_n.as_str());
+                }
+            }
+        }
+        // BFS from root's registry deps using only currently chosen versions so
+        // unreachable packages left in `reg_names` after a diamond downgrade never
+        // re-inject stale transitive constraints or missing deps.
+        let ne = reg.edge_owner.len();
+        let mut qpos = 0;
+        let mut rname = String::new();
+        while qpos < sp_len(&next_work) {
+            sp_get(&next_work, qpos, &mut rname);
+            qpos += 1;
+            let ri = find_in_pool(&reg_names, rname.as_str());
+            if ri < 0 { continue; }
+            let pid = reg_chosen[ri];
+            for ei in 0..ne {
+                if reg.edge_owner[ei] == pid {
+                    sp_get(&reg.edge_names, ei, &mut dep_n);
+                    if str_eq(dep_n.as_str(), root.name.as_str()) == 1 { return Err(9); }
+                    // Check if dep matches a path dep declared by root:
+                    let path_idx = find_in_pool(&sel_names, dep_n.as_str());
+                    if path_idx >= 0 {
+                        if !constraint_matches(reg.edge_cons[ei], sel_ver[path_idx]) {
+                            return Err(8);
+                        }
+                    } else {
+                        sp_add(&mut next_c_names, dep_n.as_str());
+                        next_c_vals.push(reg.edge_cons[ei]);
+                        if find_in_pool(&next_work, dep_n.as_str()) < 0 {
+                            sp_add(&mut next_work, dep_n.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        let added_new = if sp_len(&next_work) != sp_len(&work) || next_c_vals.len() != c_vals.len() { 1 } else { 0 };
+        sp_clear(&mut c_names);
+        c_vals.clear();
+        for ci in 0..next_c_vals.len() {
+            sp_get(&next_c_names, ci, &mut dep_n);
+            sp_add(&mut c_names, dep_n.as_str());
+            c_vals.push(next_c_vals[ci]);
+        }
+        sp_clear(&mut work);
+        for wi2 in 0..sp_len(&next_work) {
+            sp_get(&next_work, wi2, &mut dep_n);
+            sp_add(&mut work, dep_n.as_str());
+        }
+        if changed == 0 && added_new == 0 {
+            break;
+        }
+        if iter == max_iters { return Err(8); }
+    }
+
+    // Drop unreachable packages from reg_names (after a diamond downgrade).
+    let nr = sp_len(&reg_names);
+    for ri in 0..nr {
+        sp_get(&reg_names, ri, &mut tmp);
+        if find_in_pool(&work, tmp.as_str()) >= 0 {
+            let pid = reg_chosen[ri];
+            sp_add(&mut sel_names, tmp.as_str());
+            sel_reg_id.push(pid);
+            sel_is_path.push(0);
+            sp_add(&mut sel_src, "registry");
+            let mut dg = String::new();
+            sp_get(&reg.digests, pid, &mut dg);
+            sp_add(&mut sel_digest, dg.as_str());
+            sel_ver.push(reg.versions[pid]);
+        }
+    }
+
+    // Build flat adjacency for resolved deps + root (root sits at index `n_deps`).
+    let n_deps = sp_len(&sel_names);
+    let total = n_deps + 1; // index n_deps is root
+    let mut all_names = sp_new();
+    for i in 0..n_deps {
+        sp_get(&sel_names, i, &mut tmp);
+        sp_add(&mut all_names, tmp.as_str());
+    }
+    sp_add(&mut all_names, root.name.as_str());
+
+    // Flat directed edge list: dep_node -> parent_node (dep must build before parent).
+    let mut e_from = Vec::new::<i32>();
+    let mut e_to = Vec::new::<i32>();
+    let mut indeg = Vec::new::<i32>();
+    for _ in 0..total { indeg.push(0); }
+
+    let mut per_node_csv = sp_new();
+    let mut dlist = sp_new();
+    let ne = reg.edge_owner.len();
+    for i in 0..n_deps {
+        sp_clear(&mut dlist);
+        if sel_is_path[i] == 0 {
+            let pid = sel_reg_id[i];
+            for ei in 0..ne {
+                if reg.edge_owner[ei] == pid {
+                    sp_get(&reg.edge_names, ei, &mut dep_n);
+                    let didx = find_in_pool(&all_names, dep_n.as_str());
+                    if didx < 0 { return Err(7); }
+                    if didx == i { return Err(9); } // self-cycle
+                    if find_in_pool(&dlist, dep_n.as_str()) < 0 {
+                        sp_add(&mut dlist, dep_n.as_str());
+                        e_from.push(didx);
+                        e_to.push(i);
+                        indeg[i] = indeg[i] + 1;
+                    }
+                }
+            }
+        }
+        join_sorted_names(&dlist, &mut tmp);
+        sp_add(&mut per_node_csv, tmp.as_str());
+    }
+    // Root edges
+    for i in 0..root.dep_count {
+        sp_get(&root.dep_names, i, &mut dep_n);
+        let didx = find_in_pool(&all_names, dep_n.as_str());
+        if didx < 0 { return Err(7); }
+        e_from.push(didx);
+        e_to.push(n_deps);
+        indeg[n_deps] = indeg[n_deps] + 1;
+    }
+
+    // Kahn's topological sort with deterministic lexicographical tie-breaking.
+    let mut done = Vec::new::<i32>();
+    for _ in 0..total { done.push(0); }
+    let mut topo = sp_new();
+    let n_edges = e_from.len();
+    for _ in 0..total {
+        let mut best = -1;
+        for u in 0..total {
+            if done[u] == 0 && indeg[u] == 0 {
+                if best < 0 || sp_cmp(&all_names, u, best) < 0 { best = u; }
+            }
+        }
+        if best < 0 { return Err(9); } // cycle!
+        done[best] = 1;
+        sp_get(&all_names, best, &mut tmp);
+        sp_add(&mut topo, tmp.as_str());
+        for ei in 0..n_edges {
+            if e_from[ei] == best {
+                let v = e_to[ei];
+                indeg[v] = indeg[v] - 1;
+            }
+        }
+    }
+
+    // Commit resolved plan atomically.
+    resolve_plan_clear(plan);
+    for i in 0..n_deps {
+        sp_get(&sel_names, i, &mut tmp);
+        let pn_off = plan.names.data.len();
+        let pn_ln = str_len(tmp.as_str());
+        plan.names.data.push_str(tmp.as_str());
+        plan.names.offs.push(pn_off);
+        plan.names.lens.push(pn_ln);
+        plan.versions.push(sel_ver[i]);
+        sp_get(&sel_src, i, &mut tmp);
+        let ps_off = plan.sources.data.len();
+        let ps_ln = str_len(tmp.as_str());
+        plan.sources.data.push_str(tmp.as_str());
+        plan.sources.offs.push(ps_off);
+        plan.sources.lens.push(ps_ln);
+        sp_get(&sel_digest, i, &mut tmp);
+        let pg_off = plan.digests.data.len();
+        let pg_ln = str_len(tmp.as_str());
+        plan.digests.data.push_str(tmp.as_str());
+        plan.digests.offs.push(pg_off);
+        plan.digests.lens.push(pg_ln);
+        sp_get(&per_node_csv, i, &mut tmp);
+        let pc_off = plan.deps_csv.data.len();
+        let pc_ln = str_len(tmp.as_str());
+        plan.deps_csv.data.push_str(tmp.as_str());
+        plan.deps_csv.offs.push(pc_off);
+        plan.deps_csv.lens.push(pc_ln);
+        plan.count += 1;
+    }
+    for i in 0..sp_len(&topo) {
+        sp_get(&topo, i, &mut tmp);
+        let pt_off = plan.topo_order.data.len();
+        let pt_ln = str_len(tmp.as_str());
+        plan.topo_order.data.push_str(tmp.as_str());
+        plan.topo_order.offs.push(pt_off);
+        plan.topo_order.lens.push(pt_ln);
+    }
+    Ok(())
+}
+
+// ---- Deterministic Lockfile Generator, Parser & Tamper Verifier ----
+
+pub fn generate_lock(root: &Manifest, plan: &ResolvePlan, out: &mut String) {
+    out.clear();
+    out.push_str("# sting.lock v1 (deterministic)\n");
+    out.push_str("lock_version = 1\n");
+    out.push_str("root = \"");
+    out.push_str(root.name.as_str());
+    out.push_str("\"\n");
+    out.push_str("root_digest = \"");
+    out.push_str(root.digest.as_str());
+    out.push_str("\"\n");
+    out.push_str("build_order = \"");
+    let mut tmp = String::new();
+    let nt = sp_len(&plan.topo_order);
+    for i in 0..nt {
+        if i > 0 { out.push_byte(44); }
+        sp_get(&plan.topo_order, i, &mut tmp);
+        out.push_str(tmp.as_str());
+    }
+    out.push_str("\"\n");
+
+    // Emit [pkg.<name>] sections in canonical sorted package-name order.
+    let n = plan.count;
+    let mut used = Vec::new::<i32>();
+    for _ in 0..n { used.push(0); }
+    for _ in 0..n {
+        let mut best = -1;
+        for j in 0..n {
+            if used[j] == 0 {
+                if best < 0 || sp_cmp(&plan.names, j, best) < 0 { best = j; }
+            }
+        }
+        used[best] = 1;
+        out.push_str("\n[pkg.");
+        sp_get(&plan.names, best, &mut tmp);
+        out.push_str(tmp.as_str());
+        out.push_str("]\nversion = \"");
+        format_semver(plan.versions[best], out);
+        out.push_str("\"\nsource = \"");
+        sp_get(&plan.sources, best, &mut tmp);
+        out.push_str(tmp.as_str());
+        out.push_str("\"\nsha256 = \"");
+        sp_get(&plan.digests, best, &mut tmp);
+        out.push_str(tmp.as_str());
+        out.push_str("\"\ndeps = \"");
+        sp_get(&plan.deps_csv, best, &mut tmp);
+        out.push_str(tmp.as_str());
+        out.push_str("\"\n");
+    }
+}
+
+pub struct LockFile {
+    lock_version: i32,
+    root: String,
+    root_digest: String,
+    build_order: String,
+    names: StrPool,
+    versions: Vec<SemVer>,
+    sources: StrPool,
+    digests: StrPool,
+    deps_csv: StrPool,
+    count: i32,
+}
+
+pub fn lock_file_new() -> LockFile {
+    LockFile {
+        lock_version: 0,
+        root: String::new(),
+        root_digest: String::new(),
+        build_order: String::new(),
+        names: sp_new(),
+        versions: Vec::new::<SemVer>(),
+        sources: sp_new(),
+        digests: sp_new(),
+        deps_csv: sp_new(),
+        count: 0,
+    }
+}
+
+fn lock_file_clear(lf: &mut LockFile) {
+    lf.lock_version = 0;
+    lf.root.clear();
+    lf.root_digest.clear();
+    lf.build_order.clear();
+    lf.names.data.clear(); lf.names.offs.clear(); lf.names.lens.clear();
+    lf.versions.clear();
+    lf.sources.data.clear(); lf.sources.offs.clear(); lf.sources.lens.clear();
+    lf.digests.data.clear(); lf.digests.offs.clear(); lf.digests.lens.clear();
+    lf.deps_csv.data.clear(); lf.deps_csv.offs.clear(); lf.deps_csv.lens.clear();
+    lf.count = 0;
+}
+
+pub fn parse_lock(src: str, lf: &mut LockFile) -> Result<i32, i32> {
+    let n = str_len(src);
+    if n <= 0 { return Err(10); }
+
+    let mut seen_hdr = Map::new::<str, i32>();
+    let mut seen_pkgs = Map::new::<str, i32>();
+    let mut cur_mask = 0; // bitfield: 1=version, 2=source, 4=sha256, 8=deps
+    let mut in_pkg = 0;
+    let mut tmp = String::new();
+    let mut cur_name = String::new();
+    let mut cur_ver = semver_new(0, 0, 0);
+    let mut cur_src = String::new();
+    let mut cur_dig = String::new();
+    let mut cur_deps = String::new();
+
+    // Local staging arrays committed only after full validation.
+    let mut l_ver = 0;
+    let mut l_root = String::new();
+    let mut l_rdig = String::new();
+    let mut l_bo = String::new();
+    let mut p_names = sp_new();
+    let mut p_vers = Vec::new::<SemVer>();
+    let mut p_srcs = sp_new();
+    let mut p_digs = sp_new();
+    let mut p_deps = sp_new();
+    let mut p_cnt = 0;
+
+    let mut pos = 0;
+    while pos < n {
+        let line_end = next_line_end(src, pos, n, 10)?;
+        let next_pos = advance_line(src, line_end, n);
+        let i = skip_ws(src, pos, line_end);
+        if i >= line_end || str_byte(src, i) == 35 {
+            pos = next_pos;
+            continue;
+        }
+        if str_byte(src, i) == 91 { // [pkg.<name>]
+            if in_pkg == 1 {
+                if cur_mask != 15 { return Err(10); }
+                sp_add(&mut p_names, cur_name.as_str());
+                p_vers.push(cur_ver);
+                sp_add(&mut p_srcs, cur_src.as_str());
+                sp_add(&mut p_digs, cur_dig.as_str());
+                sp_add(&mut p_deps, cur_deps.as_str());
+                p_cnt += 1;
+            }
+            let mut close = -1;
+            for j in (i + 1)..line_end {
+                if str_byte(src, j) == 93 { close = j; break; }
+            }
+            if close < 0 { return Err(10); }
+            check_trailing(src, close + 1, line_end, 10)?;
+            tmp.clear();
+            for j in (i + 1)..close { tmp.push_byte(str_byte(src, j)); }
+            if str_len(tmp.as_str()) <= 4 || str_starts_with(tmp.as_str(), "pkg.") == 0 {
+                return Err(10);
+            }
+            cur_name.clear();
+            for j in 4..str_len(tmp.as_str()) { cur_name.push_byte(str_byte(tmp.as_str(), j)); }
+            if !is_valid_pkg_name(cur_name.as_str()) { return Err(10); }
+            if seen_pkgs.contains(cur_name.as_str()) { return Err(10); }
+            seen_pkgs.insert(cur_name.as_str(), 1);
+            in_pkg = 1;
+            cur_mask = 0;
+            cur_src.clear();
+            cur_dig.clear();
+            cur_deps.clear();
+            pos = next_pos;
+            continue;
+        }
+
+        let mut k = i;
+        while k < line_end && is_key_char(str_byte(src, k)) != 0 { k += 1; }
+        if k == i { return Err(10); }
+        let mut key = String::new();
+        for j in i..k { key.push_byte(str_byte(src, j)); }
+        let eq = skip_ws(src, k, line_end);
+        if eq >= line_end || str_byte(src, eq) != 61 { return Err(10); }
+        let vs = skip_ws(src, eq + 1, line_end);
+        if vs >= line_end { return Err(10); }
+
+        if in_pkg == 0 {
+            if seen_hdr.contains(key.as_str()) { return Err(10); }
+            seen_hdr.insert(key.as_str(), 1);
+            if str_eq(key.as_str(), "lock_version") == 1 {
+                let mut ve = vs;
+                while ve < line_end && is_ws(str_byte(src, ve)) == 0 && str_byte(src, ve) != 35 { ve += 1; }
+                check_trailing(src, ve, line_end, 10)?;
+                l_ver = parse_pos_i32_tok(src, vs, ve, 10)?;
+                if l_ver != 1 { return Err(10); }
+            } else if str_eq(key.as_str(), "root") == 1 {
+                if str_byte(src, vs) != 34 { return Err(10); }
+                let after = parse_basic_str(src, vs, line_end, &mut tmp, 10)?;
+                check_trailing(src, after, line_end, 10)?;
+                if !is_valid_pkg_name(tmp.as_str()) { return Err(10); }
+                l_root.push_str(tmp.as_str());
+            } else if str_eq(key.as_str(), "root_digest") == 1 {
+                if str_byte(src, vs) != 34 { return Err(10); }
+                let after = parse_basic_str(src, vs, line_end, &mut tmp, 10)?;
+                check_trailing(src, after, line_end, 10)?;
+                if !is_valid_sha256_hex(tmp.as_str()) { return Err(10); }
+                l_rdig.push_str(tmp.as_str());
+            } else if str_eq(key.as_str(), "build_order") == 1 {
+                if str_byte(src, vs) != 34 { return Err(10); }
+                let after = parse_basic_str(src, vs, line_end, &mut tmp, 10)?;
+                check_trailing(src, after, line_end, 10)?;
+                l_bo.push_str(tmp.as_str());
+            } else {
+                return Err(10);
+            }
+        } else {
+            if str_byte(src, vs) != 34 { return Err(10); }
+            let after = parse_basic_str(src, vs, line_end, &mut tmp, 10)?;
+            check_trailing(src, after, line_end, 10)?;
+            if str_eq(key.as_str(), "version") == 1 {
+                if (cur_mask & 1) != 0 { return Err(10); }
+                cur_ver = match parse_semver(tmp.as_str()) {
+                    Ok(v) => v,
+                    Err(_) => { return Err(10); },
+                };
+                cur_mask = cur_mask | 1;
+            } else if str_eq(key.as_str(), "source") == 1 {
+                if (cur_mask & 2) != 0 { return Err(10); }
+                if str_eq(tmp.as_str(), "registry") == 0 {
+                    if str_starts_with(tmp.as_str(), "path:") == 0 { return Err(10); }
+                    let mut rp = String::new();
+                    for j in 5..str_len(tmp.as_str()) { rp.push_byte(str_byte(tmp.as_str(), j)); }
+                    let mut np = String::new();
+                    match normalize_safe_rel_path(rp.as_str(), &mut np) {
+                        Ok(_) => {},
+                        Err(_) => { return Err(10); },
+                    };
+                    if str_eq(rp.as_str(), np.as_str()) == 0 { return Err(10); }
+                }
+                cur_src.push_str(tmp.as_str());
+                cur_mask = cur_mask | 2;
+            } else if str_eq(key.as_str(), "sha256") == 1 {
+                if (cur_mask & 4) != 0 { return Err(10); }
+                if !is_valid_sha256_hex(tmp.as_str()) { return Err(10); }
+                cur_dig.push_str(tmp.as_str());
+                cur_mask = cur_mask | 4;
+            } else if str_eq(key.as_str(), "deps") == 1 {
+                if (cur_mask & 8) != 0 { return Err(10); }
+                cur_deps.push_str(tmp.as_str());
+                cur_mask = cur_mask | 8;
+            } else {
+                return Err(10);
+            }
+        }
+        pos = next_pos;
+    }
+
+    if in_pkg == 1 {
+        if cur_mask != 15 { return Err(10); }
+        sp_add(&mut p_names, cur_name.as_str());
+        p_vers.push(cur_ver);
+        sp_add(&mut p_srcs, cur_src.as_str());
+        sp_add(&mut p_digs, cur_dig.as_str());
+        sp_add(&mut p_deps, cur_deps.as_str());
+        p_cnt += 1;
+    }
+    if l_ver != 1 || str_len(l_root.as_str()) == 0 || str_len(l_rdig.as_str()) != 64 {
+        return Err(10);
+    }
+    if !seen_hdr.contains("build_order") {
+        return Err(10);
+    }
+
+    lock_file_clear(lf);
+    lf.lock_version = l_ver;
+    lf.root.push_str(l_root.as_str());
+    lf.root_digest.push_str(l_rdig.as_str());
+    lf.build_order.push_str(l_bo.as_str());
+    for j in 0..p_cnt {
+        sp_get(&p_names, j, &mut tmp);
+        let ln_off = lf.names.data.len();
+        let ln_ln = str_len(tmp.as_str());
+        lf.names.data.push_str(tmp.as_str());
+        lf.names.offs.push(ln_off);
+        lf.names.lens.push(ln_ln);
+        lf.versions.push(p_vers[j]);
+        sp_get(&p_srcs, j, &mut tmp);
+        let ls_off = lf.sources.data.len();
+        let ls_ln = str_len(tmp.as_str());
+        lf.sources.data.push_str(tmp.as_str());
+        lf.sources.offs.push(ls_off);
+        lf.sources.lens.push(ls_ln);
+        sp_get(&p_digs, j, &mut tmp);
+        let lg_off = lf.digests.data.len();
+        let lg_ln = str_len(tmp.as_str());
+        lf.digests.data.push_str(tmp.as_str());
+        lf.digests.offs.push(lg_off);
+        lf.digests.lens.push(lg_ln);
+        sp_get(&p_deps, j, &mut tmp);
+        let lc_off = lf.deps_csv.data.len();
+        let lc_ln = str_len(tmp.as_str());
+        lf.deps_csv.data.push_str(tmp.as_str());
+        lf.deps_csv.offs.push(lc_off);
+        lf.deps_csv.lens.push(lc_ln);
+    }
+    lf.count = p_cnt;
+    Ok(p_cnt)
+}
+
+pub fn plan_topo_csv(plan: &ResolvePlan, out: &mut String) {
+    out.clear();
+    let mut tmp = String::new();
+    let nt = sp_len(&plan.topo_order);
+    for i in 0..nt {
+        if i > 0 { out.push_byte(44); }
+        sp_get(&plan.topo_order, i, &mut tmp);
+        out.push_str(tmp.as_str());
+    }
+}
+
+pub fn plan_get_version(plan: &ResolvePlan, name: str) -> Option<SemVer> {
+    let idx = find_in_pool(&plan.names, name);
+    if idx < 0 { return None; }
+    Some(plan.versions[idx])
+}
+
+pub fn plan_get_source(plan: &ResolvePlan, name: str, out: &mut String) -> bool {
+    let idx = find_in_pool(&plan.names, name);
+    if idx < 0 { return false; }
+    sp_get(&plan.sources, idx, out);
+    true
+}
+
+pub fn verify_lock(lock_src: str, root: &Manifest, plan: &ResolvePlan) -> Result<(), i32> {
+    let mut parsed = lock_file_new();
+    parse_lock(lock_src, &mut parsed)?;
+    let mut expected = String::new();
+    generate_lock(root, plan, &mut expected);
+    if str_eq(lock_src, expected.as_str()) == 0 {
+        return Err(11);
+    }
+    Ok(())
+}

@@ -1,0 +1,197 @@
+// examples/token_bucket.sting
+// Production-style monotonic token-bucket rate limiter (multi-tenant).
+// Exercises: `copy struct TokenBucket`, `Map<str, TokenBucket>`, `Option<TokenBucket>`,
+// `Result<bool, i32>`, saturating overflow-free `i64` refill arithmetic (even at
+// `dt_ms = i64::MAX`), sub-second remainder carry-over (zero starvation), clock
+// regression rejection, tenant isolation, and a 100-iter auto-`Drop` stress loop.
+// Error codes: 1 = bad config/timestamp, 2 = clock went backwards,
+//   3 = non-positive cost, 4 = unknown tenant.
+
+copy struct TokenBucket {
+    cap: i64,
+    tokens: i64,
+    rate_per_sec: i64,
+    rem_ms_num: i64, // carried numerator in [0, 1000) from (dt_ms * rate_per_sec) % 1000
+    last_ms: i64,
+}
+
+fn err_b(r: Result<bool, i32>) -> i32 {
+    match r { Ok(_) => 0, Err(e) => e }
+}
+
+fn must_b(r: Result<bool, i32>) -> bool {
+    assert(r.is_ok());
+    r.unwrap_or(false)
+}
+
+fn i64_max() -> i64 { (922337203685477580 as i64) * (10 as i64) + (7 as i64) }
+
+impl TokenBucket {
+    fn new(cap: i64, rate_per_sec: i64, now_ms: i64) -> Result<TokenBucket, i32> {
+        if cap <= (0 as i64) || rate_per_sec < (0 as i64) || now_ms < (0 as i64) {
+            return Err(1);
+        }
+        Ok(Self {
+            cap: cap,
+            tokens: cap,
+            rate_per_sec: rate_per_sec,
+            rem_ms_num: 0 as i64,
+            last_ms: now_ms,
+        })
+    }
+
+    // Saturating refill: computes whole tokens gained without i64 overflow.
+    fn refill(&mut self, now_ms: i64) -> Result<(), i32> {
+        if now_ms < (0 as i64) { return Err(1); }
+        if now_ms < self.last_ms { return Err(2); }
+        let dt = now_ms - self.last_ms;
+        self.last_ms = now_ms;
+        if dt == (0 as i64) || self.rate_per_sec == (0 as i64) { return Ok(()); }
+        if self.tokens >= self.cap {
+            self.rem_ms_num = 0 as i64;
+            return Ok(());
+        }
+
+        let need = self.cap - self.tokens;
+        let thousand: i64 = 1000;
+        let secs = dt / thousand;
+        let sub_ms = dt % thousand;
+
+        // Whole seconds portion (saturating against need).
+        let mut gained: i64 = 0;
+        if secs > (0 as i64) {
+            if self.rate_per_sec > need / secs {
+                self.tokens = self.cap;
+                self.rem_ms_num = 0 as i64;
+                return Ok(());
+            }
+            gained = secs * self.rate_per_sec;
+            if gained >= need {
+                self.tokens = self.cap;
+                self.rem_ms_num = 0 as i64;
+                return Ok(());
+            }
+        }
+
+        // Sub-second portion + carried remainder (exact, overflow-free: sub_ms, r < 1000).
+        let rem_need = need - gained;
+        let q = self.rate_per_sec / thousand;
+        let r = self.rate_per_sec % thousand;
+        let mut sub_g1: i64 = 0;
+        if sub_ms > (0 as i64) {
+            if q > rem_need / sub_ms {
+                self.tokens = self.cap;
+                self.rem_ms_num = 0 as i64;
+                return Ok(());
+            }
+            sub_g1 = sub_ms * q;
+        }
+        let total_num = self.rem_ms_num + sub_ms * r;
+        let sub_g2 = total_num / thousand;
+        if sub_g2 >= rem_need || sub_g1 >= rem_need - sub_g2 {
+            self.tokens = self.cap;
+            self.rem_ms_num = 0 as i64;
+        } else {
+            self.tokens = self.tokens + gained + sub_g1 + sub_g2;
+            self.rem_ms_num = total_num % thousand;
+        }
+        Ok(())
+    }
+
+    fn allow(&mut self, now_ms: i64, cost: i64) -> Result<bool, i32> {
+        if cost <= (0 as i64) { return Err(3); }
+        self.refill(now_ms)?;
+        if self.tokens >= cost {
+            self.tokens = self.tokens - cost;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+struct RateLimiter {
+    tenants: Map<str, TokenBucket>,
+}
+
+impl RateLimiter {
+    fn new() -> Self {
+        Self { tenants: Map::new::<str, TokenBucket>() }
+    }
+
+    fn register(&mut self, id: str, cap: i64, rate_per_sec: i64, now_ms: i64) -> Result<(), i32> {
+        let tb = TokenBucket::new(cap, rate_per_sec, now_ms)?;
+        self.tenants.insert(id, tb);
+        Ok(())
+    }
+
+    fn check(&mut self, id: str, now_ms: i64, cost: i64) -> Result<bool, i32> {
+        let opt = self.tenants.get(id);
+        if opt.is_none() { return Err(4); }
+        let mut tb = opt.unwrap_or(TokenBucket {
+            cap: 1, tokens: 0, rate_per_sec: 0, rem_ms_num: 0, last_ms: 0,
+        });
+        let ok = tb.allow(now_ms, cost)?;
+        self.tenants.insert(id, tb);
+        Ok(ok)
+    }
+}
+
+fn main() -> i32 {
+    // Bad config checks.
+    assert(TokenBucket::new(0, 5, 0).is_err());
+    assert(TokenBucket::new(5, -1, 0).is_err());
+    assert(TokenBucket::new(5, 5, -10).is_err());
+
+    // Burst cap, exhaustion, partial refill, clock regression, bad cost.
+    let tb_r = TokenBucket::new(3, 2, 1000);
+    assert(tb_r.is_ok());
+    let mut tb = tb_r.unwrap_or(TokenBucket {
+        cap: 1, tokens: 0, rate_per_sec: 0, rem_ms_num: 0, last_ms: 0,
+    });
+    assert(must_b(tb.allow(1000, 1)));
+    assert(must_b(tb.allow(1000, 2)));
+    assert(!must_b(tb.allow(1000, 1)));
+    assert(err_b(tb.allow(999, 1)) == 2); // clock backwards
+    assert(err_b(tb.allow(1000, 0)) == 3);
+    assert(err_b(tb.allow(1000, -4)) == 3);
+    assert(!must_b(tb.allow(1400, 1))); // 0.8 tokens accumulated
+    assert(must_b(tb.allow(1500, 1)));  // +0.2 = 1.0 token (no sub-sec starvation!)
+    assert(!must_b(tb.allow(1500, 1)));
+    // Huge elapsed time saturates at cap without i64 overflow.
+    assert(must_b(tb.allow(i64_max() - (100 as i64), 3)));
+    assert(tb.tokens == (0 as i64));
+
+    // Zero-starvation test: 5 tok/s polled every 100 ms -> grants 1 every 200 ms.
+    let mut zs = TokenBucket::new(1, 5, 0).unwrap_or(TokenBucket {
+        cap: 1, tokens: 0, rate_per_sec: 0, rem_ms_num: 0, last_ms: 0,
+    });
+    assert(must_b(zs.allow(0, 1)));
+    let mut granted = 0;
+    for step in 1..11 {
+        if must_b(zs.allow((step as i64) * (100 as i64), 1)) { granted += 1; }
+    }
+    assert(granted == 5);
+
+    // Multi-tenant isolation + unknown tenant Err(4).
+    let mut rl = RateLimiter::new();
+    assert(rl.register("alice", 2, 1, 0).is_ok());
+    assert(rl.register("bob", 2, 1, 0).is_ok());
+    assert(err_b(rl.check("mallory", 0, 1)) == 4);
+    assert(must_b(rl.check("alice", 0, 2)));
+    assert(!must_b(rl.check("alice", 0, 1)));
+    assert(must_b(rl.check("bob", 0, 2)));
+    assert(must_b(rl.check("alice", 1000, 1)));
+    assert(!must_b(rl.check("bob", 500, 1)));
+
+    // 100-iter auto-Drop stress loop with huge saturating rate.
+    for i in 0..100 {
+        let mut s = RateLimiter::new();
+        assert(s.register("t1", 5, 1000000000000 as i64, 0).is_ok());
+        assert(must_b(s.check("t1", 0, 5)));
+        assert(!must_b(s.check("t1", 0, 1)));
+        assert(must_b(s.check("t1", (i as i64) + (1000 as i64), 5)));
+    }
+
+    print_str("TOKEN_BUCKET PASS\n");
+    0
+}

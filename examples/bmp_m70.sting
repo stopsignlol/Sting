@@ -1,0 +1,87 @@
+// Minimal 24-bit uncompressed BMP metadata decoder in modern Sting (M70).
+// Strict 1:1 behavioral and test-assertion match to `bmp_rs/src/main.rs`.
+
+struct BmpInfo {
+    status: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    pixel_bytes: i32,
+    pixel_offset: i32,
+}
+
+impl BmpInfo {
+    fn fail(status: i32) -> Self {
+        Self { status, width: 0, height: 0, stride: 0, pixel_bytes: 0, pixel_offset: 0 }
+    }
+}
+
+fn to_i32(v: i64, err: i32) -> Result<i32, i32> {
+    if v < 0 { return Err(6); }
+    if v > 0x7FFF_FFFF { return Err(err); }
+    Ok(v as i32)
+}
+
+fn decode_inner(b: Buf) -> Result<BmpInfo, i32> {
+    let file_len = b.len();
+    if file_len < 54 { return Err(2); }
+    if b.get(0) != 0x42 || b.get(1) != 0x4D { return Err(1); }
+    let declared = to_i32(b.u32_le(2), 3)?;
+    let pixel_offset = to_i32(b.u32_le(10), 7)?;
+    if b.u32_le(14) != 40 { return Err(4); }
+    let width = to_i32(b.u32_le(18), 4)?;
+    if width <= 0 { return Err(4); }
+    let height = to_i32(b.u32_le(22), 4)?;
+    if height <= 0 { return Err(4); }
+    if b.u16_le(26) != 1 || b.u16_le(28) != 24 || b.u32_le(30) != 0 { return Err(4); }
+    if pixel_offset < 54 || pixel_offset > file_len { return Err(7); }
+    if width > 100_000_000 || height > 100_000_000 { return Err(5); }
+
+    let unpadded = width * 3;
+    let stride = if unpadded % 4 == 0 { unpadded } else { (unpadded / 4 + 1) * 4 };
+    let total_i64 = (stride as i64) * (height as i64);
+    if total_i64 > 0x7FFF_FFFF { return Err(5); }
+    let pixel_bytes = total_i64 as i32;
+    if pixel_bytes > file_len - pixel_offset { return Err(2); }
+    if declared < 54 { return Err(3); }
+    if declared > file_len { return Err(2); }
+    if declared < pixel_bytes || pixel_offset > declared - pixel_bytes { return Err(8); }
+    Ok(BmpInfo { status: 0, width, height, stride, pixel_bytes, pixel_offset })
+}
+
+fn decode_bmp(b: Buf) -> BmpInfo {
+    match decode_inner(b) { Ok(info) => info, Err(s) => BmpInfo::fail(s) }
+}
+
+fn make_bmp(len: i32) -> Buf {
+    let b = buf_new(len);
+    for _ in 0..len { b.push(0); }
+    b
+}
+
+fn main() -> i32 {
+    let b = make_bmp(78);
+    defer { b.free(); }
+    b.set(0, 0x42); b.set(1, 0x4D);
+    b.put_u32_le(2, 78); b.put_u32_le(10, 54); b.put_u32_le(14, 40);
+    b.put_u32_le(18, 3); b.put_u32_le(22, 2);
+    b.put_u16_le(26, 1); b.put_u16_le(28, 24);
+
+    assert(decode_bmp(b) == BmpInfo { status: 0, width: 3, height: 2, stride: 12, pixel_bytes: 24, pixel_offset: 54 });
+    b.set(0, 0x58); // 'X' bad signature
+    assert(decode_bmp(b).status == 1);
+    b.set(0, 0x42);
+
+    let t77 = make_bmp(77);
+    defer { t77.free(); }
+    for i in 0..77 { t77.set(i, b.get(i)); }
+    assert(decode_bmp(t77).status == 2);
+
+    let t10 = make_bmp(10);
+    defer { t10.free(); }
+    assert(decode_bmp(t10).status == 2);
+
+    b.put_u32_le(10, 10); // bad pixel offset
+    assert(decode_bmp(b).status == 7);
+    0
+}

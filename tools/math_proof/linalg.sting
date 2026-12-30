@@ -1,0 +1,1276 @@
+//! Pure-Sting Exact Rational Linear Algebra Library (`linalg.sting`).
+//!
+//! Zero external dependencies; zero floating point; uses checked `i64`
+//! numerators and denominators (`Rat { num: i64, den: i64 }`) with cross-
+//! reduction before multiply so ill-conditioned systems (such as Hilbert
+//! matrices up to 6x6) invert and solve with ZERO rounding error and without
+//! premature `i32` overflow.
+//!
+//! Storage:
+//!   Each matrix `Mat { rows, cols, data: Buf }` stores `rows * cols` entries
+//!   in row-major order, 16 bytes per `Rat` (8-byte LE sign-magnitude `num`,
+//!   8-byte LE sign-magnitude `den`). The codec is lossless across all `i64`
+//!   values including `i64::MIN` and `i64::MAX`.
+//!
+//! Status codes:
+//!    0  ok
+//!   -1  overflow / invalid dimension / out-of-bounds index
+//!   -2  division by zero / singular matrix
+//!   -3  capacity or `Buf` handle error
+//!   -4  shape mismatch / non-square matrix
+//!
+//! Memory note:
+//!   Sting's runtime has `STING_BUF_MAX = 64` live `Buf` handles. Callers
+//!   must call `mat_free` on every owned `Mat`. Internal elimination routines
+//!   allocate at most one scratch augmented matrix and free it before return.
+//!
+//! Run the compiled `linalg` binary -- exits 0 iff every self-test passes.
+
+extern "C" fn putchar(c: i32) -> i32;
+
+// ---------------------------------------------------------------------------
+// Section 1: Checked i64 Arithmetic & Lossless 8-Byte Codec
+// ---------------------------------------------------------------------------
+
+pub fn i64_min() -> i64 {
+    return -9223372036854775807 - 1;
+}
+
+pub fn i64_max() -> i64 {
+    return 9223372036854775807;
+}
+
+pub struct I32Res {
+    status: i32,
+    val: i32,
+}
+
+pub struct I64Res {
+    status: i32,
+    val: i64,
+}
+
+fn ok_i32(v: i32) -> I32Res { return I32Res { status: 0, val: v }; }
+fn err_i32(code: i32) -> I32Res { return I32Res { status: code, val: 0 }; }
+fn ok_i64(v: i64) -> I64Res { return I64Res { status: 0, val: v }; }
+fn err_i64(code: i64) -> I64Res {
+    let mut c: i32 = -1;
+    if code == -2 { c = -2; }
+    if code == -3 { c = -3; }
+    return I64Res { status: c, val: 0 };
+}
+
+pub fn i32_to_i64(v: i32) -> i64 {
+    if v == -2147483647 - 1 {
+        return -2147483648;
+    }
+    let mut neg: i32 = 0;
+    let mut u: i32 = v;
+    if u < 0 {
+        neg = 1;
+        u = -u;
+    }
+    let mut r: i64 = 0;
+    let mut bit: i32 = 1;
+    let mut w: i64 = 1;
+    let mut k: i32 = 0;
+    while k < 31 {
+        if (u & bit) != 0 {
+            r = r + w;
+        }
+        if k < 30 {
+            bit = bit << 1;
+            w = w * 2;
+        }
+        k = k + 1;
+    }
+    if neg != 0 {
+        return -r;
+    }
+    return r;
+}
+
+pub fn ck64_neg(a: i64) -> I64Res {
+    if a == i64_min() { return err_i64(-1); }
+    return ok_i64(-a);
+}
+
+pub fn ck64_abs(a: i64) -> I64Res {
+    if a == i64_min() { return err_i64(-1); }
+    if a < 0 { return ok_i64(-a); }
+    return ok_i64(a);
+}
+
+pub fn ck64_add(a: i64, b: i64) -> I64Res {
+    if b > 0 && a > i64_max() - b { return err_i64(-1); }
+    if b < 0 && a < i64_min() - b { return err_i64(-1); }
+    return ok_i64(a + b);
+}
+
+pub fn ck64_sub(a: i64, b: i64) -> I64Res {
+    if b < 0 && a > i64_max() + b { return err_i64(-1); }
+    if b > 0 && a < i64_min() + b { return err_i64(-1); }
+    return ok_i64(a - b);
+}
+
+pub fn ck64_mul(a: i64, b: i64) -> I64Res {
+    if a == 0 || b == 0 { return ok_i64(0); }
+    if a > 0 {
+        if b > 0 {
+            if a > i64_max() / b { return err_i64(-1); }
+        } else {
+            if b < i64_min() / a { return err_i64(-1); }
+        }
+    } else {
+        if b > 0 {
+            if a < i64_min() / b { return err_i64(-1); }
+        } else {
+            if a < i64_max() / b { return err_i64(-1); }
+        }
+    }
+    return ok_i64(a * b);
+}
+
+pub fn ck64_div(a: i64, b: i64) -> I64Res {
+    if b == 0 { return err_i64(-2); }
+    if a == i64_min() && b == -1 { return err_i64(-1); }
+    return ok_i64(a / b);
+}
+
+pub fn ck64_gcd(a: i64, b: i64) -> I64Res {
+    if a == 0 && b == 0 { return ok_i64(0); }
+    if a == 0 { return ck64_abs(b); }
+    if b == 0 { return ck64_abs(a); }
+    let mut x: i64 = a;
+    if x > 0 { x = -x; }
+    let mut y: i64 = b;
+    if y > 0 { y = -y; }
+    while y != 0 {
+        let r: i64 = x % y;
+        x = y;
+        y = r;
+    }
+    if x == i64_min() { return err_i64(-1); }
+    return ok_i64(-x);
+}
+
+fn i64_byte_to_i32(x: i64) -> i32 {
+    let m: i64 = x % 256;
+    let mut r: i32 = 0;
+    if (m & 1) != 0 { r = r + 1; }
+    if (m & 2) != 0 { r = r + 2; }
+    if (m & 4) != 0 { r = r + 4; }
+    if (m & 8) != 0 { r = r + 8; }
+    if (m & 16) != 0 { r = r + 16; }
+    if (m & 32) != 0 { r = r + 32; }
+    if (m & 64) != 0 { r = r + 64; }
+    if (m & 128) != 0 { r = r + 128; }
+    return r;
+}
+
+fn byte_to_i64(b: i32) -> i64 {
+    let mut r: i64 = 0;
+    if (b & 1) != 0 { r = r + 1; }
+    if (b & 2) != 0 { r = r + 2; }
+    if (b & 4) != 0 { r = r + 4; }
+    if (b & 8) != 0 { r = r + 8; }
+    if (b & 16) != 0 { r = r + 16; }
+    if (b & 32) != 0 { r = r + 32; }
+    if (b & 64) != 0 { r = r + 64; }
+    if (b & 128) != 0 { r = r + 128; }
+    return r;
+}
+
+fn buf_set_i64(buf: Buf, off: i32, v: i64) -> i32 {
+    if v == i64_min() {
+        let mut i: i32 = 0;
+        while i < 7 {
+            if buf_set(buf, off + i, 0) != 0 { return -3; }
+            i = i + 1;
+        }
+        return buf_set(buf, off + 7, 128);
+    }
+    let mut mag: i64 = v;
+    let mut sign_bit: i32 = 0;
+    if mag < 0 {
+        mag = -mag;
+        sign_bit = 128;
+    }
+    let mut i: i32 = 0;
+    while i < 7 {
+        let byte_v: i32 = i64_byte_to_i32(mag);
+        if buf_set(buf, off + i, byte_v) != 0 { return -3; }
+        mag = mag / 256;
+        i = i + 1;
+    }
+    let top: i32 = i64_byte_to_i32(mag) + sign_bit;
+    return buf_set(buf, off + 7, top);
+}
+
+fn buf_get_i64(buf: Buf, off: i32) -> I64Res {
+    let b0: i32 = buf_get(buf, off);
+    let b1: i32 = buf_get(buf, off + 1);
+    let b2: i32 = buf_get(buf, off + 2);
+    let b3: i32 = buf_get(buf, off + 3);
+    let b4: i32 = buf_get(buf, off + 4);
+    let b5: i32 = buf_get(buf, off + 5);
+    let b6: i32 = buf_get(buf, off + 6);
+    let b7: i32 = buf_get(buf, off + 7);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 || b4 < 0 || b5 < 0 || b6 < 0 || b7 < 0 {
+        return err_i64(-3);
+    }
+    if b7 == 128 && b6 == 0 && b5 == 0 && b4 == 0 && b3 == 0 && b2 == 0 && b1 == 0 && b0 == 0 {
+        return ok_i64(i64_min());
+    }
+    let mut neg: i32 = 0;
+    let mut top: i32 = b7;
+    if top >= 128 {
+        neg = 1;
+        top = top - 128;
+    }
+    let mut mag: i64 = byte_to_i64(top);
+    mag = mag * 256 + byte_to_i64(b6);
+    mag = mag * 256 + byte_to_i64(b5);
+    mag = mag * 256 + byte_to_i64(b4);
+    mag = mag * 256 + byte_to_i64(b3);
+    mag = mag * 256 + byte_to_i64(b2);
+    mag = mag * 256 + byte_to_i64(b1);
+    mag = mag * 256 + byte_to_i64(b0);
+    if neg != 0 {
+        return ok_i64(-mag);
+    }
+    return ok_i64(mag);
+}
+
+// ---------------------------------------------------------------------------
+// Section 2: Exact Checked i64 Rational Arithmetic (`Rat`)
+// ---------------------------------------------------------------------------
+
+pub struct Rat {
+    num: i64,
+    den: i64,
+}
+
+pub struct RatRes {
+    status: i32,
+    val: Rat,
+}
+
+fn ok_rat(n: i64, d: i64) -> RatRes {
+    return RatRes { status: 0, val: Rat { num: n, den: d } };
+}
+
+fn err_rat(code: i32) -> RatRes {
+    return RatRes { status: code, val: Rat { num: 0, den: 1 } };
+}
+
+pub fn rat_from_i64(n: i64) -> Rat {
+    return Rat { num: n, den: 1 };
+}
+
+pub fn rat_from_i32(n: i32) -> Rat {
+    return Rat { num: i32_to_i64(n), den: 1 };
+}
+
+pub fn rat_new(num: i64, den: i64) -> RatRes {
+    if den == 0 { return err_rat(-2); }
+    if num == 0 { return ok_rat(0, 1); }
+    let gr: I64Res = ck64_gcd(num, den);
+    if gr.status != 0 { return err_rat(gr.status); }
+    let mut n: i64 = num / gr.val;
+    let mut d: i64 = den / gr.val;
+    if d < 0 {
+        let nr: I64Res = ck64_neg(n);
+        if nr.status != 0 { return err_rat(nr.status); }
+        let dr: I64Res = ck64_neg(d);
+        if dr.status != 0 { return err_rat(dr.status); }
+        n = nr.val;
+        d = dr.val;
+    }
+    return ok_rat(n, d);
+}
+
+pub fn rat_is_zero(a: Rat) -> i32 {
+    if a.num == 0 { return 1; }
+    return 0;
+}
+
+pub fn rat_eq(a: Rat, b: Rat) -> i32 {
+    if a.num == b.num && a.den == b.den { return 1; }
+    return 0;
+}
+
+pub fn rat_neg(a: Rat) -> RatRes {
+    if a.num == 0 { return ok_rat(0, 1); }
+    let nr: I64Res = ck64_neg(a.num);
+    if nr.status != 0 { return err_rat(nr.status); }
+    return ok_rat(nr.val, a.den);
+}
+
+pub fn rat_abs(a: Rat) -> RatRes {
+    if a.num >= 0 { return ok_rat(a.num, a.den); }
+    let nr: I64Res = ck64_neg(a.num);
+    if nr.status != 0 { return err_rat(nr.status); }
+    return ok_rat(nr.val, a.den);
+}
+
+pub fn rat_add(a: Rat, b: Rat) -> RatRes {
+    if a.num == 0 { return rat_new(b.num, b.den); }
+    if b.num == 0 { return rat_new(a.num, a.den); }
+    let gr: I64Res = ck64_gcd(a.den, b.den);
+    if gr.status != 0 { return err_rat(gr.status); }
+    let g: i64 = gr.val;
+    let d1: i64 = a.den / g;
+    let d2: i64 = b.den / g;
+    let t1: I64Res = ck64_mul(a.num, d2);
+    if t1.status != 0 { return err_rat(t1.status); }
+    let t2: I64Res = ck64_mul(b.num, d1);
+    if t2.status != 0 { return err_rat(t2.status); }
+    let nr: I64Res = ck64_add(t1.val, t2.val);
+    if nr.status != 0 { return err_rat(nr.status); }
+    if nr.val == 0 { return ok_rat(0, 1); }
+    let g2r: I64Res = ck64_gcd(nr.val, g);
+    if g2r.status != 0 { return err_rat(g2r.status); }
+    let n_final: i64 = nr.val / g2r.val;
+    let dpr: I64Res = ck64_mul(d1, g / g2r.val);
+    if dpr.status != 0 { return err_rat(dpr.status); }
+    let denr: I64Res = ck64_mul(dpr.val, d2);
+    if denr.status != 0 { return err_rat(denr.status); }
+    return rat_new(n_final, denr.val);
+}
+
+pub fn rat_sub(a: Rat, b: Rat) -> RatRes {
+    let nb: RatRes = rat_neg(b);
+    if nb.status != 0 {
+        return nb;
+    } else {
+        return rat_add(a, nb.val);
+    }
+}
+
+pub fn rat_mul(a: Rat, b: Rat) -> RatRes {
+    if a.num == 0 || b.num == 0 { return ok_rat(0, 1); }
+    let g1: I64Res = ck64_gcd(a.num, b.den);
+    if g1.status != 0 { return err_rat(g1.status); }
+    let g2: I64Res = ck64_gcd(b.num, a.den);
+    if g2.status != 0 { return err_rat(g2.status); }
+    let n1: i64 = a.num / g1.val;
+    let d2: i64 = b.den / g1.val;
+    let n2: i64 = b.num / g2.val;
+    let d1: i64 = a.den / g2.val;
+    let nr: I64Res = ck64_mul(n1, n2);
+    if nr.status != 0 { return err_rat(nr.status); }
+    let dr: I64Res = ck64_mul(d1, d2);
+    if dr.status != 0 { return err_rat(dr.status); }
+    return ok_rat(nr.val, dr.val);
+}
+
+pub fn rat_div(a: Rat, b: Rat) -> RatRes {
+    if b.num == 0 { return err_rat(-2); }
+    if a.num == 0 { return ok_rat(0, 1); }
+    let mut bn: i64 = b.den;
+    let mut bd: i64 = b.num;
+    if bd < 0 {
+        let nr: I64Res = ck64_neg(bn);
+        if nr.status != 0 { return err_rat(nr.status); }
+        let dr: I64Res = ck64_neg(bd);
+        if dr.status != 0 { return err_rat(dr.status); }
+        bn = nr.val;
+        bd = dr.val;
+    }
+    return rat_mul(a, Rat { num: bn, den: bd });
+}
+
+/// Compare non-negative rationals `an/ad` vs `bn/bd` via continued fraction expansion (overflow-free).
+fn cmp_nonneg_cf(an0: i64, ad0: i64, bn0: i64, bd0: i64) -> i32 {
+    let mut an: i64 = an0;
+    let mut ad: i64 = ad0;
+    let mut bn: i64 = bn0;
+    let mut bd: i64 = bd0;
+    let mut flip: i32 = 1;
+    while 1 == 1 {
+        let qa: i64 = an / ad;
+        let qb: i64 = bn / bd;
+        if qa < qb { return -flip; }
+        if qa > qb { return flip; }
+        let ra: i64 = an % ad;
+        let rb: i64 = bn % bd;
+        if ra == 0 && rb == 0 { return 0; }
+        if ra == 0 { return -flip; }
+        if rb == 0 { return flip; }
+        an = ad;
+        ad = ra;
+        bn = bd;
+        bd = rb;
+        flip = -flip;
+    }
+    return 0;
+}
+
+pub fn rat_cmp(a: Rat, b: Rat) -> i32 {
+    if a.num == b.num && a.den == b.den { return 0; }
+    if a.num < 0 && b.num >= 0 { return -1; }
+    if a.num >= 0 && b.num < 0 { return 1; }
+    if a.num == 0 && b.num > 0 { return -1; }
+    if a.num > 0 && b.num == 0 { return 1; }
+    // Overflow-free cross product fast path.
+    let lhs: I64Res = ck64_mul(a.num, b.den);
+    let rhs: I64Res = ck64_mul(b.num, a.den);
+    if lhs.status == 0 && rhs.status == 0 {
+        if lhs.val < rhs.val { return -1; }
+        if lhs.val > rhs.val { return 1; }
+        return 0;
+    }
+    if a.num > 0 {
+        return cmp_nonneg_cf(a.num, a.den, b.num, b.den);
+    }
+    // Both negative: handle i64::MIN numerator safely by comparing floor quotients first.
+    return -cmp_nonneg_cf(-a.num, a.den, -b.num, b.den);
+}
+
+// ---------------------------------------------------------------------------
+// Section 3: Exact Rational Matrix (`Mat`)
+// ---------------------------------------------------------------------------
+
+pub struct Mat {
+    rows: i32,
+    cols: i32,
+    data: Buf,
+}
+
+pub struct MatRes {
+    status: i32,
+    val: Mat,
+}
+
+fn mat_empty() -> Mat {
+    return Mat { rows: 0, cols: 0, data: buf_new(8) };
+}
+
+fn ok_mat(m: Mat) -> MatRes {
+    return MatRes { status: 0, val: m };
+}
+
+fn err_mat(code: i32) -> MatRes {
+    return MatRes { status: code, val: mat_empty() };
+}
+
+pub fn mat_free(m: Mat) -> i32 {
+    return buf_free(m.data);
+}
+
+fn mat_offset(m: &Mat, r: i32, c: i32) -> i32 {
+    return (r * m.cols + c) * 16;
+}
+
+pub fn mat_new(rows: i32, cols: i32) -> MatRes {
+    if rows <= 0 || cols <= 0 {
+        return err_mat(-1);
+    }
+    if rows > 64 || cols > 64 {
+        return err_mat(-1);
+    }
+    let bytes: i32 = rows * cols * 16;
+    let b: Buf = buf_new(bytes);
+    let mut i: i32 = 0;
+    while i < bytes {
+        if buf_push(b, 0) != 0 {
+            let df: i32 = buf_free(b);
+            return err_mat(-3);
+        }
+        i = i + 1;
+    }
+    // Initialize every denominator to 1.
+    let mut r: i32 = 0;
+    while r < rows {
+        let mut c: i32 = 0;
+        while c < cols {
+            let off: i32 = (r * cols + c) * 16;
+            let ds: i32 = buf_set_i64(b, off + 8, 1);
+            if ds != 0 {
+                let df: i32 = buf_free(b);
+                return err_mat(-3);
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return ok_mat(Mat { rows: rows, cols: cols, data: b });
+}
+
+pub fn mat_get(m: &Mat, r: i32, c: i32) -> RatRes {
+    if r < 0 || r >= m.rows || c < 0 || c >= m.cols {
+        return err_rat(-1);
+    }
+    let off: i32 = mat_offset(m, r, c);
+    let nr: I64Res = buf_get_i64(m.data, off);
+    if nr.status != 0 { return err_rat(nr.status); }
+    let dr: I64Res = buf_get_i64(m.data, off + 8);
+    if dr.status != 0 { return err_rat(dr.status); }
+    return ok_rat(nr.val, dr.val);
+}
+
+pub fn mat_set(m: &Mat, r: i32, c: i32, val: Rat) -> i32 {
+    if r < 0 || r >= m.rows || c < 0 || c >= m.cols {
+        return -1;
+    }
+    let norm: RatRes = rat_new(val.num, val.den);
+    if norm.status != 0 { return norm.status; }
+    let off: i32 = mat_offset(m, r, c);
+    let r1: i32 = buf_set_i64(m.data, off, norm.val.num);
+    if r1 != 0 { return r1; }
+    return buf_set_i64(m.data, off + 8, norm.val.den);
+}
+
+pub fn mat_identity(n: i32) -> MatRes {
+    let mr: MatRes = mat_new(n, n);
+    if mr.status != 0 {
+        return mr;
+    } else {
+        let mut i: i32 = 0;
+        while i < n {
+            let rc: i32 = mat_set(&mr.val, i, i, rat_from_i64(1));
+            if rc != 0 {
+                let df: i32 = buf_free(mr.val.data);
+                return err_mat(rc);
+            }
+            i = i + 1;
+        }
+        return mr;
+    }
+}
+
+pub fn mat_clone(a: &Mat) -> MatRes {
+    let mr: MatRes = mat_new(a.rows, a.cols);
+    if mr.status != 0 {
+        return mr;
+    } else {
+        let total: i32 = a.rows * a.cols * 16;
+        let mut i: i32 = 0;
+        while i < total {
+            let ds: i32 = buf_set(mr.val.data, i, buf_get(a.data, i));
+            if ds != 0 {
+                let df: i32 = buf_free(mr.val.data);
+                return err_mat(-3);
+            }
+            i = i + 1;
+        }
+        return mr;
+    }
+}
+
+pub fn mat_eq(a: &Mat, b: &Mat) -> i32 {
+    if a.rows != b.rows || a.cols != b.cols {
+        return 0;
+    }
+    let mut r: i32 = 0;
+    while r < a.rows {
+        let mut c: i32 = 0;
+        while c < a.cols {
+            let va: RatRes = mat_get(a, r, c);
+            let vb: RatRes = mat_get(b, r, c);
+            if va.status != 0 || vb.status != 0 || rat_eq(va.val, vb.val) != 1 {
+                return 0;
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return 1;
+}
+
+pub fn mat_add(a: &Mat, b: &Mat) -> MatRes {
+    if a.rows != b.rows || a.cols != b.cols {
+        return err_mat(-4);
+    }
+    let mr: MatRes = mat_new(a.rows, a.cols);
+    if mr.status != 0 {
+        return mr;
+    } else {
+        let mut r: i32 = 0;
+        while r < a.rows {
+            let mut c: i32 = 0;
+            while c < a.cols {
+                let va: RatRes = mat_get(a, r, c);
+                let vb: RatRes = mat_get(b, r, c);
+                let sr: RatRes = rat_add(va.val, vb.val);
+                if sr.status != 0 {
+                    let df: i32 = buf_free(mr.val.data);
+                    return err_mat(sr.status);
+                }
+                let ds: i32 = mat_set(&mr.val, r, c, sr.val);
+                if ds != 0 {
+                    let df: i32 = buf_free(mr.val.data);
+                    return err_mat(ds);
+                }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        return mr;
+    }
+}
+
+pub fn mat_sub(a: &Mat, b: &Mat) -> MatRes {
+    if a.rows != b.rows || a.cols != b.cols {
+        return err_mat(-4);
+    }
+    let mr: MatRes = mat_new(a.rows, a.cols);
+    if mr.status != 0 {
+        return mr;
+    } else {
+        let mut r: i32 = 0;
+        while r < a.rows {
+            let mut c: i32 = 0;
+            while c < a.cols {
+                let va: RatRes = mat_get(a, r, c);
+                let vb: RatRes = mat_get(b, r, c);
+                let sr: RatRes = rat_sub(va.val, vb.val);
+                if sr.status != 0 {
+                    let df: i32 = buf_free(mr.val.data);
+                    return err_mat(sr.status);
+                }
+                let ds: i32 = mat_set(&mr.val, r, c, sr.val);
+                if ds != 0 {
+                    let df: i32 = buf_free(mr.val.data);
+                    return err_mat(ds);
+                }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        return mr;
+    }
+}
+
+pub fn mat_mul(a: &Mat, b: &Mat) -> MatRes {
+    if a.cols != b.rows {
+        return err_mat(-4);
+    }
+    let mr: MatRes = mat_new(a.rows, b.cols);
+    if mr.status != 0 {
+        return mr;
+    } else {
+        let mut r: i32 = 0;
+        while r < a.rows {
+            let mut c: i32 = 0;
+            while c < b.cols {
+                let mut acc: Rat = rat_from_i64(0);
+                let mut k: i32 = 0;
+                while k < a.cols {
+                    let va: RatRes = mat_get(a, r, k);
+                    let vb: RatRes = mat_get(b, k, c);
+                    let pr: RatRes = rat_mul(va.val, vb.val);
+                    if pr.status != 0 {
+                        let df: i32 = buf_free(mr.val.data);
+                        return err_mat(pr.status);
+                    }
+                    let sr: RatRes = rat_add(Rat { num: acc.num, den: acc.den }, pr.val);
+                    if sr.status != 0 {
+                        let df: i32 = buf_free(mr.val.data);
+                        return err_mat(sr.status);
+                    }
+                    acc = sr.val;
+                    k = k + 1;
+                }
+                let ds: i32 = mat_set(&mr.val, r, c, acc);
+                if ds != 0 {
+                    let df: i32 = buf_free(mr.val.data);
+                    return err_mat(ds);
+                }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        return mr;
+    }
+}
+
+pub fn mat_transpose(a: &Mat) -> MatRes {
+    let mr: MatRes = mat_new(a.cols, a.rows);
+    if mr.status != 0 {
+        return mr;
+    } else {
+        let mut r: i32 = 0;
+        while r < a.rows {
+            let mut c: i32 = 0;
+            while c < a.cols {
+                let va: RatRes = mat_get(a, r, c);
+                let ds: i32 = mat_set(&mr.val, c, r, va.val);
+                if ds != 0 {
+                    let df: i32 = buf_free(mr.val.data);
+                    return err_mat(ds);
+                }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        return mr;
+    }
+}
+
+fn mat_swap_rows(m: &Mat, r1: i32, r2: i32) -> i32 {
+    if r1 == r2 { return 0; }
+    let mut c: i32 = 0;
+    while c < m.cols {
+        let a: RatRes = mat_get(m, r1, c);
+        let b: RatRes = mat_get(m, r2, c);
+        if a.status != 0 || b.status != 0 { return -3; }
+        let s1: i32 = mat_set(m, r1, c, b.val);
+        if s1 != 0 { return s1; }
+        let s2: i32 = mat_set(m, r2, c, a.val);
+        if s2 != 0 { return s2; }
+        c = c + 1;
+    }
+    return 0;
+}
+
+/// Exact determinant via Gaussian elimination with partial pivoting.
+pub fn mat_det(a: &Mat) -> RatRes {
+    if a.rows != a.cols {
+        return err_rat(-4);
+    }
+    let mr: MatRes = mat_clone(a);
+    if mr.status != 0 {
+        let df0: i32 = buf_free(mr.val.data);
+        return err_rat(mr.status);
+    }
+    let n: i32 = a.rows;
+    let mut det: Rat = rat_from_i64(1);
+    let mut col: i32 = 0;
+    while col < n {
+        // Choose pivot row with largest absolute value in column `col`.
+        let mut piv: i32 = -1;
+        let mut best: Rat = rat_from_i64(0);
+        let mut r: i32 = col;
+        while r < n {
+            let vr: RatRes = mat_get(&mr.val, r, col);
+            if vr.status != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(vr.status); }
+            let ab: RatRes = rat_abs(vr.val);
+            if ab.status != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(ab.status); }
+                    if rat_is_zero(Rat { num: ab.val.num, den: ab.val.den }) == 0 {
+                        if piv < 0 || rat_cmp(Rat { num: ab.val.num, den: ab.val.den }, Rat { num: best.num, den: best.den }) > 0 {
+                            piv = r;
+                            best = Rat { num: ab.val.num, den: ab.val.den };
+                        }
+                    }
+            r = r + 1;
+        }
+        if piv < 0 {
+            let df: i32 = buf_free(mr.val.data);
+            return ok_rat(0, 1);
+        }
+        if piv != col {
+            let sw: i32 = mat_swap_rows(&mr.val, col, piv);
+            if sw != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(sw); }
+            let nd: RatRes = rat_neg(Rat { num: det.num, den: det.den });
+            if nd.status != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(nd.status); }
+            det = Rat { num: nd.val.num, den: nd.val.den };
+        }
+        let pv: RatRes = mat_get(&mr.val, col, col);
+        if pv.status != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(pv.status); }
+        let dm: RatRes = rat_mul(Rat { num: det.num, den: det.den }, Rat { num: pv.val.num, den: pv.val.den });
+        if dm.status != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(dm.status); }
+        det = Rat { num: dm.val.num, den: dm.val.den };
+
+        let mut row: i32 = col + 1;
+        while row < n {
+            let cur: RatRes = mat_get(&mr.val, row, col);
+            if cur.status != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(cur.status); }
+            if rat_is_zero(Rat { num: cur.val.num, den: cur.val.den }) == 0 {
+                let fac: RatRes = rat_div(Rat { num: cur.val.num, den: cur.val.den }, Rat { num: pv.val.num, den: pv.val.den });
+                if fac.status != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(fac.status); }
+                let mut k: i32 = col;
+                while k < n {
+                    let top_k: RatRes = mat_get(&mr.val, col, k);
+                    let row_k: RatRes = mat_get(&mr.val, row, k);
+                    let prod: RatRes = rat_mul(Rat { num: fac.val.num, den: fac.val.den }, top_k.val);
+                    if prod.status != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(prod.status); }
+                    let diff: RatRes = rat_sub(row_k.val, Rat { num: prod.val.num, den: prod.val.den });
+                    if diff.status != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(diff.status); }
+                    let ds: i32 = mat_set(&mr.val, row, k, diff.val);
+                    if ds != 0 { let df: i32 = buf_free(mr.val.data); return err_rat(ds); }
+                    k = k + 1;
+                }
+            }
+            row = row + 1;
+        }
+        col = col + 1;
+    }
+    let df: i32 = buf_free(mr.val.data);
+    return ok_rat(det.num, det.den);
+}
+
+/// Exact linear solve `A * X = B` via Gauss-Jordan elimination on augmented `[A | B]`.
+/// Returns status -4 if `A` is non-square or `A.rows != B.rows`, -2 if `A` is singular.
+pub fn mat_solve(a: &Mat, b: &Mat) -> MatRes {
+    if a.rows != a.cols || a.rows != b.rows {
+        return err_mat(-4);
+    }
+    let n: i32 = a.rows;
+    let rhs: i32 = b.cols;
+    let total_cols: i32 = n + rhs;
+    let aug_r: MatRes = mat_new(n, total_cols);
+    if aug_r.status != 0 {
+        return aug_r;
+    } else {
+        // Copy A into left block and B into right block.
+        let mut r: i32 = 0;
+        while r < n {
+            let mut c: i32 = 0;
+            while c < n {
+                let va: RatRes = mat_get(a, r, c);
+                let ds: i32 = mat_set(&aug_r.val, r, c, va.val);
+                if ds != 0 { let df: i32 = buf_free(aug_r.val.data); return err_mat(ds); }
+                c = c + 1;
+            }
+            let mut j: i32 = 0;
+            while j < rhs {
+                let vb: RatRes = mat_get(b, r, j);
+                let ds: i32 = mat_set(&aug_r.val, r, n + j, vb.val);
+                if ds != 0 { let df: i32 = buf_free(aug_r.val.data); return err_mat(ds); }
+                j = j + 1;
+            }
+            r = r + 1;
+        }
+        // Gauss-Jordan with partial pivoting.
+        let mut col: i32 = 0;
+        while col < n {
+            let mut piv: i32 = -1;
+            let mut best: Rat = rat_from_i64(0);
+            let mut pr: i32 = col;
+            while pr < n {
+                let vr: RatRes = mat_get(&aug_r.val, pr, col);
+                let ab: RatRes = rat_abs(vr.val);
+                if ab.status != 0 { let df: i32 = buf_free(aug_r.val.data); return err_mat(ab.status); }
+                if rat_is_zero(Rat { num: ab.val.num, den: ab.val.den }) == 0 {
+                    if piv < 0 || rat_cmp(Rat { num: ab.val.num, den: ab.val.den }, Rat { num: best.num, den: best.den }) > 0 {
+                        piv = pr;
+                        best = ab.val;
+                    }
+                }
+                pr = pr + 1;
+            }
+            if piv < 0 {
+                let df: i32 = buf_free(aug_r.val.data);
+                return err_mat(-2);
+            }
+            if piv != col {
+                let sw: i32 = mat_swap_rows(&aug_r.val, col, piv);
+                if sw != 0 { let df: i32 = buf_free(aug_r.val.data); return err_mat(sw); }
+            }
+            let pv: RatRes = mat_get(&aug_r.val, col, col);
+            let mut k: i32 = col;
+            while k < total_cols {
+                let cur: RatRes = mat_get(&aug_r.val, col, k);
+                let q: RatRes = rat_div(cur.val, Rat { num: pv.val.num, den: pv.val.den });
+                if q.status != 0 { let df: i32 = buf_free(aug_r.val.data); return err_mat(q.status); }
+                let ds: i32 = mat_set(&aug_r.val, col, k, q.val);
+                if ds != 0 { let df: i32 = buf_free(aug_r.val.data); return err_mat(ds); }
+                k = k + 1;
+            }
+            let mut row: i32 = 0;
+            while row < n {
+                if row != col {
+                    let fac: RatRes = mat_get(&aug_r.val, row, col);
+                    if rat_is_zero(Rat { num: fac.val.num, den: fac.val.den }) == 0 {
+                        let mut j: i32 = col;
+                        while j < total_cols {
+                            let top_j: RatRes = mat_get(&aug_r.val, col, j);
+                            let row_j: RatRes = mat_get(&aug_r.val, row, j);
+                            let prod: RatRes = rat_mul(Rat { num: fac.val.num, den: fac.val.den }, top_j.val);
+                            if prod.status != 0 { let df: i32 = buf_free(aug_r.val.data); return err_mat(prod.status); }
+                            let diff: RatRes = rat_sub(row_j.val, prod.val);
+                            if diff.status != 0 { let df: i32 = buf_free(aug_r.val.data); return err_mat(diff.status); }
+                            let ds: i32 = mat_set(&aug_r.val, row, j, diff.val);
+                            if ds != 0 { let df: i32 = buf_free(aug_r.val.data); return err_mat(ds); }
+                            j = j + 1;
+                        }
+                    }
+                }
+                row = row + 1;
+            }
+            col = col + 1;
+        }
+        // Extract solution block X.
+        let out_r: MatRes = mat_new(n, rhs);
+        if out_r.status != 0 {
+            let df: i32 = buf_free(aug_r.val.data);
+            return out_r;
+        } else {
+            let mut i: i32 = 0;
+            while i < n {
+                let mut j: i32 = 0;
+                while j < rhs {
+                    let vx: RatRes = mat_get(&aug_r.val, i, n + j);
+                    let ds: i32 = mat_set(&out_r.val, i, j, vx.val);
+                    if ds != 0 {
+                        let df1: i32 = buf_free(aug_r.val.data);
+                        let df2: i32 = buf_free(out_r.val.data);
+                        return err_mat(ds);
+                    }
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            let df: i32 = buf_free(aug_r.val.data);
+            return out_r;
+        }
+    }
+}
+
+/// Exact inverse via Gauss-Jordan elimination (`mat_solve(A, I)`).
+pub fn mat_inv(a: &Mat) -> MatRes {
+    if a.rows != a.cols {
+        return err_mat(-4);
+    }
+    let id_r: MatRes = mat_identity(a.rows);
+    if id_r.status != 0 {
+        return id_r;
+    } else {
+        let inv_r: MatRes = mat_solve(a, &id_r.val);
+        let df: i32 = buf_free(id_r.val.data);
+        return inv_r;
+    }
+}
+
+/// Exact matrix rank via Gaussian elimination over `Q`.
+pub fn mat_rank(a: &Mat) -> I32Res {
+    let mr: MatRes = mat_clone(a);
+    if mr.status != 0 {
+        let df0: i32 = buf_free(mr.val.data);
+        return err_i32(mr.status);
+    }
+    let mut rank: i32 = 0;
+    let mut col: i32 = 0;
+    while col < a.cols && rank < a.rows {
+        let mut piv: i32 = -1;
+        let mut r: i32 = rank;
+        while r < a.rows {
+            let vr: RatRes = mat_get(&mr.val, r, col);
+            if vr.status != 0 { let df: i32 = buf_free(mr.val.data); return err_i32(vr.status); }
+            if rat_is_zero(vr.val) == 0 {
+                piv = r;
+                break;
+            }
+            r = r + 1;
+        }
+        if piv >= 0 {
+            if piv != rank {
+                let sw: i32 = mat_swap_rows(&mr.val, rank, piv);
+                if sw != 0 { let df: i32 = buf_free(mr.val.data); return err_i32(sw); }
+            }
+            let pv: RatRes = mat_get(&mr.val, rank, col);
+            let mut row: i32 = rank + 1;
+            while row < a.rows {
+                let cur: RatRes = mat_get(&mr.val, row, col);
+                if rat_is_zero(Rat { num: cur.val.num, den: cur.val.den }) == 0 {
+                    let fac: RatRes = rat_div(cur.val, Rat { num: pv.val.num, den: pv.val.den });
+                    if fac.status != 0 { let df: i32 = buf_free(mr.val.data); return err_i32(fac.status); }
+                    let mut k: i32 = col;
+                    while k < a.cols {
+                        let top_k: RatRes = mat_get(&mr.val, rank, k);
+                        let row_k: RatRes = mat_get(&mr.val, row, k);
+                        let prod: RatRes = rat_mul(Rat { num: fac.val.num, den: fac.val.den }, top_k.val);
+                        if prod.status != 0 { let df: i32 = buf_free(mr.val.data); return err_i32(prod.status); }
+                        let diff: RatRes = rat_sub(row_k.val, prod.val);
+                        if diff.status != 0 { let df: i32 = buf_free(mr.val.data); return err_i32(diff.status); }
+                        let ds: i32 = mat_set(&mr.val, row, k, diff.val);
+                        if ds != 0 { let df: i32 = buf_free(mr.val.data); return err_i32(ds); }
+                        k = k + 1;
+                    }
+                }
+                row = row + 1;
+            }
+            rank = rank + 1;
+        }
+        col = col + 1;
+    }
+    let df: i32 = buf_free(mr.val.data);
+    return ok_i32(rank);
+}
+
+// ---------------------------------------------------------------------------
+// Section 4: Self-Test Suite
+// ---------------------------------------------------------------------------
+
+fn check_eq(code: i32, got: i32, want: i32) -> i32 {
+    if got != want { return code; }
+    return 0;
+}
+
+fn make_hilbert(n: i32) -> MatRes {
+    let mr: MatRes = mat_new(n, n);
+    if mr.status != 0 {
+        return mr;
+    } else {
+        let mut r: i32 = 0;
+        while r < n {
+            let mut c: i32 = 0;
+            while c < n {
+                let denom: i64 = i32_to_i64(r + c + 1);
+                let ds: i32 = mat_set(&mr.val, r, c, Rat { num: 1, den: denom });
+                if ds != 0 { let df: i32 = buf_free(mr.val.data); return err_mat(ds); }
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        return mr;
+    }
+}
+
+fn test_hilbert_exact() -> i32 {
+    let mut rc: i32 = 0;
+
+    // Verify H_n * H_n^-1 == I and H_n^-1 * H_n == I for n = 1..6 (exact!)
+    let mut n: i32 = 1;
+    while n <= 6 {
+        let hr: MatRes = make_hilbert(n);
+        let ir: MatRes = mat_identity(n);
+        let invr: MatRes = mat_inv(&hr.val);
+        let rk: I32Res = mat_rank(&hr.val);
+        let det: RatRes = mat_det(&hr.val);
+        if hr.status != 0 || invr.status != 0 || rk.status != 0 || rk.val != n || det.status != 0 {
+            let d1: i32 = buf_free(hr.val.data);
+            let d2: i32 = buf_free(ir.val.data);
+            let d3: i32 = buf_free(invr.val.data);
+            return 100 + n;
+        } else {
+            let p1: MatRes = mat_mul(&hr.val, &invr.val);
+            let p2: MatRes = mat_mul(&invr.val, &hr.val);
+            if p1.status != 0 || p2.status != 0 || mat_eq(&p1.val, &ir.val) != 1 || mat_eq(&p2.val, &ir.val) != 1 {
+                rc = 110 + n;
+            }
+            // Check exact determinants against Python fractions.Fraction.
+            if n == 2 && rat_eq(Rat { num: det.val.num, den: det.val.den }, Rat { num: 1, den: 12 }) != 1 { rc = 122; }
+            if n == 3 && rat_eq(Rat { num: det.val.num, den: det.val.den }, Rat { num: 1, den: 2160 }) != 1 { rc = 123; }
+            if n == 4 && rat_eq(Rat { num: det.val.num, den: det.val.den }, Rat { num: 1, den: 6048000 }) != 1 { rc = 124; }
+            if n == 5 && rat_eq(Rat { num: det.val.num, den: det.val.den }, Rat { num: 1, den: 266716800000 }) != 1 { rc = 125; }
+            if n == 6 && rat_eq(Rat { num: det.val.num, den: det.val.den }, Rat { num: 1, den: 186313420339200000 }) != 1 { rc = 126; }
+
+            // Check known exact H_4^-1 entries against Python.
+            if n == 4 && rc == 0 {
+                if rat_eq(mat_get(&invr.val, 0, 0).val, rat_from_i64(16)) != 1 { rc = 131; }
+                if rat_eq(mat_get(&invr.val, 0, 1).val, rat_from_i64(-120)) != 1 { rc = 132; }
+                if rat_eq(mat_get(&invr.val, 0, 2).val, rat_from_i64(240)) != 1 { rc = 133; }
+                if rat_eq(mat_get(&invr.val, 0, 3).val, rat_from_i64(-140)) != 1 { rc = 134; }
+                if rat_eq(mat_get(&invr.val, 1, 1).val, rat_from_i64(1200)) != 1 { rc = 135; }
+                if rat_eq(mat_get(&invr.val, 2, 2).val, rat_from_i64(6480)) != 1 { rc = 136; }
+                if rat_eq(mat_get(&invr.val, 3, 3).val, rat_from_i64(2800)) != 1 { rc = 137; }
+                // Symmetry check: H_4^-1 == (H_4^-1)^T
+                let tr: MatRes = mat_transpose(&invr.val);
+                if mat_eq(&tr.val, &invr.val) != 1 { rc = 138; }
+                let dtr: i32 = buf_free(tr.val.data);
+            }
+
+            // Check known exact H_5^-1 diagonal against Python.
+            if n == 5 && rc == 0 {
+                if rat_eq(mat_get(&invr.val, 0, 0).val, rat_from_i64(25)) != 1 { rc = 141; }
+                if rat_eq(mat_get(&invr.val, 1, 1).val, rat_from_i64(4800)) != 1 { rc = 142; }
+                if rat_eq(mat_get(&invr.val, 2, 2).val, rat_from_i64(79380)) != 1 { rc = 143; }
+                if rat_eq(mat_get(&invr.val, 3, 3).val, rat_from_i64(179200)) != 1 { rc = 144; }
+                if rat_eq(mat_get(&invr.val, 4, 4).val, rat_from_i64(44100)) != 1 { rc = 145; }
+            }
+
+            let d1: i32 = buf_free(hr.val.data);
+            let d2: i32 = buf_free(ir.val.data);
+            let d3: i32 = buf_free(invr.val.data);
+            let d4: i32 = buf_free(p1.val.data);
+            let d5: i32 = buf_free(p2.val.data);
+            if rc != 0 { return rc; }
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+fn test_errors_and_algebra() -> i32 {
+    let mut rc: i32 = 0;
+
+    // Singular 3x3 matrix: rows = [1,2,3], [4,5,6], [7,8,9] (rank 2, det 0)
+    let sr: MatRes = mat_new(3, 3);
+    let mut r: i32 = 0;
+    let mut v: i64 = 1;
+    while r < 3 {
+        let mut c: i32 = 0;
+        while c < 3 {
+            let d: i32 = mat_set(&sr.val, r, c, rat_from_i64(v));
+            v = v + 1;
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    let rhs3: MatRes = mat_new(3, 1);
+    let ds0: i32 = mat_set(&rhs3.val, 0, 0, rat_from_i64(1));
+    let sdet: RatRes = mat_det(&sr.val);
+    let sinv: MatRes = mat_inv(&sr.val);
+    let ssol: MatRes = mat_solve(&sr.val, &rhs3.val);
+    let srk: I32Res = mat_rank(&sr.val);
+    rc = check_eq(201, sdet.status, 0);
+    if rc == 0 { rc = check_eq(202, rat_is_zero(sdet.val), 1); }
+    if rc == 0 { rc = check_eq(203, sinv.status, -2); }
+    if rc == 0 { rc = check_eq(204, ssol.status, -2); }
+    if rc == 0 { rc = check_eq(205, srk.val, 2); }
+    let d1: i32 = mat_free(sr.val);
+    let d2: i32 = mat_free(rhs3.val);
+    let d3: i32 = mat_free(sinv.val);
+    let d4: i32 = mat_free(ssol.val);
+    if rc != 0 { return rc; }
+
+    // Non-square rejection & shape mismatch
+    let rect: MatRes = mat_new(2, 3);
+    let d_r1: i32 = mat_set(&rect.val, 0, 0, rat_from_i64(1));
+    let d_r2: i32 = mat_set(&rect.val, 1, 2, rat_from_i64(5));
+    let rdet: RatRes = mat_det(&rect.val);
+    let rinv: MatRes = mat_inv(&rect.val);
+    let rrk: I32Res = mat_rank(&rect.val);
+    let sq2: MatRes = mat_identity(2);
+    let bad_add: MatRes = mat_add(&rect.val, &sq2.val);
+    let bad_sub: MatRes = mat_sub(&rect.val, &sq2.val);
+    let bad_mul: MatRes = mat_mul(&rect.val, &sq2.val);
+    let bad_sol: MatRes = mat_solve(&rect.val, &sq2.val);
+    rc = check_eq(210, rdet.status, -4);
+    if rc == 0 { rc = check_eq(211, rinv.status, -4); }
+    if rc == 0 { rc = check_eq(212, rrk.val, 2); }
+    if rc == 0 { rc = check_eq(213, bad_add.status, -4); }
+    if rc == 0 { rc = check_eq(214, bad_sub.status, -4); }
+    if rc == 0 { rc = check_eq(215, bad_mul.status, -4); }
+    if rc == 0 { rc = check_eq(216, bad_sol.status, -4); }
+    let d5: i32 = mat_free(rect.val);
+    let d6: i32 = mat_free(sq2.val);
+    let d7: i32 = mat_free(rinv.val);
+    let d8: i32 = mat_free(bad_add.val);
+    let d9: i32 = mat_free(bad_sub.val);
+    let d10: i32 = mat_free(bad_mul.val);
+    let d11: i32 = mat_free(bad_sol.val);
+    if rc != 0 { return rc; }
+
+    // Associativity, distributivity, transpose, and Ax = b verification
+    let a: MatRes = mat_new(3, 3);
+    let b: MatRes = mat_new(3, 3);
+    let c: MatRes = mat_new(3, 3);
+    let da0: i32 = mat_set(&a.val, 0, 0, Rat { num: 2, den: 3 });
+    let da1: i32 = mat_set(&a.val, 0, 1, Rat { num: -1, den: 5 });
+    let da2: i32 = mat_set(&a.val, 0, 2, Rat { num: 4, den: 1 });
+    let da3: i32 = mat_set(&a.val, 1, 0, Rat { num: 1, den: 2 });
+    let da4: i32 = mat_set(&a.val, 1, 1, Rat { num: 3, den: 7 });
+    let da5: i32 = mat_set(&a.val, 1, 2, Rat { num: -2, den: 1 });
+    let da6: i32 = mat_set(&a.val, 2, 0, Rat { num: -5, den: 4 });
+    let da7: i32 = mat_set(&a.val, 2, 1, Rat { num: 1, den: 1 });
+    let da8: i32 = mat_set(&a.val, 2, 2, Rat { num: 3, den: 2 });
+
+    let db0: i32 = mat_set(&b.val, 0, 0, Rat { num: 1, den: 2 });
+    let db1: i32 = mat_set(&b.val, 0, 1, Rat { num: 2, den: 1 });
+    let db2: i32 = mat_set(&b.val, 1, 1, Rat { num: -3, den: 4 });
+    let db3: i32 = mat_set(&b.val, 1, 2, Rat { num: 5, den: 6 });
+    let db4: i32 = mat_set(&b.val, 2, 0, Rat { num: 7, den: 3 });
+    let db5: i32 = mat_set(&b.val, 2, 2, Rat { num: -1, den: 1 });
+
+    let dc0: i32 = mat_set(&c.val, 0, 0, Rat { num: -1, den: 3 });
+    let dc1: i32 = mat_set(&c.val, 0, 2, Rat { num: 2, den: 5 });
+    let dc2: i32 = mat_set(&c.val, 1, 0, Rat { num: 4, den: 1 });
+    let dc3: i32 = mat_set(&c.val, 1, 1, Rat { num: 1, den: 2 });
+    let dc4: i32 = mat_set(&c.val, 2, 1, Rat { num: -3, den: 2 });
+    let dc5: i32 = mat_set(&c.val, 2, 2, Rat { num: 1, den: 7 });
+
+    // (A*B)*C == A*(B*C)
+    let ab: MatRes = mat_mul(&a.val, &b.val);
+    let bc: MatRes = mat_mul(&b.val, &c.val);
+    let ab_c: MatRes = mat_mul(&ab.val, &c.val);
+    let a_bc: MatRes = mat_mul(&a.val, &bc.val);
+    rc = check_eq(220, mat_eq(&ab_c.val, &a_bc.val), 1);
+
+    // A*(B+C) == A*B + A*C
+    let bpc: MatRes = mat_add(&b.val, &c.val);
+    let lhs_d: MatRes = mat_mul(&a.val, &bpc.val);
+    let ac: MatRes = mat_mul(&a.val, &c.val);
+    let rhs_d: MatRes = mat_add(&ab.val, &ac.val);
+    if rc == 0 { rc = check_eq(221, mat_eq(&lhs_d.val, &rhs_d.val), 1); }
+
+    // (A*B)^T == B^T * A^T
+    let ab_t: MatRes = mat_transpose(&ab.val);
+    let at: MatRes = mat_transpose(&a.val);
+    let bt: MatRes = mat_transpose(&b.val);
+    let bt_at: MatRes = mat_mul(&bt.val, &at.val);
+    if rc == 0 { rc = check_eq(222, mat_eq(&ab_t.val, &bt_at.val), 1); }
+
+    // Exact solve A*x = rhs => A*x == rhs
+    let rhs: MatRes = mat_new(3, 1);
+    let dr0: i32 = mat_set(&rhs.val, 0, 0, Rat { num: 1, den: 3 });
+    let dr1: i32 = mat_set(&rhs.val, 1, 0, Rat { num: -2, den: 5 });
+    let dr2: i32 = mat_set(&rhs.val, 2, 0, Rat { num: 7, den: 11 });
+    let x: MatRes = mat_solve(&a.val, &rhs.val);
+    if rc == 0 { rc = check_eq(223, x.status, 0); }
+    let ax: MatRes = mat_mul(&a.val, &x.val);
+    if rc == 0 { rc = check_eq(224, mat_eq(&ax.val, &rhs.val), 1); }
+
+    // Free everything
+    let df0: i32 = mat_free(a.val); let df1: i32 = mat_free(b.val); let df2: i32 = mat_free(c.val);
+    let df3: i32 = mat_free(ab.val); let df4: i32 = mat_free(bc.val); let df5: i32 = mat_free(ab_c.val);
+    let df6: i32 = mat_free(a_bc.val); let df7: i32 = mat_free(bpc.val); let df8: i32 = mat_free(lhs_d.val);
+    let df9: i32 = mat_free(ac.val); let df10: i32 = mat_free(rhs_d.val); let df11: i32 = mat_free(ab_t.val);
+    let df12: i32 = mat_free(at.val); let df13: i32 = mat_free(bt.val); let df14: i32 = mat_free(bt_at.val);
+    let df15: i32 = mat_free(rhs.val); let df16: i32 = mat_free(x.val); let df17: i32 = mat_free(ax.val);
+    return rc;
+}
+
+fn test_i64_codec_and_overflow() -> i32 {
+    let b: Buf = buf_new(32);
+    let mut i: i32 = 0;
+    while i < 32 {
+        let d: i32 = buf_push(b, 0);
+        i = i + 1;
+    }
+    let d1: i32 = buf_set_i64(b, 0, i64_min());
+    let d2: i32 = buf_set_i64(b, 8, i64_max());
+    let d3: i32 = buf_set_i64(b, 16, -1234567890123456789);
+    let d4: i32 = buf_set_i64(b, 24, 0);
+    let g1: I64Res = buf_get_i64(b, 0);
+    let g2: I64Res = buf_get_i64(b, 8);
+    let g3: I64Res = buf_get_i64(b, 16);
+    let g4: I64Res = buf_get_i64(b, 24);
+    let df: i32 = buf_free(b);
+    if g1.status != 0 || g1.val != i64_min() { return 301; }
+    if g2.status != 0 || g2.val != i64_max() { return 302; }
+    if g3.status != 0 || g3.val != -1234567890123456789 { return 303; }
+    if g4.status != 0 || g4.val != 0 { return 304; }
+    // Checked overflow guards
+    if ck64_mul(i64_max(), 2).status != -1 { return 305; }
+    if ck64_add(i64_max(), 1).status != -1 { return 306; }
+    if ck64_sub(i64_min(), 1).status != -1 { return 307; }
+    if ck64_neg(i64_min()).status != -1 { return 308; }
+    if ck64_div(1, 0).status != -2 { return 309; }
+    if rat_new(1, 0).status != -2 { return 310; }
+    return 0;
+}
+
+fn test_buf_leak_100_cycles() -> i32 {
+    let mut i: i32 = 0;
+    while i < 100 {
+        let h: MatRes = make_hilbert(4);
+        let inv: MatRes = mat_inv(&h.val);
+        let prod: MatRes = mat_mul(&h.val, &inv.val);
+        let id: MatRes = mat_identity(4);
+        let ok: i32 = mat_eq(&prod.val, &id.val);
+        let d1: i32 = buf_free(h.val.data);
+        let d2: i32 = buf_free(inv.val.data);
+        let d3: i32 = buf_free(prod.val.data);
+        let d4: i32 = buf_free(id.val.data);
+        if ok != 1 { return 400 + i; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn main() -> i32 {
+    let mut rc: i32 = test_i64_codec_and_overflow();
+    if rc != 0 { return rc; }
+    rc = test_hilbert_exact();
+    if rc != 0 { return rc; }
+    rc = test_errors_and_algebra();
+    if rc != 0 { return rc; }
+    rc = test_buf_leak_100_cycles();
+    if rc != 0 { return rc; }
+    let d: i32 = println("linalg: PASS (rat64_codec, hilbert_1_to_6, singular, nonsquare, algebra, solve, leak_100)");
+    return 0;
+}

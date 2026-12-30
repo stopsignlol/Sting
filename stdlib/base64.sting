@@ -1,0 +1,270 @@
+// stdlib/base64.sting
+// Pure-Sting RFC 4648 Standard Base64 and strict lowercase hexadecimal codec.
+// Zero dependencies. Binary-safe via `Buf`; text output via `&mut String`.
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_INVALID_CHAR    (byte outside the valid alphabet)
+//   2 = ERR_INVALID_LEN     (Base64 len % 4 != 0, hex len % 2 != 0, or len overflow)
+//   3 = ERR_INVALID_PADDING (misplaced '=', too many '=', or non-'=' after '=')
+//   4 = ERR_NON_CANONICAL   (non-zero unused padding bits per RFC 4648 section 3.5)
+//   5 = ERR_BUF_FAILED      (invalid/stale Buf handle, negative read, or capacity exceeded)
+
+pub fn err_invalid_char() -> i32 { 1 }
+pub fn err_invalid_len() -> i32 { 2 }
+pub fn err_invalid_padding() -> i32 { 3 }
+pub fn err_non_canonical() -> i32 { 4 }
+pub fn err_buf_failed() -> i32 { 5 }
+
+fn b64_enc_char(v: i32) -> i32 {
+    if v < 26 { return 65 + v; }       // 'A'..'Z'
+    if v < 52 { return 97 + (v - 26); } // 'a'..'z'
+    if v < 62 { return 48 + (v - 52); } // '0'..'9'
+    if v == 62 { return 43; }           // '+'
+    47                                  // '/'
+}
+
+// Returns 0..=63 for valid RFC 4648 standard Base64 data chars, -1 otherwise.
+fn b64_dec_val(b: i32) -> i32 {
+    if b >= 65 && b <= 90 { return b - 65; }       // 'A'..'Z'
+    if b >= 97 && b <= 122 { return 26 + (b - 97); } // 'a'..'z'
+    if b >= 48 && b <= 57 { return 52 + (b - 48); } // '0'..'9'
+    if b == 43 { return 62; }                       // '+'
+    if b == 47 { return 63; }                       // '/'
+    -1
+}
+
+fn hex_enc_char(n: i32) -> i32 {
+    if n < 10 { return 48 + n; } // '0'..'9'
+    97 + (n - 10)                // 'a'..'f'
+}
+
+// Strict lowercase hex only: '0'..'9' or 'a'..'f'. Returns -1 otherwise.
+fn hex_dec_lower(b: i32) -> i32 {
+    if b >= 48 && b <= 57 { return b - 48; }       // '0'..'9'
+    if b >= 97 && b <= 102 { return 10 + (b - 97); } // 'a'..'f'
+    -1
+}
+
+// Returns exact Base64 encoded length for `input_len`, or -1 on negative/overflow.
+pub fn b64_encoded_len(input_len: i32) -> i32 {
+    if input_len < 0 { return -1; }
+    let groups = input_len / 3;
+    let rem = input_len % 3;
+    let total_groups = if rem == 0 { groups } else { groups + 1 };
+    if total_groups > 0x7FFF_FFFF / 4 { return -1; }
+    total_groups * 4
+}
+
+// Encodes bytes in `src` (binary-safe, 0x00..=0xFF) as RFC 4648 standard Base64,
+// appending to `out`.
+pub fn b64_encode(src: Buf, out: &mut String) -> Result<(), i32> {
+    let n = src.len();
+    if n < 0 { return Err(5); }
+    let mut i = 0;
+    while i + 2 < n {
+        let b0 = src.get(i);
+        let b1 = src.get(i + 1);
+        let b2 = src.get(i + 2);
+        if b0 < 0 || b1 < 0 || b2 < 0 { return Err(5); }
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_byte(b64_enc_char((triple >> 18) & 63));
+        out.push_byte(b64_enc_char((triple >> 12) & 63));
+        out.push_byte(b64_enc_char((triple >> 6) & 63));
+        out.push_byte(b64_enc_char(triple & 63));
+        i += 3;
+    }
+    let rem = n - i;
+    if rem == 1 {
+        let b0 = src.get(i);
+        if b0 < 0 { return Err(5); }
+        out.push_byte(b64_enc_char((b0 >> 2) & 63));
+        out.push_byte(b64_enc_char((b0 & 3) << 4));
+        out.push_byte(61); // '='
+        out.push_byte(61); // '='
+    } else if rem == 2 {
+        let b0 = src.get(i);
+        let b1 = src.get(i + 1);
+        if b0 < 0 || b1 < 0 { return Err(5); }
+        out.push_byte(b64_enc_char((b0 >> 2) & 63));
+        out.push_byte(b64_enc_char(((b0 & 3) << 4) | ((b1 >> 4) & 15)));
+        out.push_byte(b64_enc_char((b1 & 15) << 2));
+        out.push_byte(61); // '='
+    }
+    Ok(())
+}
+
+// Convenience wrapper encoding a NUL-terminated `str` as standard Base64.
+pub fn b64_encode_str(src: str, out: &mut String) -> Result<(), i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(5); }
+    let mut i = 0;
+    while i + 2 < n {
+        let b0 = str_byte(src, i);
+        let b1 = str_byte(src, i + 1);
+        let b2 = str_byte(src, i + 2);
+        if b0 < 0 || b1 < 0 || b2 < 0 { return Err(5); }
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_byte(b64_enc_char((triple >> 18) & 63));
+        out.push_byte(b64_enc_char((triple >> 12) & 63));
+        out.push_byte(b64_enc_char((triple >> 6) & 63));
+        out.push_byte(b64_enc_char(triple & 63));
+        i += 3;
+    }
+    let rem = n - i;
+    if rem == 1 {
+        let b0 = str_byte(src, i);
+        if b0 < 0 { return Err(5); }
+        out.push_byte(b64_enc_char((b0 >> 2) & 63));
+        out.push_byte(b64_enc_char((b0 & 3) << 4));
+        out.push_byte(61);
+        out.push_byte(61);
+    } else if rem == 2 {
+        let b0 = str_byte(src, i);
+        let b1 = str_byte(src, i + 1);
+        if b0 < 0 || b1 < 0 { return Err(5); }
+        out.push_byte(b64_enc_char((b0 >> 2) & 63));
+        out.push_byte(b64_enc_char(((b0 & 3) << 4) | ((b1 >> 4) & 15)));
+        out.push_byte(b64_enc_char((b1 & 15) << 2));
+        out.push_byte(61);
+    }
+    Ok(())
+}
+
+// Validates RFC 4648 standard Base64 strictly and returns decoded byte count.
+pub fn b64_decoded_len(src: str) -> Result<i32, i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(2); }
+    if n == 0 { return Ok(0); }
+    if n % 4 != 0 { return Err(2); }
+
+    let mut i = 0;
+    while i < n {
+        let c0 = str_byte(src, i);
+        let c1 = str_byte(src, i + 1);
+        let c2 = str_byte(src, i + 2);
+        let c3 = str_byte(src, i + 3);
+        let is_last = i + 4 == n;
+
+        // First two characters of any quantum can never be '='.
+        if c0 == 61 || c1 == 61 { return Err(3); }
+        let v0 = b64_dec_val(c0);
+        let v1 = b64_dec_val(c1);
+        if v0 < 0 || v1 < 0 { return Err(1); }
+
+        if c2 == 61 {
+            if !is_last { return Err(3); }
+            if c3 != 61 { return Err(3); }
+            // 'xx==' encodes 1 byte; low 4 bits of v1 must be zero.
+            if (v1 & 15) != 0 { return Err(4); }
+        } else {
+            let v2 = b64_dec_val(c2);
+            if v2 < 0 { return Err(1); }
+            if c3 == 61 {
+                if !is_last { return Err(3); }
+                // 'xxx=' encodes 2 bytes; low 2 bits of v2 must be zero.
+                if (v2 & 3) != 0 { return Err(4); }
+            } else {
+                let v3 = b64_dec_val(c3);
+                if v3 < 0 { return Err(1); }
+            }
+        }
+        i += 4;
+    }
+
+    let mut pad = 0;
+    if str_byte(src, n - 1) == 61 { pad += 1; }
+    if str_byte(src, n - 2) == 61 { pad += 1; }
+    Ok((n / 4) * 3 - pad)
+}
+
+// Strict RFC 4648 standard Base64 decode into `out`.
+// Validates the entire input before writing any byte to `out` (atomic on error).
+// Returns the number of bytes appended to `out`.
+pub fn b64_decode(src: str, out: Buf) -> Result<i32, i32> {
+    let decoded_len = b64_decoded_len(src)?;
+    if out.len() < 0 { return Err(5); }
+    let n = str_len(src);
+    let mut i = 0;
+    while i < n {
+        let c0 = str_byte(src, i);
+        let c1 = str_byte(src, i + 1);
+        let c2 = str_byte(src, i + 2);
+        let c3 = str_byte(src, i + 3);
+        let v0 = b64_dec_val(c0);
+        let v1 = b64_dec_val(c1);
+
+        if out.push(((v0 << 2) | (v1 >> 4)) & 255) < 0 { return Err(5); }
+        if c2 != 61 {
+            let v2 = b64_dec_val(c2);
+            if out.push((((v1 & 15) << 4) | (v2 >> 2)) & 255) < 0 { return Err(5); }
+            if c3 != 61 {
+                let v3 = b64_dec_val(c3);
+                if out.push((((v2 & 3) << 6) | v3) & 255) < 0 { return Err(5); }
+            }
+        }
+        i += 4;
+    }
+    Ok(decoded_len)
+}
+
+// Returns exact lowercase hex encoded length for `input_len`, or -1 on negative/overflow.
+pub fn hex_encoded_len(input_len: i32) -> i32 {
+    if input_len < 0 { return -1; }
+    if input_len > 0x7FFF_FFFF / 2 { return -1; }
+    input_len * 2
+}
+
+// Encodes bytes in `src` (binary-safe) as lowercase hex, appending to `out`.
+pub fn hex_encode(src: Buf, out: &mut String) -> Result<(), i32> {
+    let n = src.len();
+    if n < 0 { return Err(5); }
+    for i in 0..n {
+        let b = src.get(i);
+        if b < 0 { return Err(5); }
+        out.push_byte(hex_enc_char((b >> 4) & 15));
+        out.push_byte(hex_enc_char(b & 15));
+    }
+    Ok(())
+}
+
+// Convenience wrapper encoding a NUL-terminated `str` as lowercase hex.
+pub fn hex_encode_str(src: str, out: &mut String) -> Result<(), i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(5); }
+    for i in 0..n {
+        let b = str_byte(src, i);
+        if b < 0 { return Err(5); }
+        out.push_byte(hex_enc_char((b >> 4) & 15));
+        out.push_byte(hex_enc_char(b & 15));
+    }
+    Ok(())
+}
+
+// Validates strict lowercase hex and returns decoded byte count.
+pub fn hex_decoded_len(src: str) -> Result<i32, i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(2); }
+    if n % 2 != 0 { return Err(2); }
+    for i in 0..n {
+        if hex_dec_lower(str_byte(src, i)) < 0 { return Err(1); }
+    }
+    Ok(n / 2)
+}
+
+// Strict lowercase hex decode into `out`.
+// Rejects odd lengths, whitespace, prefixes like "0x", and uppercase 'A'..'F'.
+// Validates the entire input before writing any byte to `out` (atomic on error).
+// Returns the number of bytes appended to `out`.
+pub fn hex_decode(src: str, out: Buf) -> Result<i32, i32> {
+    let decoded_len = hex_decoded_len(src)?;
+    if out.len() < 0 { return Err(5); }
+    let n = str_len(src);
+    let mut i = 0;
+    while i < n {
+        let hi = hex_dec_lower(str_byte(src, i));
+        let lo = hex_dec_lower(str_byte(src, i + 1));
+        if out.push((hi << 4) | lo) < 0 { return Err(5); }
+        i += 2;
+    }
+    Ok(decoded_len)
+}

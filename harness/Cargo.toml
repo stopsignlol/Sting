@@ -1,0 +1,10 @@
+[package]
+name = "phase0-harness"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Phase 0 native baseline harness"
+
+[[bin]]
+name = "phase0"
+path = "src/main.rs"

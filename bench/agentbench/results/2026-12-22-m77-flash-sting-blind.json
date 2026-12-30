@@ -1,0 +1,29 @@
+{
+  "run_id": "2026-12-22-m77-flash-sting-blind",
+  "milestone": "M77",
+  "model": "flash",
+  "language": "Sting",
+  "mode": "strict_blind_single_shot",
+  "contamination_audit": {
+    "status": "CLEAN",
+    "repo_files_read": 0,
+    "compiler_invocations": 0,
+    "prompt_file": "scratch/agentbench_m77_sting_prompts.md (verifiers stripped)",
+    "tool_calls": 11,
+    "retries": 0
+  },
+  "note": "Between the pre-M71 6/9 baseline and this M77 9/9 run, Sting shipped M71-M77 (match block/return arms, assert file:line:col, copy struct, for-in, Map<K,V>, get_or, Vec::contains, recursive struct Drop), and suite_v2.py received the backend_kv_quota (-2 before -6) clarification and multifile_ledger verifier fix.",
+  "passed": 9,
+  "total": 9,
+  "results": [
+    {"task": "backend_kv_quota", "status": "pass", "bytes": 2960},
+    {"task": "http_header_check", "status": "pass", "bytes": 685},
+    {"task": "binary_bmp32", "status": "pass", "bytes": 2244},
+    {"task": "math_rat_gcd", "status": "pass", "bytes": 2918},
+    {"task": "debug_framing", "status": "pass", "bytes": 245},
+    {"task": "refactor_impl", "status": "pass", "bytes": 492},
+    {"task": "comprehend_code", "status": "pass", "bytes": 23},
+    {"task": "concurrency_sum", "status": "pass", "bytes": 726},
+    {"task": "multifile_ledger", "status": "pass", "bytes": 372}
+  ]
+}

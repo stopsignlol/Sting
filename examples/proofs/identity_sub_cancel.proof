@@ -1,0 +1,7 @@
+# M4 proof fixture: addition then subtraction cancels over exact integers.
+# Expected outcome: proved
+proposition: (x + y) - y = x
+types: x: int, y: int
+certificate: da60597ea82fa720e21170a8438a316270913b306d391ea54c729540492909d5
+steps:
+  s1: (x + y) - y = x by normalize

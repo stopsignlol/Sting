@@ -1,0 +1,44 @@
+
+fn check_conv() -> i32 needs() {
+    let s0: String = i32_to_str(0);
+    if str_eq(s0.as_str(), "0") == 0 { return 1; }
+    let smin32: String = i32_to_str(-2147483647 - 1);
+    if str_eq(smin32.as_str(), "-2147483648") == 0 { return 2; }
+    let smax32: String = i32_to_str(2147483647);
+    if str_eq(smax32.as_str(), "2147483647") == 0 { return 3; }
+
+    let smin64: String = i64_to_str(-9223372036854775807 - 1);
+    if str_eq(smin64.as_str(), "-9223372036854775808") == 0 { return 4; }
+    let smax64: String = i64_to_str(9223372036854775807);
+    if str_eq(smax64.as_str(), "9223372036854775807") == 0 { return 5; }
+
+    let umax: u64 = u64_wrapping_sub(0 as u64, 1 as u64);
+    let sumax: String = u64_to_str(umax);
+    if str_eq(sumax.as_str(), "18446744073709551615") == 0 { return 6; }
+
+    if str_parse_i32("0").unwrap() != 0 { return 7; }
+    if str_parse_i32("42").unwrap() != 42 { return 8; }
+    if str_parse_i32("-2147483648").unwrap() != -2147483647 - 1 { return 9; }
+    if str_parse_i32("2147483647").unwrap() != 2147483647 { return 10; }
+
+    if str_parse_i32("").unwrap_err() != 1 { return 11; }
+    if str_parse_i32("-").unwrap_err() != 1 { return 12; }
+    if str_parse_i32(" 1").unwrap_err() != 1 { return 13; }
+    if str_parse_i32("1 ").unwrap_err() != 1 { return 14; }
+    if str_parse_i32("12a").unwrap_err() != 1 { return 15; }
+    if str_parse_i32("+1").unwrap_err() != 1 { return 16; }
+    if str_parse_i32("2147483648").unwrap_err() != 2 { return 17; }
+    if str_parse_i32("-2147483649").unwrap_err() != 2 { return 18; }
+
+    if str_parse_i64("-9223372036854775808").unwrap() != -9223372036854775807 - 1 { return 19; }
+    if str_parse_i64("9223372036854775807").unwrap() != 9223372036854775807 { return 20; }
+    if str_parse_i64("9223372036854775808").unwrap_err() != 2 { return 21; }
+    if str_parse_i64("-9223372036854775809").unwrap_err() != 2 { return 22; }
+    if str_parse_i64("abc").unwrap_err() != 1 { return 23; }
+
+    return 0;
+}
+
+fn main() -> i32 needs() {
+    return check_conv();
+}

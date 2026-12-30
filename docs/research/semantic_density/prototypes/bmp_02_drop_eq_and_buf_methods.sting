@@ -1,0 +1,114 @@
+// DESIGN PROTOTYPE (not yet compiled) — bmp_decode + impl + Drop + structural == + Buf methods.
+// Strict 1:1 behavioral and test-assertion match to bmp_m66.sting / bmp_rs.
+
+struct BmpInfo {
+    status: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    pixel_bytes: i32,
+    pixel_offset: i32,
+}
+
+impl BmpInfo {
+    fn fail(status: i32) -> Self {
+        Self { status, width: 0, height: 0, stride: 0, pixel_bytes: 0, pixel_offset: 0 }
+    }
+}
+
+struct Cursor { buf: Buf, pos: i32 }
+
+impl Cursor {
+    fn read_u8(&mut self, err: i32) -> Result<u32, i32> {
+        if self.pos >= self.buf.len() { return Err(err); }
+        let b = self.buf[self.pos] as u32;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u16_le(&mut self, err: i32) -> Result<u32, i32> {
+        let b0 = self.read_u8(err)?;
+        let b1 = self.read_u8(err)?;
+        Ok(b0 | (b1 << 8))
+    }
+
+    fn read_u32_le(&mut self, err: i32) -> Result<u32, i32> {
+        let b0 = self.read_u8(err)?;
+        let b1 = self.read_u8(err)?;
+        let b2 = self.read_u8(err)?;
+        let b3 = self.read_u8(err)?;
+        Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+}
+
+fn to_i32(v: u32, err: i32) -> Result<i32, i32> {
+    if v > i32::MAX as u32 { return Err(err); }
+    Ok(v as i32)
+}
+
+fn decode_inner(buf: Buf) -> Result<BmpInfo, i32> {
+    let file_len = buf.len();
+    if file_len < 54 { return Err(2); }
+    let mut c = Cursor { buf, pos: 0 };
+    if c.read_u8(6)? != 0x42 || c.read_u8(6)? != 0x4D { return Err(1); }
+    let declared = to_i32(c.read_u32_le(6)?, 3)?;
+    c.read_u32_le(6)?; // reserved
+    let pixel_offset = to_i32(c.read_u32_le(6)?, 7)?;
+    if c.read_u32_le(4)? != 40 { return Err(4); }
+    let width = to_i32(c.read_u32_le(6)?, 4)?;
+    if width <= 0 { return Err(4); }
+    let height = to_i32(c.read_u32_le(6)?, 4)?;
+    if height <= 0 { return Err(4); }
+    if c.read_u16_le(4)? != 1 || c.read_u16_le(4)? != 24 || c.read_u32_le(4)? != 0 {
+        return Err(4);
+    }
+    if pixel_offset < 54 || pixel_offset > file_len { return Err(7); }
+    if width > 100_000_000 || height > 100_000_000 { return Err(5); }
+
+    let unpadded = width * 3;
+    let stride = if unpadded % 4 == 0 { unpadded } else { (unpadded / 4 + 1) * 4 };
+    let total_i64 = (stride as i64) * (height as i64);
+    if total_i64 > i32::MAX as i64 { return Err(5); }
+    let pixel_bytes = total_i64 as i32;
+    if pixel_bytes > file_len - pixel_offset { return Err(2); }
+    if declared < 54 { return Err(3); }
+    if declared > file_len { return Err(2); }
+    if declared < pixel_bytes || pixel_offset > declared - pixel_bytes { return Err(8); }
+    Ok(BmpInfo { status: 0, width, height, stride, pixel_bytes, pixel_offset })
+}
+
+fn decode_bmp(buf: Buf) -> BmpInfo {
+    match decode_inner(buf) { Ok(info) => info, Err(s) => BmpInfo::fail(s) }
+}
+
+fn put_u16_le(b: &mut Buf, off: i32, v: u32) {
+    b[off] = (v & 0xFF) as u8;
+    b[off + 1] = ((v >> 8) & 0xFF) as u8;
+}
+
+fn put_u32_le(b: &mut Buf, off: i32, v: u32) {
+    b[off] = (v & 0xFF) as u8;
+    b[off + 1] = ((v >> 8) & 0xFF) as u8;
+    b[off + 2] = ((v >> 16) & 0xFF) as u8;
+    b[off + 3] = ((v >> 24) & 0xFF) as u8;
+}
+
+fn main() -> i32 {
+    let mut b = Buf::zeros(78);
+    b[0] = 0x42; b[1] = 0x4D;
+    put_u32_le(&mut b, 2, 78); put_u32_le(&mut b, 10, 54); put_u32_le(&mut b, 14, 40);
+    put_u32_le(&mut b, 18, 3); put_u32_le(&mut b, 22, 2);
+    put_u16_le(&mut b, 26, 1); put_u16_le(&mut b, 28, 24);
+
+    assert(decode_bmp(b) == BmpInfo { status: 0, width: 3, height: 2, stride: 12, pixel_bytes: 24, pixel_offset: 54 });
+
+    let mut bad_sig = b.clone();
+    bad_sig[0] = 0x58;
+    assert(decode_bmp(bad_sig).status == 1);
+    assert(decode_bmp(b.slice(0, 77)).status == 2);
+    assert(decode_bmp(b.slice(0, 10)).status == 2);
+
+    put_u32_le(&mut b, 10, 10);
+    assert(decode_bmp(b).status == 7);
+    0
+}

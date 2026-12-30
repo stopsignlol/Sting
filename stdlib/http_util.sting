@@ -1,0 +1,215 @@
+// stdlib/http_util.sting
+// Pure-Sting strict HTTP/1.1 security utilities (RFC 9110 / RFC 3986).
+// Zero dependencies.
+//
+// Error codes for `validate_content_length`:
+//   1 = ERR_EMPTY        (empty or NULL input, or max_body < 0)
+//   2 = ERR_INVALID_CHAR (non-ASCII-digit byte: sign, whitespace, CRLF, comma, etc.)
+//   3 = ERR_OVERFLOW     (value exceeds i64::MAX = 9223372036854775807)
+//   4 = ERR_TOO_LARGE    (parsed length exceeds max_body)
+//
+// Error codes for `url_decode`:
+//   1 = ERR_NULL_INPUT        (NULL input)
+//   2 = ERR_TRUNCATED_PERCENT ('%' with fewer than 2 following bytes)
+//   3 = ERR_INVALID_HEX       ('%XX' where X is not in 0-9A-Fa-f)
+//   4 = ERR_NUL_BYTE          (decoded byte is 0x00 / '%00')
+
+fn is_tchar(b: i32) -> bool {
+    if b >= 65 && b <= 90 { return true; }   // 'A'..'Z'
+    if b >= 97 && b <= 122 { return true; }  // 'a'..'z'
+    if b >= 48 && b <= 57 { return true; }   // '0'..'9'
+    if b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 { return true; } // ! # $ % & '
+    if b == 42 || b == 43 || b == 45 || b == 46 { return true; }                       // * + - .
+    if b == 94 || b == 95 || b == 96 || b == 124 || b == 126 { return true; }          // ^ _ ` | ~
+    false
+}
+
+fn hex_val_any(b: i32) -> i32 {
+    if b >= 48 && b <= 57 { return b - 48; }         // '0'..'9'
+    if b >= 65 && b <= 70 { return 10 + (b - 65); }  // 'A'..'F'
+    if b >= 97 && b <= 102 { return 10 + (b - 97); } // 'a'..'f'
+    -1
+}
+
+// RFC 9110 section 5.6.2 header field name: `1*tchar`.
+// Rejects empty, NULL, space, colon, CRLF, CTL, delimiters, and non-ASCII bytes.
+pub fn validate_header_name(s: str) -> bool {
+    let n = str_len(s);
+    if n <= 0 { return false; }
+    for i in 0..n {
+        if !is_tchar(str_byte(s, i)) { return false; }
+    }
+    true
+}
+
+// RFC 9110 section 5.5 header field value check.
+// Allows HTAB (0x09), SP (0x20), VCHAR (0x21..=0x7E), and obs-text (0x80..=0xFF).
+// Rejects NULL pointer, NUL (0x00), CR (0x0D), LF (0x0A), and all other CTL bytes.
+pub fn validate_header_value(s: str) -> bool {
+    let n = str_len(s);
+    if n < 0 { return false; }
+    for i in 0..n {
+        let b = str_byte(s, i);
+        if b < 0 { return false; }
+        if b == 9 { continue; }               // HTAB allowed
+        if b < 32 || b == 127 { return false; } // NUL, CR, LF, CTL, DEL rejected
+    }
+    true
+}
+
+// Strict Content-Length parser (`1*DIGIT`).
+// Rejects empty, negative max_body, sign (+/-), whitespace, CRLF, commas,
+// non-digits, i64 overflow, and values greater than `max_body`.
+pub fn validate_content_length(s: str, max_body: i64) -> Result<i64, i32> {
+    if max_body < 0 { return Err(1); }
+    let n = str_len(s);
+    if n <= 0 { return Err(1); }
+    let max_i64: i64 = 9223372036854775807;
+    let mut val: i64 = 0;
+    for i in 0..n {
+        let b = str_byte(s, i);
+        if b < 48 || b > 57 { return Err(2); }
+        let d = (b - 48) as i64;
+        if val > (max_i64 - d) / 10 { return Err(3); }
+        val = val * 10 + d;
+    }
+    if val > max_body { return Err(4); }
+    Ok(val)
+}
+
+// Reads one logical path byte starting at `i`, advancing `next_i` via return struct.
+// Decodes `%2e`/`%2E` -> `.` (46) for traversal detection, and rejects `%00`.
+struct PathSegState {
+    ok: bool,
+    seg_len: i32,
+    dot_count: i32,
+    all_dots: bool,
+    next_idx: i32,
+}
+
+fn scan_path_segment(s: str, start: i32, limit: i32) -> PathSegState {
+    let mut i = start;
+    let mut seg_len = 0;
+    let mut dot_count = 0;
+    let mut all_dots = true;
+    while i < limit {
+        let b = str_byte(s, i);
+        if b == 47 { break; } // '/'
+        let mut logical = b;
+        if b == 37 { // '%'
+            if i + 2 >= limit {
+                return PathSegState { ok: false, seg_len: 0, dot_count: 0, all_dots: false, next_idx: i };
+            }
+            let hi = hex_val_any(str_byte(s, i + 1));
+            let lo = hex_val_any(str_byte(s, i + 2));
+            if hi < 0 || lo < 0 {
+                return PathSegState { ok: false, seg_len: 0, dot_count: 0, all_dots: false, next_idx: i };
+            }
+            let dec = (hi << 4) | lo;
+            if dec == 0 {
+                return PathSegState { ok: false, seg_len: 0, dot_count: 0, all_dots: false, next_idx: i };
+            }
+            if dec == 47 || dec == 92 { // encoded '/' or '\'
+                return PathSegState { ok: false, seg_len: 0, dot_count: 0, all_dots: false, next_idx: i };
+            }
+            logical = dec;
+            i += 3;
+        } else {
+            i += 1;
+        }
+        seg_len += 1;
+        if logical == 46 {
+            dot_count += 1;
+        } else {
+            all_dots = false;
+        }
+    }
+    PathSegState { ok: true, seg_len, dot_count, all_dots, next_idx: i }
+}
+
+// Strict HTTP/1.1 origin-form request path validator.
+// Must start with '/'. Rejects NULL, NUL, CRLF, CTL, DEL, space, backslash,
+// percent-encoded NUL/slash/backslash, malformed percent escapes in path,
+// and raw or percent-encoded `..` path traversal segments.
+pub fn validate_request_path(s: str) -> bool {
+    let n = str_len(s);
+    if n <= 0 { return false; }
+    if str_byte(s, 0) != 47 { return false; } // must start with '/'
+
+    let mut path_end = n;
+    for i in 0..n {
+        let b = str_byte(s, i);
+        if b < 0 { return false; }
+        // Reject CTL (includes NUL, CR, LF), SP (0x20), DEL (0x7F), backslash (0x5C).
+        if b <= 32 || b == 127 || b == 92 { return false; }
+        // Reject embedded NUL via %00 anywhere (including query/fragment).
+        if b == 37 {
+            if i + 2 >= n { return false; }
+            let hi = hex_val_any(str_byte(s, i + 1));
+            let lo = hex_val_any(str_byte(s, i + 2));
+            if hi < 0 || lo < 0 { return false; }
+            if ((hi << 4) | lo) == 0 { return false; }
+        }
+        if path_end == n && (b == 63 || b == 35) { // '?' or '#'
+            path_end = i;
+        }
+    }
+
+    // Validate path segments in [1..path_end) for raw or encoded '..' traversal.
+    let mut i = 1;
+    while i < path_end {
+        let st = scan_path_segment(s, i, path_end);
+        if !st.ok { return false; }
+        if st.all_dots {
+            if st.seg_len == 2 && st.dot_count == 2 { return false; }
+        }
+        i = st.next_idx;
+        if i < path_end && str_byte(s, i) == 47 {
+            i += 1;
+        }
+    }
+    true
+}
+
+// Strict RFC 3986 percent-decoder appending decoded bytes to `out`.
+// Validates the entire input before writing any byte to `out` (atomic on error).
+// '+' is preserved literally (not treated as form-encoded space).
+// Rejects NULL pointer, truncated '%', invalid hex digits, and '%00' NUL injection.
+pub fn url_decode(src: str, out: &mut String) -> Result<(), i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(1); }
+
+    // Pass 1: strict validation for atomic error behavior.
+    let mut i = 0;
+    while i < n {
+        let b = str_byte(src, i);
+        if b < 0 { return Err(1); }
+        if b == 37 { // '%'
+            if i + 2 >= n { return Err(2); }
+            let hi = hex_val_any(str_byte(src, i + 1));
+            let lo = hex_val_any(str_byte(src, i + 2));
+            if hi < 0 || lo < 0 { return Err(3); }
+            if ((hi << 4) | lo) == 0 { return Err(4); }
+            i += 3;
+        } else {
+            if b == 0 { return Err(4); }
+            i += 1;
+        }
+    }
+
+    // Pass 2: emit decoded bytes.
+    i = 0;
+    while i < n {
+        let b = str_byte(src, i);
+        if b == 37 {
+            let hi = hex_val_any(str_byte(src, i + 1));
+            let lo = hex_val_any(str_byte(src, i + 2));
+            out.push_byte((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push_byte(b);
+            i += 1;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,7 @@
+# M4 proof fixture: step s1 is missing the `by` rule part.
+# Expected outcome: invalid-certificate (malformed certificate)
+proposition: x + 0 = x
+types: x: int
+certificate: 0000000000000000000000000000000000000000000000000000000000000000
+steps:
+  s1: x + 0 = x normalize

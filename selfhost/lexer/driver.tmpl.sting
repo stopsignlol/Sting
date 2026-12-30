@@ -1,0 +1,21 @@
+// Self-hosted lexer driver template (Stage "Component", PLAN.md section 9).
+//
+// Sting has no command-line argument access in this compiler slice, so the
+// input and output paths are compiled into the driver. Copy this file to a
+// scratch directory next to `lexer.sting` and `ops.sting`, replace the two
+// placeholders below with literal paths (forward slashes; the C backend
+// accepts them on Windows), then build with:
+//
+//   sting driver.sting -o lexer.exe
+//
+// The driver exits 0 for a complete token stream and 1 for a lexical error
+// (after writing the records produced so far plus one E record), 3 when an
+// input or output file cannot be opened, and 4 on an output buffer failure.
+// See docs/SELFHOST_LEXER.md for the record format.
+
+mod ops;
+mod lexer;
+
+fn main() -> i32 {
+    return lexer::lex_file("__IN__", "__OUT__");
+}

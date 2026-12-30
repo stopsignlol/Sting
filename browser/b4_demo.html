@@ -1,0 +1,68 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Sting Browser B4 Dashboard</title>
+  <style>
+    * { margin: 0; padding: 0; }
+    body { margin: 12px; background-color: #eef2f7; color: #1b2430; }
+    header { padding: 14px; background: #102a43; color: white; border-bottom: 3px solid #2cb1bc; text-align: center; }
+    h1 { font-size: 24px; line-height: 44px; }
+    .subtitle { font-size: 12px; color: #bcccdc; line-height: 20px; }
+    nav { display: flex; flex-direction: row; gap: 10px; margin-top: 10px; padding: 8px; background: #243b53; }
+    .nav-link { padding: 6px 10px; background: #334e68; color: white; text-align: center; border: 1px solid #486581; font-size: 12px; line-height: 18px; }
+    a.active { background: #2cb1bc; color: #102a43; border-color: #bef8fd; }
+    .hidden-banner { display: none; background: magenta; color: white; }
+    .cards { display: flex; flex-direction: row; gap: 12px; margin-top: 12px; }
+    .card { padding: 12px; background: white; border: 2px solid #cbd5e1; }
+    h2 { font-size: 16px; line-height: 30px; color: #102a43; margin-bottom: 6px; }
+    .card-body { font-size: 12px; line-height: 18px; color: #334155; }
+    #kpi { border-color: #2cb1bc; background: #f0fdfa; }
+    .badges { margin-top: 10px; }
+    .badge { display: inline-block; padding: 4px 8px; margin-right: 6px; background: #102a43; color: #bef8fd; font-size: 12px; line-height: 16px; }
+    .badge-ok { background: green; color: white; }
+    .badge-warn { background: orange; color: black; }
+    .article { margin-top: 12px; padding: 12px; background: white; border: 2px solid silver; }
+    .article-title { font-size: 16px; line-height: 28px; color: navy; margin-bottom: 4px; }
+    .article-body { font-size: 12px; line-height: 20px; }
+    footer { margin-top: 12px; padding: 8px 12px; background: #243b53; color: #dceefb; text-align: right; border-top: 2px solid #2cb1bc; line-height: 18px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>STING B4</h1>
+    <p class="subtitle">Typography, Flex Row &amp; Hit-Testing</p>
+  </header>
+  <div class="hidden-banner">This banner is display:none and never painted.</div>
+  <nav>
+    <a id="nav-home" class="nav-link active" href="index.html">Home</a>
+    <a id="nav-docs" class="nav-link" href="docs/guide.html">Docs</a>
+    <a id="nav-bench" class="nav-link" href="bench.html">Bench</a>
+    <a id="nav-about" class="nav-link" href="about.html">About</a>
+  </nav>
+  <div class="cards">
+    <div id="kpi" class="card">
+      <h2>14/14</h2>
+      <p class="card-body">B2 layout checks green</p>
+    </div>
+    <div class="card">
+      <h2>11/11</h2>
+      <p class="card-body">B3 raster checks green</p>
+    </div>
+    <div class="card">
+      <h2>0 leaks</h2>
+      <p class="card-body">Checked Buf arena model</p>
+    </div>
+  </div>
+  <div class="article">
+    <h2 class="article-title">Pure-Sting Engine</h2>
+    <p class="article-body">Scaled 5x7 glyphs render at 1x, 2x, and 3x integer sizes with left, center, and right alignment.</p>
+    <div class="badges">
+      <span class="badge badge-ok">OFFLINE</span>
+      <span class="badge">FLEX-ROW</span>
+      <span class="badge badge-warn">HIT-TEST</span>
+    </div>
+  </div>
+  <footer>Built 100% in Sting - Track B4</footer>
+</body>
+</html>

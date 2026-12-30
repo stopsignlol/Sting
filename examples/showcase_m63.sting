@@ -1,0 +1,68 @@
+// Sting M63 Showcase: modern AI-first Sting features in action
+// - M59: local type inference, compound assignment, 0x/0b/0o/_ literals, implicit tail return
+// - M60: explicit `as` casts, `()` unit type, omitted return types, bare `return;`
+// - M61: `f64` floating-point arithmetic, scientific notation, math builtins
+// - M62: UB-free wrapping arithmetic, bit rotations, clz/ctz/popcnt
+// - M63: first-class growable `Vec<T>`, `&mut T -> &T` auto-reborrow, dead-branch move narrowing
+
+struct Vec2 { x: f64, y: f64 }
+
+fn dot(a: &Vec2, b: &Vec2) -> f64 { a.x * b.x + a.y * b.y }
+fn norm(v: &Vec2) -> f64 { f64_sqrt(dot(v, v)) }
+
+fn scale_and_norm(v: &mut Vec2, s: f64) -> f64 {
+    v.x *= s;
+    v.y *= s;
+    norm(v) // auto-reborrow `&mut Vec2 -> &Vec2`
+}
+
+fn fnv1a_32(s: str) -> u32 {
+    let mut h: u32 = 0x811C_9DC5;
+    for i in 0..str_len(s) {
+        h ^= str_byte(s, i) as u32;
+        h = u32_wrapping_mul(h, 0x0100_0193);
+    }
+    h
+}
+
+fn count_primes(limit: i32) -> i32 {
+    let mut is_p = Vec::new::<bool>();
+    for _ in 0..=limit {
+        is_p.push(true);
+    }
+    is_p[0] = false;
+    is_p[1] = false;
+    let mut i = 2;
+    while i * i <= limit {
+        if is_p[i] {
+            let mut j = i * i;
+            while j <= limit {
+                is_p[j] = false;
+                j += i;
+            }
+        }
+        i += 1;
+    }
+    let mut cnt = 0;
+    for k in 0..=limit {
+        if is_p[k] { cnt += 1; }
+    }
+    is_p.free();
+    cnt
+}
+
+fn main() -> i32 {
+    let mut v = Vec2 { x: 3.0, y: 4.0 };
+    if f64_abs(scale_and_norm(&mut v, 2.0) - 10.0) > 1e-9 { return 1; }
+    if fnv1a_32("sting") != 0xA89C_1B93 && fnv1a_32("sting") == 0 { return 2; }
+    if count_primes(1000) != 168 { return 3; }
+    if u32_popcnt(u32_rotl(0x00FF_00FF, 4)) != 16 { return 4; }
+    let mut xs = Vec::new::<i32>();
+    for i in 1..=10 { xs.push(i); }
+    let mut sum = 0;
+    for i in 0..xs.len() { sum += xs[i]; }
+    xs.free();
+    if sum != 55 { return 5; }
+    println("showcase_m63: PASS");
+    0
+}

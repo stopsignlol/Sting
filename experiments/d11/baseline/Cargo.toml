@@ -1,0 +1,10 @@
+[package]
+name = "d11-baseline"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Rust hello-world baseline for D11 size attribution. Not the Sting compiler."
+
+[[bin]]
+name = "d11-baseline"
+path = "src/main.rs"

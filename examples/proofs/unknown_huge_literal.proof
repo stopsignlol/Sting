@@ -1,0 +1,10 @@
+# Range fixture: 2^127 is one past i128::MAX. The literal is well formed and
+# the certificate binding is valid, but the checker's exact i128 arithmetic
+# cannot represent it, so the result must be Unknown rather than proved,
+# disproved or wrapped.
+# Expected outcome: unknown
+proposition: 170141183460469231731687303715884105728 + x = x
+types: x: int
+certificate: b0f7d59f36494d3a7bfa70c1e0d92b34e0dcbe50d61daca3ae3c557e1a843b28
+steps:
+  s1: 170141183460469231731687303715884105728 + x = x by normalize

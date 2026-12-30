@@ -1,3 +1,4 @@
+#![cfg(feature = "cranelift")]
 //! Cranelift `http_get` / `http_get_byte`. C remains the default. 127.0.0.1 only.
 
 use std::io::{Read, Write};

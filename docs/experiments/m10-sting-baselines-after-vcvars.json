@@ -1,0 +1,281 @@
+{
+  "date": "2026-12-21",
+  "official": true,
+  "remeasure_of": "docs/experiments/m10-sting-baselines.md",
+  "git": "27cdf8fe892f122f6abff5b0cb08e0d227209b41",
+  "shell_in_timed_path": false,
+  "timer": "time.perf_counter_ns",
+  "timer_language": "Python 3.12.10",
+  "timer_note": "Python 3.12 on Windows implements time.perf_counter via QueryPerformanceCounter. subprocess.run with a list and shell=False starts the .exe with CreateProcess. cmd.exe is not on the timer path. On this host sting resolves cl.exe and INCLUDE/LIB once per process from the MSVC/Windows SDK directories and invokes cl.exe directly. vcvars64.bat is a fallback and is not on this compile path when layout discovery succeeds.",
+  "runs": 21,
+  "warmup_excluded": 1,
+  "median_definition": "middle value of the sorted sample; the run count is odd, so the median is an observed sample",
+  "variance_definition": "sample variance with Bessel correction, sum((x-mean)^2)/(n-1), unit nanoseconds squared",
+  "host": {
+    "os": "nt",
+    "arch": "AMD64"
+  },
+  "sting": {
+    "path": "C:\\Users\\Crusher\\Desktop\\Sting\\compiler\\target\\debug\\sting.exe",
+    "profile": "debug",
+    "size_bytes": 1199104,
+    "build_command": "cd compiler; $env:CARGO_BUILD_JOBS=\"1\"; cargo build --jobs 1",
+    "build_note": "Untimed. cargo reported Finished `dev` profile in 0.05s (already built). No compiler/target/release/sting.exe was present. cargo test --jobs 1 used the test profile, not this sting.exe."
+  },
+  "previous_medians_ns": {
+    "hello_compile_sting_cold": 3389156600,
+    "hello_compile_sting_warm": 22923300,
+    "process_startup_sting": 11459000
+  },
+  "source": {
+    "path": "C:\\Users\\Crusher\\Desktop\\Sting\\examples\\return_42.sting",
+    "text": "fn main() -> i32 {\n    return 42;\n}\n"
+  },
+  "workloads": [
+    {
+      "name": "hello_compile_sting_cold",
+      "class": "compile",
+      "baseline": "sting",
+      "command": [
+        "C:\\Users\\Crusher\\Desktop\\Sting\\compiler\\target\\debug\\sting.exe",
+        "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-vcvars-measure\\work\\cold\\return_42.sting",
+        "-o",
+        "return-sting-{n}.exe"
+      ],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-vcvars-measure\\work\\cold",
+      "notes": "User-visible compile of examples/return_42.sting: sting.exe plus the cl.exe link that sting invokes. Each sample writes a distinct return-sting-{n}.exe so the whole-source-v2 sidecar cannot hit. A cache hit aborts the series. Stdout and stderr are piped. The warmup binary is run once, untimed, and must exit 42. On this host sting resolves cl.exe and INCLUDE/LIB from the MSVC/Windows SDK layout once per process and runs cl.exe directly; vcvars64.bat is not on this compile path.",
+      "n": 21,
+      "warmup_ns": [
+        360141600
+      ],
+      "warmup_reused": [
+        false
+      ],
+      "samples_reused": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "expect_reuse": false,
+      "median_ns": 298282100,
+      "mean_ns": 307454714.28571427,
+      "sample_variance_ns2": 661510586596285.8,
+      "sample_stddev_ns": 25719848.10601116,
+      "min_ns": 277874800,
+      "max_ns": 364004600,
+      "samples_ns": [
+        316752500,
+        282052200,
+        297795000,
+        346890300,
+        277874800,
+        291851200,
+        295320100,
+        315594100,
+        298282100,
+        292173500,
+        279011400,
+        357987500,
+        364004600,
+        317869800,
+        287055800,
+        336656900,
+        322536800,
+        297688800,
+        300884800,
+        278521400,
+        299745400
+      ]
+    },
+    {
+      "name": "hello_compile_sting_warm",
+      "class": "compile",
+      "baseline": "sting",
+      "command": [
+        "C:\\Users\\Crusher\\Desktop\\Sting\\compiler\\target\\debug\\sting.exe",
+        "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-vcvars-measure\\work\\warm\\return_42.sting",
+        "-o",
+        "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-vcvars-measure\\work\\warm\\return-sting-warm.exe"
+      ],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-vcvars-measure\\work\\warm",
+      "notes": "Same source and -o path as an untimed seed compile. Every timed run must print 'note: incremental: reused' on stderr. A miss aborts the series so a cold compile cannot be labeled warm. sting still starts and fingerprints source plus the compiler binary; cl.exe is not invoked on a hit. The warmup binary is run once, untimed, and must exit 42.",
+      "n": 21,
+      "warmup_ns": [
+        24098600
+      ],
+      "warmup_reused": [
+        true
+      ],
+      "samples_reused": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "expect_reuse": true,
+      "median_ns": 22813700,
+      "mean_ns": 25222714.285714287,
+      "sample_variance_ns2": 24102670707285.71,
+      "sample_stddev_ns": 4909447.087736634,
+      "min_ns": 21392500,
+      "max_ns": 41287100,
+      "samples_ns": [
+        24241800,
+        21427600,
+        21738400,
+        22467900,
+        21392500,
+        21925500,
+        27563700,
+        31232500,
+        32733400,
+        41287100,
+        28085000,
+        22603100,
+        24799100,
+        25996500,
+        22813700,
+        22051500,
+        21867500,
+        21779000,
+        26269100,
+        22150500,
+        25251600
+      ]
+    },
+    {
+      "name": "process_startup_sting",
+      "class": "serial",
+      "baseline": "sting",
+      "command": [
+        "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-vcvars-measure\\work\\startup\\return_42.exe"
+      ],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-vcvars-measure\\work\\startup",
+      "notes": "Wall time of the already-built return_42.exe, from perf_counter_ns before CreateProcess until the child is reaped. Build is not a sample. One untimed functional spawn checks exit 42, then one warmup spawn is excluded, then the measured spawns run. Standard I/O is null. This is process lifetime of a program that returns 42, not kernel process-creation latency alone. Phase 0 startup programs were empty main with exit 0.",
+      "n": 21,
+      "warmup_ns": [
+        11089900
+      ],
+      "median_ns": 10591800,
+      "mean_ns": 10646204.761904761,
+      "sample_variance_ns2": 63298663476.190475,
+      "sample_stddev_ns": 251592.2563915481,
+      "min_ns": 10273200,
+      "max_ns": 11161900,
+      "samples_ns": [
+        10823700,
+        10522900,
+        11033300,
+        10631000,
+        10638100,
+        10674000,
+        11161900,
+        10702600,
+        10952800,
+        10591800,
+        10475800,
+        10351400,
+        11061000,
+        10564000,
+        10555800,
+        10329500,
+        10406500,
+        10402000,
+        10577600,
+        10273200,
+        10841400
+      ]
+    }
+  ],
+  "startup_binary_dependents": [
+    {
+      "name": "return_42.exe",
+      "dumpbin": "Dump of file C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-vcvars-measure\\work\\startup\\return_42.exe\n\nFile Type: EXECUTABLE IMAGE\n\n  Image has the following dependencies:\n\n    KERNEL32.dll\n\n  Summary\n\n        2000 .data\n        1000 .fptable\n        1000 .pdata\n        A000 .rdata\n        1000 .reloc\n        F000 .text"
+    }
+  ],
+  "phase0_source": "C:\\Users\\Crusher\\Desktop\\Sting\\docs\\experiments\\phase-0-baselines.md",
+  "phase0_medians_ns": {
+    "hello_compile_rust": 602525000,
+    "hello_compile_go": 1271478900,
+    "hello_compile_c": 327195800,
+    "process_startup_rust": 10390000,
+    "process_startup_go": 13774500,
+    "process_startup_c": 10215600
+  },
+  "local_time": "2026-12-21 ~03:36:31-03:36:41 (UTC-5)",
+  "git_oneline": "27cdf8f Resolve MSVC once per process and invoke cl.exe directly.",
+  "verification": {
+    "cargo_test_passed": 99,
+    "cargo_test_failed": 0,
+    "cargo_test_ignored": 0,
+    "cargo_test_breakdown": {
+      "lib": 44,
+      "bin": 0,
+      "m2": 6,
+      "m3": 6,
+      "m4": 10,
+      "m5": 7,
+      "m6": 6,
+      "m7": 5,
+      "m8": 7,
+      "m9": 8,
+      "doc": 0
+    },
+    "return_42_exit": 42,
+    "layout_discovers_cl_and_stdint": true,
+    "cl_exe_on_PATH": false,
+    "independent_stats_recomputed": true,
+    "independent_stats_matched_timer": true,
+    "cold_samples_all_cache_miss": true,
+    "warm_samples_all_cache_hit": true,
+    "compiler_source_edited_this_pass": false,
+    "committed_this_pass": false
+  },
+  "ratios": {
+    "cold_new_over_cold_prev": 0.08801071629443148,
+    "cold_prev_minus_new_ms": 3090.8745,
+    "cold_over_phase0_rust": 0.4950534832579561,
+    "cold_over_phase0_c": 0.911631811899786,
+    "cold_over_phase0_go": 0.2345946126199971,
+    "warm_over_prev": 0.9952188384743906,
+    "startup_over_prev": 0.924321494022166,
+    "startup_over_phase0_rust": 1.019422521655438,
+    "startup_over_phase0_c": 1.0368260307764596,
+    "startup_over_phase0_go": 0.7689426113470543
+  }
+}

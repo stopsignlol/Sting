@@ -1,0 +1,14 @@
+# M4 proof fixture: the declared assumption points the wrong way.
+# h says y <= x, so the valid steps derive y + 1 <= x + 1, not the proposition
+# x + 1 <= y + 1. The certificate is well formed but does not establish the
+# obligation; the obligation is false (x = 0, y = -1 satisfies h and falsifies
+# the proposition).
+# Expected outcome: disproved
+proposition: x + 1 <= y + 1
+types: x: int, y: int
+assumption h: y <= x
+certificate: c3a7bf503efd19d37343f7f7a784f52674a02e6d5d31257dad8f5ffa8bdbb479
+steps:
+  s1: 1 <= 1 by refl
+  s2: y <= x by given h
+  s3: y + 1 <= x + 1 by add_mono s2 s1

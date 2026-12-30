@@ -1,0 +1,811 @@
+// examples/backend_config.sting
+// Purely offline strict key=value configuration schema validator with typed
+// range/required/default checks, sensitive-value redaction, constant-time secret
+// comparison, and explicit secret-`Buf` clearing (Vision Section IV).
+// Exercises: unit enums, structs with `String`/`Vec`/`Map` auto-`Drop`, `Buf` +
+// `defer { b.free(); }`, `Result<T, i32>` + `?`, exact `i64::MIN..=i64::MAX`
+// integer parsing, zero-residue cleanup on failed parse, and a 100-iter stress
+// loop. Pure M80/M81 baseline (no M83 builtins required).
+//
+// Security note on `secure_wipe_in_place` / `secure_clear_buf`:
+//   Overwrites bytes 0..len with 0 via the external C runtime `buf_set` helper
+//   and reads back every byte via `buf_get` to confirm zero before `buf_clear`.
+//   Pure M80/M81 Sting has no `explicit_bzero`/`mlock` builtin, so OS paging
+//   and core-dump locking remain outside this helper's scope.
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_SYNTAX           (missing '=', empty key/val, ws around '=', CTL/NUL/bare CR)
+//   2 = ERR_UNKNOWN_KEY      (undeclared key rejected under strict schema)
+//   3 = ERR_DUPLICATE_KEY    (duplicate key in config input)
+//   4 = ERR_TYPE_MISMATCH    (invalid i64 literal or non-"true"/"false" bool)
+//   5 = ERR_OUT_OF_RANGE     (integer/length outside schema bounds or i64 overflow)
+//   6 = ERR_MISSING_REQUIRED (required key missing after full parse)
+//   7 = ERR_SECRET_INVALID   (secret fails length/byte rules or allowlist check)
+//   8 = ERR_BUF_INVALID      (invalid/stale Buf handle or wipe verification failure)
+
+enum ValueKind { Int, Bool, Str, Secret }
+
+fn kind_id(k: ValueKind) -> i32 {
+    match k {
+        ValueKind::Int => 1,
+        ValueKind::Bool => 2,
+        ValueKind::Str => 3,
+        ValueKind::Secret => 4,
+    }
+}
+
+fn err_code_i64(r: Result<i64, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn err_code_i32(r: Result<i32, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn err_code_unit(r: Result<(), i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn is_key_char(b: i32) -> i32 {
+    if b >= 97 && b <= 122 { return 1; } // 'a'..'z'
+    if b >= 48 && b <= 57 { return 1; }  // '0'..'9'
+    if b == 46 || b == 95 || b == 45 { return 1; } // '.', '_', '-'
+    0
+}
+
+fn is_safe_val_byte(b: i32) -> i32 {
+    if b < 32 || b >= 127 { 0 } else { 1 }
+}
+
+// Strict decimal i64 parse; accumulates downward for negatives so i64::MIN parses cleanly.
+fn parse_i64_strict(s: str) -> Result<i64, i32> {
+    let n = str_len(s);
+    if n <= 0 { return Err(4); }
+    let mut i = 0;
+    let mut neg = 0;
+    let c0 = str_byte(s, 0);
+    if c0 == 45 { neg = 1; i = 1; }
+    else if c0 == 43 { i = 1; }
+    if i >= n { return Err(4); }
+
+    let max_div10: i64 = 922337203685477580;
+    let min_div10: i64 = -922337203685477580;
+    let ten: i64 = 10;
+    let mut acc: i64 = 0;
+    while i < n {
+        let c = str_byte(s, i);
+        if c < 48 || c > 57 { return Err(4); }
+        let d = (c - 48) as i64;
+        if neg == 1 {
+            if acc < min_div10 { return Err(5); }
+            if acc == min_div10 && d > (8 as i64) { return Err(5); }
+            acc = acc * ten - d;
+        } else {
+            if acc > max_div10 { return Err(5); }
+            if acc == max_div10 && d > (7 as i64) { return Err(5); }
+            acc = acc * ten + d;
+        }
+        i += 1;
+    }
+    Ok(acc)
+}
+
+fn parse_bool_strict(s: str) -> Result<bool, i32> {
+    if str_eq(s, "true") == 1 { return Ok(true); }
+    if str_eq(s, "false") == 1 { return Ok(false); }
+    Err(4)
+}
+
+fn append_i64_dec(val: i64, out: &mut String) {
+    let zero: i64 = 0;
+    let ten: i64 = 10;
+    if val == zero {
+        out.push_byte(48);
+        return;
+    }
+    let mut digits = Vec::new::<i32>();
+    let mut v = val;
+    if v < zero {
+        out.push_byte(45);
+        while v < zero {
+            let q = v / ten;
+            let rem = q * ten - v;
+            digits.push(rem as i32);
+            v = q;
+        }
+    } else {
+        while v > zero {
+            digits.push((v % ten) as i32);
+            v = v / ten;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push_byte(48 + digits[i]);
+    }
+}
+
+// Explicit secret-Buf wipe helper: overwrites bytes 0..len with 0 and reads back
+// every byte to confirm zero, leaving `b.len()` unchanged for caller inspection.
+fn secure_wipe_in_place(b: Buf) -> Result<i32, i32> {
+    let n = b.len();
+    if n < 0 { return Err(8); }
+    for i in 0..n {
+        if b.set(i, 0) < 0 { return Err(8); }
+    }
+    for i in 0..n {
+        if b.get(i) != 0 { return Err(8); }
+    }
+    Ok(n)
+}
+
+// Zeroizes every active byte in `b`, verifies all read 0, then resets `b.len()` to 0.
+fn secure_clear_buf(b: Buf) -> Result<i32, i32> {
+    let wiped = secure_wipe_in_place(b)?;
+    if b.clear() < 0 { return Err(8); }
+    Ok(wiped)
+}
+
+// Constant-time-style equality between two secret Bufs (no early exit on byte mismatch).
+fn ct_eq_buf(a: Buf, b: Buf) -> bool {
+    let na = a.len();
+    let nb = b.len();
+    if na < 0 || nb < 0 { return false; }
+    let mut diff = na ^ nb;
+    let lim = if na > nb { na } else { nb };
+    for i in 0..lim {
+        let ba = if i < na { a.get(i) } else { 0 };
+        let bb = if i < nb { b.get(i) } else { 0 };
+        diff = diff | (ba ^ bb);
+    }
+    if diff == 0 { true } else { false }
+}
+
+fn load_str_into_buf(s: str, b: Buf) -> Result<(), i32> {
+    let n = str_len(s);
+    if n < 0 || b.clear() < 0 { return Err(8); }
+    for i in 0..n {
+        if b.push(str_byte(s, i)) < 0 { return Err(8); }
+    }
+    Ok(())
+}
+
+// Strict schema definition backed by parallel Vecs + String arenas.
+struct Schema {
+    key_index: Map<str, i32>,
+    key_off: Vec<i32>,
+    key_len: Vec<i32>,
+    keys_arena: String,
+    kinds: Vec<ValueKind>,
+    required: Vec<i32>,
+    sensitive: Vec<i32>,
+    min_i64: Vec<i64>,
+    max_i64: Vec<i64>,
+    min_len: Vec<i32>,
+    max_len: Vec<i32>,
+    has_default: Vec<i32>,
+    def_i64: Vec<i64>,
+    def_bool: Vec<i32>,
+    def_off: Vec<i32>,
+    def_len: Vec<i32>,
+    defs_arena: String,
+}
+
+impl Schema {
+    fn new() -> Self {
+        Self {
+            key_index: Map::new::<str, i32>(),
+            key_off: Vec::new::<i32>(),
+            key_len: Vec::new::<i32>(),
+            keys_arena: String::new(),
+            kinds: Vec::new::<ValueKind>(),
+            required: Vec::new::<i32>(),
+            sensitive: Vec::new::<i32>(),
+            min_i64: Vec::new::<i64>(),
+            max_i64: Vec::new::<i64>(),
+            min_len: Vec::new::<i32>(),
+            max_len: Vec::new::<i32>(),
+            has_default: Vec::new::<i32>(),
+            def_i64: Vec::new::<i64>(),
+            def_bool: Vec::new::<i32>(),
+            def_off: Vec::new::<i32>(),
+            def_len: Vec::new::<i32>(),
+            defs_arena: String::new(),
+        }
+    }
+
+    fn count(&self) -> i32 { self.kinds.len() }
+
+    fn push_key(&mut self, key: str) -> i32 {
+        let idx = self.kinds.len();
+        let off = self.keys_arena.len();
+        let kl = str_len(key);
+        self.keys_arena.push_str(key);
+        self.key_off.push(off);
+        self.key_len.push(kl);
+        self.key_index.insert(key, idx);
+        idx
+    }
+
+    fn add_int(&mut self, key: str, req: bool, min_v: i64, max_v: i64, has_def: bool, def_v: i64) {
+        let _ = self.push_key(key);
+        self.kinds.push(ValueKind::Int);
+        self.required.push(if req { 1 } else { 0 });
+        self.sensitive.push(0);
+        self.min_i64.push(min_v);
+        self.max_i64.push(max_v);
+        self.min_len.push(0);
+        self.max_len.push(0);
+        self.has_default.push(if has_def { 1 } else { 0 });
+        self.def_i64.push(def_v);
+        self.def_bool.push(0);
+        self.def_off.push(0);
+        self.def_len.push(0);
+    }
+
+    fn add_bool(&mut self, key: str, req: bool, has_def: bool, def_v: bool) {
+        let _ = self.push_key(key);
+        self.kinds.push(ValueKind::Bool);
+        self.required.push(if req { 1 } else { 0 });
+        self.sensitive.push(0);
+        self.min_i64.push(0 as i64);
+        self.max_i64.push(0 as i64);
+        self.min_len.push(0);
+        self.max_len.push(0);
+        self.has_default.push(if has_def { 1 } else { 0 });
+        self.def_i64.push(0 as i64);
+        self.def_bool.push(if def_v { 1 } else { 0 });
+        self.def_off.push(0);
+        self.def_len.push(0);
+    }
+
+    fn add_str(&mut self, key: str, req: bool, min_l: i32, max_l: i32, has_def: bool, def_s: str) {
+        let _ = self.push_key(key);
+        let doff = self.defs_arena.len();
+        let dlen = if has_def { str_len(def_s) } else { 0 };
+        if has_def { self.defs_arena.push_str(def_s); }
+        self.kinds.push(ValueKind::Str);
+        self.required.push(if req { 1 } else { 0 });
+        self.sensitive.push(0);
+        self.min_i64.push(0 as i64);
+        self.max_i64.push(0 as i64);
+        self.min_len.push(min_l);
+        self.max_len.push(max_l);
+        self.has_default.push(if has_def { 1 } else { 0 });
+        self.def_i64.push(0 as i64);
+        self.def_bool.push(0);
+        self.def_off.push(doff);
+        self.def_len.push(dlen);
+    }
+
+    fn add_secret(&mut self, key: str, req: bool, min_l: i32, max_l: i32) {
+        let _ = self.push_key(key);
+        self.kinds.push(ValueKind::Secret);
+        self.required.push(if req { 1 } else { 0 });
+        self.sensitive.push(1);
+        self.min_i64.push(0 as i64);
+        self.max_i64.push(0 as i64);
+        self.min_len.push(min_l);
+        self.max_len.push(max_l);
+        self.has_default.push(0); // Secure default: secrets never have hardcoded defaults.
+        self.def_i64.push(0 as i64);
+        self.def_bool.push(0);
+        self.def_off.push(0);
+        self.def_len.push(0);
+    }
+
+}
+
+// Non-secret parsed config values live here; secrets are written ONLY to caller-owned Bufs.
+struct ParsedConfig {
+    seen: Vec<i32>,
+    int_vals: Vec<i64>,
+    bool_vals: Vec<i32>,
+    str_off: Vec<i32>,
+    str_len_v: Vec<i32>,
+    str_arena: String,
+    api_key_set: bool,
+    db_pass_set: bool,
+}
+
+impl ParsedConfig {
+    fn new(field_count: i32) -> Self {
+        let mut seen = Vec::new::<i32>();
+        let mut int_vals = Vec::new::<i64>();
+        let mut bool_vals = Vec::new::<i32>();
+        let mut str_off = Vec::new::<i32>();
+        let mut str_len_v = Vec::new::<i32>();
+        for _ in 0..field_count {
+            seen.push(0);
+            int_vals.push(0 as i64);
+            bool_vals.push(0);
+            str_off.push(0);
+            str_len_v.push(0);
+        }
+        Self {
+            seen: seen,
+            int_vals: int_vals,
+            bool_vals: bool_vals,
+            str_off: str_off,
+            str_len_v: str_len_v,
+            str_arena: String::new(),
+            api_key_set: false,
+            db_pass_set: false,
+        }
+    }
+
+    fn get_int(&self, schema: &Schema, key: str) -> Option<i64> {
+        let idx = schema.key_index.get_or(key, -1);
+        if idx < 0 || self.seen[idx] == 0 { return None; }
+        Some(self.int_vals[idx])
+    }
+
+    fn get_bool(&self, schema: &Schema, key: str) -> Option<bool> {
+        let idx = schema.key_index.get_or(key, -1);
+        if idx < 0 || self.seen[idx] == 0 { return None; }
+        Some(if self.bool_vals[idx] == 1 { true } else { false })
+    }
+
+    fn copy_str(&self, schema: &Schema, key: str, out: &mut String) -> bool {
+        out.clear();
+        let idx = schema.key_index.get_or(key, -1);
+        if idx < 0 || self.seen[idx] == 0 { return false; }
+        let off = self.str_off[idx];
+        let sl = self.str_len_v[idx];
+        let src = self.str_arena.as_str();
+        for i in 0..sl {
+            out.push_byte(str_byte(src, off + i));
+        }
+        true
+    }
+
+    // Emits key=value lines with ALL sensitive fields masked as fixed "[REDACTED]".
+    // Does not leak secret bytes or secret length.
+    fn format_redacted(&self, schema: &Schema, out: &mut String) {
+        out.clear();
+        let n = schema.count();
+        for i in 0..n {
+            let koff = schema.key_off[i];
+            let klen = schema.key_len[i];
+            let ksrc = schema.keys_arena.as_str();
+            for j in 0..klen {
+                out.push_byte(str_byte(ksrc, koff + j));
+            }
+            out.push_byte(61); // '='
+            if schema.sensitive[i] == 1 {
+                if self.seen[i] == 1 {
+                    out.push_str("[REDACTED]");
+                } else {
+                    out.push_str("<unset>");
+                }
+            } else if self.seen[i] == 0 {
+                out.push_str("<unset>");
+            } else {
+                match schema.kinds[i] {
+                    ValueKind::Int => {
+                        let mut num_s = String::new();
+                        append_i64_dec(self.int_vals[i], &mut num_s);
+                        out.push_str(num_s.as_str());
+                    }
+                    ValueKind::Bool => {
+                        out.push_str(if self.bool_vals[i] == 1 { "true" } else { "false" });
+                    }
+                    ValueKind::Str => {
+                        let off = self.str_off[i];
+                        let sl = self.str_len_v[i];
+                        let src = self.str_arena.as_str();
+                        for j in 0..sl {
+                            out.push_byte(str_byte(src, off + j));
+                        }
+                    }
+                    ValueKind::Secret => {
+                        out.push_str("[REDACTED]");
+                    }
+                };
+            }
+            out.push_byte(10); // '\n'
+        }
+    }
+}
+
+fn validate_log_level(v: str) -> i32 {
+    if str_eq(v, "debug") == 1 || str_eq(v, "info") == 1 { return 1; }
+    if str_eq(v, "warn") == 1 || str_eq(v, "error") == 1 { return 1; }
+    0
+}
+
+fn wipe_secrets_on_err(api_key_buf: Buf, db_pass_buf: Buf) {
+    let _r1 = secure_clear_buf(api_key_buf);
+    let _r2 = secure_clear_buf(db_pass_buf);
+}
+
+fn load_secret_range(raw_buf: Buf, start: i32, end: i32, target: Buf) -> Result<(), i32> {
+    if target.clear() < 0 { return Err(8); }
+    for i in start..end {
+        let b = raw_buf.get(i);
+        if b == 32 || b == 9 { return Err(7); }
+        if target.push(b) < 0 { return Err(8); }
+    }
+    Ok(())
+}
+
+fn parse_line_into(
+    schema: &Schema,
+    raw_buf: Buf,
+    start: i32,
+    end: i32,
+    cfg: &mut ParsedConfig,
+    api_key_buf: Buf,
+    db_pass_buf: Buf,
+) -> Result<(), i32> {
+    // Reject leading-comment lines and blank lines.
+    let mut s = start;
+    while s < end && raw_buf.get(s) == 32 { s += 1; }
+    if s >= end { return Ok(()); }
+    if raw_buf.get(s) == 35 { return Ok(()); } // '#'
+    // Reject leading whitespace on key=value lines.
+    if s != start { return Err(1); }
+
+    let mut eq = -1;
+    for i in start..end {
+        let b = raw_buf.get(i);
+        if is_safe_val_byte(b) == 0 { return Err(1); }
+        if b == 61 && eq < 0 { eq = i; } // '='
+    }
+    if eq < 0 || eq == start || eq + 1 >= end { return Err(1); }
+    if raw_buf.get(eq - 1) == 32 || raw_buf.get(eq + 1) == 32 || raw_buf.get(end - 1) == 32 {
+        return Err(1);
+    }
+
+    let mut key = String::new();
+    for i in start..eq {
+        let b = raw_buf.get(i);
+        if is_key_char(b) == 0 { return Err(1); }
+        key.push_byte(b);
+    }
+    let idx = schema.key_index.get_or(key.as_str(), -1);
+    if idx < 0 { return Err(2); }
+    if cfg.seen[idx] == 1 { return Err(3); }
+
+    let vlen = end - (eq + 1);
+    match schema.kinds[idx] {
+        ValueKind::Int => {
+            let mut vs = String::new();
+            for i in (eq + 1)..end { vs.push_byte(raw_buf.get(i)); }
+            let val = parse_i64_strict(vs.as_str())?;
+            if val < schema.min_i64[idx] || val > schema.max_i64[idx] { return Err(5); }
+            cfg.int_vals[idx] = val;
+            cfg.seen[idx] = 1;
+        }
+        ValueKind::Bool => {
+            let mut vs = String::new();
+            for i in (eq + 1)..end { vs.push_byte(raw_buf.get(i)); }
+            let bv = parse_bool_strict(vs.as_str())?;
+            cfg.bool_vals[idx] = if bv { 1 } else { 0 };
+            cfg.seen[idx] = 1;
+        }
+        ValueKind::Str => {
+            if vlen < schema.min_len[idx] || vlen > schema.max_len[idx] { return Err(5); }
+            let off = cfg.str_arena.len();
+            let mut vs = String::new();
+            for i in (eq + 1)..end {
+                let b = raw_buf.get(i);
+                cfg.str_arena.push_byte(b);
+                vs.push_byte(b);
+            }
+            if str_eq(key.as_str(), "log.level") == 1 && validate_log_level(vs.as_str()) == 0 {
+                return Err(5);
+            }
+            cfg.str_off[idx] = off;
+            cfg.str_len_v[idx] = vlen;
+            cfg.seen[idx] = 1;
+        }
+        ValueKind::Secret => {
+            // Reject whitespace inside secrets and enforce length bounds.
+            if vlen < schema.min_len[idx] || vlen > schema.max_len[idx] { return Err(7); }
+            let is_api = if str_eq(key.as_str(), "auth.api_key") == 1 { 1 } else { 0 };
+            let is_db = if str_eq(key.as_str(), "db.password") == 1 { 1 } else { 0 };
+            if is_api == 0 && is_db == 0 { return Err(7); }
+            // Pass caller-owned Buf directly as a param (no local Buf alias to auto-drop).
+            if is_api == 1 {
+                load_secret_range(raw_buf, eq + 1, end, api_key_buf)?;
+                cfg.api_key_set = true;
+            } else {
+                load_secret_range(raw_buf, eq + 1, end, db_pass_buf)?;
+                cfg.db_pass_set = true;
+            }
+            cfg.seen[idx] = 1;
+        }
+    };
+    Ok(())
+}
+
+// Strict parser over a raw `Buf`. On ANY error, wipes both secret Bufs before returning.
+fn parse_config_buf(
+    schema: &Schema,
+    raw_buf: Buf,
+    api_key_buf: Buf,
+    db_pass_buf: Buf,
+) -> Result<ParsedConfig, i32> {
+    let n = raw_buf.len();
+    if n < 0 || api_key_buf.len() < 0 || db_pass_buf.len() < 0 {
+        return Err(8);
+    }
+    if secure_clear_buf(api_key_buf).is_err() || secure_clear_buf(db_pass_buf).is_err() {
+        return Err(8);
+    }
+    let mut cfg = ParsedConfig::new(schema.count());
+
+    let mut start = 0;
+    let mut i = 0;
+    while i <= n {
+        let at_end = if i == n { 1 } else if raw_buf.get(i) == 10 { 1 } else { 0 };
+        if at_end == 1 {
+            let mut line_end = i;
+            if line_end > start && raw_buf.get(line_end - 1) == 13 {
+                line_end -= 1; // accept CRLF terminator
+            }
+            match parse_line_into(schema, raw_buf, start, line_end, &mut cfg, api_key_buf, db_pass_buf) {
+                Ok(_) => {}
+                Err(ec) => {
+                    wipe_secrets_on_err(api_key_buf, db_pass_buf);
+                    return Err(ec);
+                }
+            };
+            start = i + 1;
+        } else if raw_buf.get(i) == 13 {
+            // Bare CR without LF is forbidden.
+            if i + 1 >= n || raw_buf.get(i + 1) != 10 {
+                wipe_secrets_on_err(api_key_buf, db_pass_buf);
+                return Err(1);
+            }
+        } else if raw_buf.get(i) == 0 {
+            wipe_secrets_on_err(api_key_buf, db_pass_buf);
+            return Err(1);
+        }
+        i += 1;
+    }
+
+    // Apply defaults and enforce required fields.
+    let fc = schema.count();
+    for j in 0..fc {
+        if cfg.seen[j] == 0 {
+            if schema.has_default[j] == 1 {
+                match schema.kinds[j] {
+                    ValueKind::Int => {
+                        cfg.int_vals[j] = schema.def_i64[j];
+                        cfg.seen[j] = 1;
+                    }
+                    ValueKind::Bool => {
+                        cfg.bool_vals[j] = schema.def_bool[j];
+                        cfg.seen[j] = 1;
+                    }
+                    ValueKind::Str => {
+                        let off = cfg.str_arena.len();
+                        let doff = schema.def_off[j];
+                        let dlen = schema.def_len[j];
+                        let dsrc = schema.defs_arena.as_str();
+                        for k in 0..dlen {
+                            cfg.str_arena.push_byte(str_byte(dsrc, doff + k));
+                        }
+                        cfg.str_off[j] = off;
+                        cfg.str_len_v[j] = dlen;
+                        cfg.seen[j] = 1;
+                    }
+                    ValueKind::Secret => {}
+                };
+            } else if schema.required[j] == 1 {
+                wipe_secrets_on_err(api_key_buf, db_pass_buf);
+                return Err(6);
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+fn build_backend_schema() -> Schema {
+    let mut s = Schema::new();
+    // Secure defaults: loopback host, TLS enabled, no default secrets.
+    s.add_int("server.port", false, 1 as i64, 65535 as i64, true, 8080 as i64);
+    s.add_str("server.host", false, 1, 64, true, "127.0.0.1");
+    s.add_bool("server.tls_enabled", false, true, true);
+    s.add_int("worker.threads", true, 1 as i64, 256 as i64, false, 0 as i64);
+    s.add_int("worker.timeout_ms", false, 100 as i64, 300000 as i64, true, 5000 as i64);
+    s.add_int("queue.max_depth", false, 1 as i64, 1000000 as i64, true, 1024 as i64);
+    s.add_str("log.level", false, 1, 16, true, "info");
+    s.add_secret("auth.api_key", true, 16, 128);
+    s.add_secret("db.password", false, 8, 128);
+    s
+}
+
+fn str_contains(haystack: str, needle: str) -> bool {
+    let hn = str_len(haystack);
+    let nn = str_len(needle);
+    if nn <= 0 { return true; }
+    if nn > hn { return false; }
+    let lim = hn - nn;
+    for i in 0..=lim {
+        let mut ok = 1;
+        for j in 0..nn {
+            if str_byte(haystack, i + j) != str_byte(needle, j) {
+                ok = 0;
+                break;
+            }
+        }
+        if ok == 1 { return true; }
+    }
+    false
+}
+
+fn parse_str_helper(schema: &Schema, src: str, api_key_buf: Buf, db_pass_buf: Buf) -> Result<ParsedConfig, i32> {
+    let n = str_len(src);
+    let raw = buf_new(n + 1);
+    defer { raw.free(); }
+    load_str_into_buf(src, raw)?;
+    parse_config_buf(schema, raw, api_key_buf, db_pass_buf)
+}
+
+fn err_code_cfg(r: Result<ParsedConfig, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn test_valid_and_redaction() {
+    let schema = build_backend_schema();
+    let api_buf = buf_new(256);
+    defer { api_buf.free(); }
+    let db_buf = buf_new(256);
+    defer { db_buf.free(); }
+    let expect_buf = buf_new(256);
+    defer { expect_buf.free(); }
+
+    let cfg_txt = "# production backend config\r\nworker.threads=8\r\nlog.level=warn\r\nauth.api_key=sk_live_SUPER_SECRET_999\r\ndb.password=db_pw_s3cr3t!\r\n";
+    let r = parse_str_helper(&schema, cfg_txt, api_buf, db_buf);
+    assert(r.is_ok());
+    let cfg = match r {
+        Ok(c) => c,
+        Err(_) => { assert(false); ParsedConfig::new(0) }
+    };
+
+    // Defaults applied securely.
+    assert(cfg.get_int(&schema, "server.port").unwrap_or(-1 as i64) == (8080 as i64));
+    assert(cfg.get_bool(&schema, "server.tls_enabled").unwrap_or(false));
+    assert(cfg.get_int(&schema, "worker.threads").unwrap_or(-1 as i64) == (8 as i64));
+    assert(cfg.get_int(&schema, "worker.timeout_ms").unwrap_or(-1 as i64) == (5000 as i64));
+    assert(cfg.get_int(&schema, "queue.max_depth").unwrap_or(-1 as i64) == (1024 as i64));
+    assert(cfg.api_key_set && cfg.db_pass_set);
+
+    let mut host = String::new();
+    assert(cfg.copy_str(&schema, "server.host", &mut host));
+    assert(str_eq(host.as_str(), "127.0.0.1") == 1);
+    let mut lvl = String::new();
+    assert(cfg.copy_str(&schema, "log.level", &mut lvl));
+    assert(str_eq(lvl.as_str(), "warn") == 1);
+
+    // Constant-time secret check.
+    assert(load_str_into_buf("sk_live_SUPER_SECRET_999", expect_buf).is_ok());
+    assert(ct_eq_buf(api_buf, expect_buf));
+    assert(load_str_into_buf("sk_live_SUPER_SECRET_998", expect_buf).is_ok());
+    assert(!ct_eq_buf(api_buf, expect_buf));
+    assert(secure_clear_buf(expect_buf).is_ok());
+
+    // Redaction: neither secret value nor secret length may leak.
+    let mut dump = String::new();
+    cfg.format_redacted(&schema, &mut dump);
+    assert(str_contains(dump.as_str(), "auth.api_key=[REDACTED]\n"));
+    assert(str_contains(dump.as_str(), "db.password=[REDACTED]\n"));
+    assert(!str_contains(dump.as_str(), "sk_live_SUPER_SECRET_999"));
+    assert(!str_contains(dump.as_str(), "db_pw_s3cr3t!"));
+
+    // Explicit in-place wipe verification: all bytes read back as 0 BEFORE clear.
+    let klen = api_buf.len();
+    assert(klen == 24);
+    assert(secure_wipe_in_place(api_buf).unwrap_or(-1) == 24);
+    assert(api_buf.len() == 24);
+    for i in 0..klen {
+        assert(api_buf.get(i) == 0);
+    }
+    assert(secure_clear_buf(api_buf).is_ok());
+    assert(api_buf.len() == 0);
+    assert(secure_clear_buf(db_buf).unwrap_or(-1) == 13);
+    assert(db_buf.len() == 0);
+}
+
+fn test_invalid_and_zero_residue() {
+    let schema = build_backend_schema();
+    let api_buf = buf_new(256);
+    defer { api_buf.free(); }
+    let db_buf = buf_new(256);
+    defer { db_buf.free(); }
+
+    // Syntax errors.
+    assert(err_code_cfg(parse_str_helper(&schema, "no_equals_here", api_buf, db_buf)) == 1);
+    assert(err_code_cfg(parse_str_helper(&schema, "=value", api_buf, db_buf)) == 1);
+    assert(err_code_cfg(parse_str_helper(&schema, "worker.threads=", api_buf, db_buf)) == 1);
+    assert(err_code_cfg(parse_str_helper(&schema, "worker.threads =4", api_buf, db_buf)) == 1);
+    assert(err_code_cfg(parse_str_helper(&schema, "worker.threads= 4", api_buf, db_buf)) == 1);
+    assert(err_code_cfg(parse_str_helper(&schema, "worker.threads=4\rbad=1", api_buf, db_buf)) == 1);
+
+    // Embedded NUL byte in raw Buf rejected.
+    let nul_buf = buf_new(64);
+    defer { nul_buf.free(); }
+    assert(load_str_into_buf("worker.threads=4\n", nul_buf).is_ok());
+    assert(nul_buf.push(0) >= 0);
+    assert(err_code_cfg(parse_config_buf(&schema, nul_buf, api_buf, db_buf)) == 1);
+
+    // Unknown key, duplicate key, type mismatch, out-of-range, invalid log.level, missing required.
+    assert(err_code_cfg(parse_str_helper(&schema, "unknown.key=1\nworker.threads=2\nauth.api_key=0123456789abcdef", api_buf, db_buf)) == 2);
+    assert(err_code_cfg(parse_str_helper(&schema, "worker.threads=2\nworker.threads=4\nauth.api_key=0123456789abcdef", api_buf, db_buf)) == 3);
+    assert(err_code_cfg(parse_str_helper(&schema, "server.tls_enabled=yes\nworker.threads=2\nauth.api_key=0123456789abcdef", api_buf, db_buf)) == 4);
+    assert(err_code_cfg(parse_str_helper(&schema, "worker.threads=abc\nauth.api_key=0123456789abcdef", api_buf, db_buf)) == 4);
+    assert(err_code_cfg(parse_str_helper(&schema, "server.port=0\nworker.threads=2\nauth.api_key=0123456789abcdef", api_buf, db_buf)) == 5);
+    assert(err_code_cfg(parse_str_helper(&schema, "server.port=65536\nworker.threads=2\nauth.api_key=0123456789abcdef", api_buf, db_buf)) == 5);
+    assert(err_code_cfg(parse_str_helper(&schema, "log.level=trace\nworker.threads=2\nauth.api_key=0123456789abcdef", api_buf, db_buf)) == 5);
+    assert(err_code_cfg(parse_str_helper(&schema, "worker.threads=2\n", api_buf, db_buf)) == 6);
+    assert(err_code_cfg(parse_str_helper(&schema, "auth.api_key=0123456789abcdef\n", api_buf, db_buf)) == 6);
+    // Secret too short or containing whitespace.
+    assert(err_code_cfg(parse_str_helper(&schema, "worker.threads=2\nauth.api_key=tooshort", api_buf, db_buf)) == 7);
+    assert(err_code_cfg(parse_str_helper(&schema, "worker.threads=2\nauth.api_key=01234567 9abcdef", api_buf, db_buf)) == 7);
+
+    // Zero-residue check: secret parsed BEFORE a failing line MUST be wiped on error!
+    assert(err_code_cfg(parse_str_helper(
+        &schema,
+        "auth.api_key=sk_must_be_wiped_0001\ndb.password=pw_wiped_too\nworker.threads=999\n",
+        api_buf,
+        db_buf,
+    )) == 5);
+    assert(api_buf.len() == 0 && db_buf.len() == 0);
+
+    // Exact i64::MIN / i64::MAX / overflow checks.
+    let min_i64: i64 = -9223372036854775808;
+    let max_i64: i64 = 9223372036854775807;
+    assert(parse_i64_strict("-9223372036854775808").unwrap_or(0 as i64) == min_i64);
+    assert(parse_i64_strict("9223372036854775807").unwrap_or(0 as i64) == max_i64);
+    assert(err_code_i64(parse_i64_strict("9223372036854775808")) == 5);
+    assert(err_code_i64(parse_i64_strict("-9223372036854775809")) == 5);
+    assert(err_code_unit(if parse_bool_strict("1").is_err() { Ok(()) } else { Err(1) }) == 0);
+}
+
+fn main() -> i32 {
+    test_valid_and_redaction();
+    test_invalid_and_zero_residue();
+
+    let schema = build_backend_schema();
+    let sample = "server.port=9443\nworker.threads=4\nauth.api_key=sk_stress_token_0123456789\n";
+    for _ in 0..100 {
+        let raw = buf_new(128);
+        defer { raw.free(); }
+        let api_buf = buf_new(128);
+        defer { api_buf.free(); }
+        let db_buf = buf_new(128);
+        defer { db_buf.free(); }
+        assert(load_str_into_buf(sample, raw).is_ok());
+        let r = parse_config_buf(&schema, raw, api_buf, db_buf);
+        assert(r.is_ok());
+        let cfg = match r {
+            Ok(c) => c,
+            Err(_) => { assert(false); ParsedConfig::new(0) }
+        };
+        let mut dump = String::new();
+        cfg.format_redacted(&schema, &mut dump);
+        assert(!str_contains(dump.as_str(), "sk_stress_token_0123456789"));
+        assert(str_contains(dump.as_str(), "db.password=<unset>\n"));
+        assert(secure_clear_buf(api_buf).unwrap_or(-1) == 26);
+        assert(secure_clear_buf(db_buf).unwrap_or(-1) == 0);
+        assert(secure_clear_buf(raw).is_ok());
+    }
+    print_str("BACKEND_CONFIG PASS\n");
+    0
+}

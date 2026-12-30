@@ -1,0 +1,785 @@
+// Self-hosted Sting lexer (Stage "Component" of PLAN.md section 9).
+//
+// Usage: lexer <input> <output>
+//
+// Reads the input file as raw bytes (Buf), tokenizes it with the same rules
+// as compiler/src/lex.rs and writes one canonical record per line:
+//
+//   T <tag> <hexstart> <hexend> <line> <col> <extra> <scan>
+//
+//   tag       TokenKind index (docs/SELFHOST_LEXER.md): the declaration order
+//             of `TokenKind` in compiler/src/lex.rs
+//   hexstart  token start byte offset, lowercase hex  (Span.start)
+//   hexend    token end byte offset, exclusive         (Span.end)
+//   line col  1-indexed location of hexstart (span::line_col rules)
+//   extra     empty for keywords, punctuation and Eof;
+//             `_` for an Unsupported word;
+//             `<name>` for an identifier;
+//             decimal value for an integer;
+//             lowercase hex of the decoded bytes for a string
+//   scan      hexend - hexstart (cross-check: end must equal start + scan)
+//
+// On a lexical error the tokens produced before the error are still written,
+// followed by one line
+//
+//   E <errcode> <hexstart> <hexend> <line> <col> <scan> <detail>
+//
+// (same span/line/col semantics as a token record; line/col are those of
+// hexstart, as CompileError::render reports them) and the process exits 1.
+// Exit 0 means a complete token stream ending in the Eof token.
+//
+// Input is handled as bytes. Non-ASCII bytes are never decoded as UTF-8; each
+// one is rejected as its own error, like the Rust oracle's `c as u32 > 127`.
+// `detail` equals the oracle message except where that message would embed
+// a non-ASCII character; see docs/SELFHOST_LEXER.md.
+
+mod ops;
+
+struct Lexer {
+    src: Buf,
+    out: Buf,
+    pos: i32,
+    line: i32,
+    col: i32,
+}
+
+fn new_lexer(src: Buf) -> Lexer {
+    let lx: Lexer = Lexer { src: src, out: buf_new(4194304), pos: 0, line: 1, col: 1 };
+    return lx;
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+// Byte at p, or -1 at end of input / negative p.
+fn peek_at(src: Buf, p: i32) -> i32 {
+    if p < 0 {
+        return -1;
+    }
+    if p >= buf_len(src) {
+        return -1;
+    }
+    return buf_get(src, p);
+}
+
+fn is_space(b: i32) -> i32 {
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_ident_start(b: i32) -> i32 {
+    if b >= 65 && b <= 90 {
+        return 1;
+    }
+    if b >= 97 && b <= 122 {
+        return 1;
+    }
+    if b == 95 {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_ident_cont(b: i32) -> i32 {
+    if is_ident_start(b) == 1 {
+        return 1;
+    }
+    if b >= 48 && b <= 57 {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_digit(b: i32) -> i32 {
+    if b >= 48 && b <= 57 {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_alpha(b: i32) -> i32 {
+    if b >= 65 && b <= 90 {
+        return 1;
+    }
+    if b >= 97 && b <= 122 {
+        return 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Output formatting
+// ---------------------------------------------------------------------------
+
+fn push_hex_digit(out: Buf, d: i32) -> i32 {
+    if d < 10 {
+        return buf_push(out, 48 + d);
+    }
+    return buf_push(out, 87 + d);
+}
+
+fn push_hex_byte(out: Buf, b: i32) -> i32 {
+    let hi: i32 = b / 16;
+    if push_hex_digit(out, hi) != 0 {
+        return -1;
+    }
+    return push_hex_digit(out, b - hi * 16);
+}
+
+// Decimal digits of v (v >= 0), most significant first. Count digits, then
+// divide by 10^(count-1) down to 1.
+fn push_dec(out: Buf, v: i32) -> i32 {
+    if v == 0 {
+        return buf_push(out, 48);
+    }
+    let mut count: i32 = 0;
+    let mut x: i32 = v;
+    while x > 0 {
+        x = x / 10;
+        count = count + 1;
+    }
+    let mut scale: i32 = 1;
+    let mut k: i32 = 1;
+    while k < count {
+        scale = scale * 10;
+        k = k + 1;
+    }
+    let mut rest: i32 = v;
+    while scale > 0 {
+        let d: i32 = rest / scale;
+        rest = rest - d * scale;
+        if buf_push(out, 48 + d) != 0 {
+            return -1;
+        }
+        scale = scale / 10;
+    }
+    return 0;
+}
+
+fn push_hex(out: Buf, v: i32) -> i32 {
+    if v == 0 {
+        return buf_push(out, 48);
+    }
+    let mut count: i32 = 0;
+    let mut x: i32 = v;
+    while x > 0 {
+        x = x / 16;
+        count = count + 1;
+    }
+    let mut scale: i32 = 1;
+    let mut k: i32 = 1;
+    while k < count {
+        scale = scale * 16;
+        k = k + 1;
+    }
+    let mut rest: i32 = v;
+    while scale > 0 {
+        let d: i32 = rest / scale;
+        rest = rest - d * scale;
+        if push_hex_digit(out, d) != 0 {
+            return -1;
+        }
+        scale = scale / 16;
+    }
+    return 0;
+}
+
+fn push_sp(out: Buf) -> i32 {
+    return buf_push(out, 32);
+}
+
+fn push_str(out: Buf, s: str) -> i32 {
+    let mut k: i32 = 0;
+    while 1 == 1 {
+        let c: i32 = str_byte(s, k);
+        if c < 0 {
+            return 0;
+        }
+        if buf_push(out, c) != 0 {
+            return -1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn push_src_range(out: Buf, src: Buf, s: i32, e: i32) -> i32 {
+    let mut p: i32 = s;
+    while p < e {
+        if buf_push(out, buf_get(src, p)) != 0 {
+            return -1;
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+
+// Printable ASCII as itself; anything else as `u+XX` (two lowercase hex
+// digits of the byte). Used in error details.
+fn push_ascii_char(out: Buf, b: i32) -> i32 {
+    if b >= 32 && b < 127 {
+        return buf_push(out, b);
+    }
+    if push_str(out, "u+") != 0 { return -1; }
+    let hi: i32 = b / 16;
+    if push_hex_digit(out, hi) != 0 { return -1; }
+    return push_hex_digit(out, b - hi * 16);
+}
+
+// Record prefix: "T|E <tag> <hexstart> <hexend> <line> <col> ".
+// line/col are those of `start`, passed by the caller (for tokens they are
+// the lexer's line/col at the token start; for errors the error-start
+// line/col).
+fn record_head(lx: &mut Lexer, kind: i32, tag: i32, start: i32, end: i32, line: i32, col: i32) -> i32 {
+    let out: Buf = lx.out;
+    if buf_push(out, kind) != 0 { return -1; }
+    if push_sp(out) != 0 { return -1; }
+    if push_dec(out, tag) != 0 { return -1; }
+    if push_sp(out) != 0 { return -1; }
+    if push_hex(out, start) != 0 { return -1; }
+    if push_sp(out) != 0 { return -1; }
+    if push_hex(out, end) != 0 { return -1; }
+    if push_sp(out) != 0 { return -1; }
+    if push_dec(out, line) != 0 { return -1; }
+    if push_sp(out) != 0 { return -1; }
+    if push_dec(out, col) != 0 { return -1; }
+    if push_sp(out) != 0 { return -1; }
+    return 0;
+}
+
+// " <scan>\n" (token records: the extra field was written between the
+// record prefix and this suffix).
+fn record_tail(lx: &mut Lexer, span_len: i32) -> i32 {
+    let out: Buf = lx.out;
+    if push_sp(out) != 0 { return -1; }
+    if push_hex(out, span_len) != 0 { return -1; }
+    return buf_push(out, 10);
+}
+
+// "<scan> " (error records: record_head already wrote the trailing space).
+fn record_err_scan(lx: &mut Lexer, span_len: i32) -> i32 {
+    let out: Buf = lx.out;
+    if push_hex(out, span_len) != 0 { return -1; }
+    return push_sp(out);
+}
+
+// ---------------------------------------------------------------------------
+// Token tags (TokenKind declaration order in compiler/src/lex.rs)
+// ---------------------------------------------------------------------------
+
+// keywords: 0 fn, 1 let, 2 mut, 3 return, 4 if, 5 else, 6 while, 7 struct,
+//   8 enum, 9 match, 10 mod, 11 pub, 12 extern, 13 trait, 14 impl, 15 for,
+//   16 self, 17 comptime, 18 spawn, 19 requires, 20 ensures
+// 21 Ident, 22 Int, 23 Str, 24 Unsupported
+// 25 ( 26 ) 27 { 28 } 29 [ 30 ] 31 -> 32 => 33 : 34 :: 35 . 36 ; 37 , 38 =
+// 39 == 40 != 41 < 42 <= 43 > 44 >= 45 + 46 - 47 * 48 / 49 & 50 &&
+// 51 || 52 ! 53 break 54 continue 55 % 56 bool 57 true 58 false 59 ? 60 Eof
+// 61 | (single pipe) 62 ^ (caret) 63 .. (dotdot) 64 in (keyword)
+
+// Emit a token record. `line`/`col` are the token start's location.
+// Returns 0 or -1 if the output buffer failed.
+fn emit_tok(lx: &mut Lexer, tag: i32, extra: i32, start: i32, end: i32, line: i32, col: i32) -> i32 {
+    if record_head(lx, 84, tag, start, end, line, col) != 0 {
+        return -1;
+    }
+    let out: Buf = lx.out;
+    if tag == 21 {
+        if push_src_range(out, lx.src, start, end) != 0 { return -1; }
+    } else if tag == 22 {
+        if push_dec(out, extra) != 0 { return -1; }
+    } else if tag == 23 {
+        if push_string_hex(lx, start, end) != 0 { return -1; }
+    } else if tag == 24 {
+        if buf_push(out, 95) != 0 { return -1; }
+    }
+    // keywords, punctuation, Eof: empty extra
+    return record_tail(lx, end - start);
+}
+
+// Decoded bytes of the string literal src[start..end) (which lexed cleanly,
+// so escapes are only \\n \\r \\t \\\\ \\") as lowercase hex.
+fn push_string_hex(lx: &mut Lexer, start: i32, end: i32) -> i32 {
+    let mut p: i32 = start + 1;
+    let last: i32 = end - 1;
+    let out: Buf = lx.out;
+    while p < last {
+        let b: i32 = buf_get(lx.src, p);
+        if b == 92 {
+            let e: i32 = buf_get(lx.src, p + 1);
+            let d: i32 = decode_escape(e);
+            if push_hex_byte(out, d) != 0 { return -1; }
+            p = p + 2;
+        } else {
+            if push_hex_byte(out, b) != 0 { return -1; }
+            p = p + 1;
+        }
+    }
+    return 0;
+}
+
+fn decode_escape(e: i32) -> i32 {
+    if e == 110 { return 10; }
+    if e == 114 { return 13; }
+    if e == 116 { return 9; }
+    if e == 92 { return 92; }
+    if e == 34 { return 34; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Error records: "E <code> <hexstart> <hexend> <line> <col> <scan> <detail>\n"
+// ---------------------------------------------------------------------------
+
+// Emit an error record and return 1 (the lexical-error exit code).
+// `line`/`col` are the location of the error span start.
+fn fail(lx: &mut Lexer, code: i32, start: i32, end: i32, line: i32, col: i32, detail: i32) -> i32 {
+    record_head(lx, 69, 0, start, end, line, col);
+    record_err_scan(lx, end - start);
+    let out: Buf = lx.out;
+    let src: Buf = lx.src;
+    if detail == 1 {
+        push_str(out, "unterminated block comment");
+    } else if detail == 2 {
+        push_str(out, "non-ASCII character; identifiers must be ASCII");
+    } else if detail == 3 {
+        push_str(out, "unsupported syntax: only decimal integer literals are in this compiler slice");
+    } else if detail == 4 {
+        push_str(out, "invalid integer suffix");
+    } else if detail == 5 {
+        push_str(out, "unsupported syntax: floating-point literals are not in this compiler slice");
+    } else if detail == 6 {
+        push_str(out, "unterminated string literal");
+    } else if detail == 7 {
+        push_str(out, "unexpected character `");
+        push_ascii_char(out, peek_at(src, start));
+        push_str(out, "`");
+    } else if detail == 8 {
+        push_str(out, "unsupported syntax `..`; ranges and struct-update syntax are not in this compiler slice");
+    } else if detail == 9 {
+        push_str(out, "unsupported syntax: unknown string escape `\\");
+        push_ascii_char(out, peek_at(src, start + 1));
+        push_str(out, "`");
+    } else if detail == 10 {
+        push_str(out, "unsupported syntax `");
+        push_ascii_char(out, peek_at(src, start));
+        push_str(out, "`");
+    } else if detail == 12 {
+        push_str(out, "unsupported syntax: character literals are not in this compiler slice");
+    } else if detail == 13 {
+        push_str(out, "unsupported syntax `|`");
+    }
+    if buf_push(lx.out, 10) != 0 {
+        return 4;
+    }
+    return 1;
+}
+
+// "integer literal `<digits>` does not fit in i32" with digits from src.
+fn fail_overflow(lx: &mut Lexer, start: i32, end: i32, line: i32, col: i32) -> i32 {
+    record_head(lx, 69, 0, start, end, line, col);
+    record_err_scan(lx, end - start);
+    let out: Buf = lx.out;
+    push_str(out, "integer literal `");
+    push_src_range(out, lx.src, start, end);
+    push_str(out, "` does not fit in i32");
+    if buf_push(lx.out, 10) != 0 {
+        return 4;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+// Entry point for the driver: Sting has no argv access in this slice, so the
+// driver (selfhost/lexer/driver.tmpl.sting) compiles the two literal paths in.
+// Return codes: 0 complete the token stream, 1 lexical error (still written
+// as records), 3 input/output file failure, 4 output buffer failure.
+pub fn lex_file(input_path: str, output_path: str) -> i32 {
+    let src: Buf = buf_from_file(input_path, 4194304);
+    if buf_len(src) < 0 {
+        return 3;
+    }
+    let mut lx: Lexer = new_lexer(src);
+    let code: i32 = lex_all(&mut lx, output_path);
+    buf_free(src);
+    return code;
+}
+
+// Returns 0 after writing a complete token stream, 1 after a lexical error
+// (both written to the output file), or 3/4/70 on internal failure.
+fn lex_all(lx: &mut Lexer, output_path: str) -> i32 {
+    let mut status: i32 = 0;
+    let mut done: i32 = 0;
+    while done == 0 {
+        let tr: i32 = skip_trivia(lx);
+        if tr != 0 {
+            status = tr;
+            done = 1;
+        } else {
+            let st: i32 = lx.pos;
+            let b: i32 = peek_at(lx.src, st);
+            if b < 0 {
+                emit_tok(lx, 60, 0, st, st, lx.line, lx.col);
+                done = 1;
+            } else if b > 127 {
+                // Match the Rust oracle's UTF-8 char span width.
+                let mut w: i32 = 1;
+                if b >= 240 {
+                    w = 4;
+                } else if b >= 224 {
+                    w = 3;
+                } else if b >= 192 {
+                    w = 2;
+                }
+                let n: i32 = buf_len(lx.src);
+                if st + w > n {
+                    w = n - st;
+                }
+                lx.pos = st + w;
+                fail(lx, 2, st, lx.pos, lx.line, lx.col, 2);
+                status = 1;
+                done = 1;
+            } else if is_ident_start(b) == 1 {
+                let r: i32 = ident_or_kw(lx);
+                if r != 0 {
+                    status = 1;
+                    done = 1;
+                }
+            } else if is_digit(b) == 1 {
+                let r: i32 = number(lx);
+                if r != 0 {
+                    status = 1;
+                    done = 1;
+                }
+            } else {
+                let r: i32 = punct(lx);
+                if r != 0 {
+                    status = 1;
+                    done = 1;
+                }
+            }
+        }
+    }
+    if buf_len(lx.out) < 0 {
+        return 4;
+    }
+    if buf_write_file(output_path, lx.out) != 0 {
+        return 3;
+    }
+    return status;
+}
+
+// ---------------------------------------------------------------------------
+// Position tracking
+// ---------------------------------------------------------------------------
+
+// Advance lx.pos by one byte and update line/col (span::line_col rules):
+// `\n` -> next line, col 1; `\r` -> column unchanged; anything else +1.
+fn bump(lx: &mut Lexer) -> i32 {
+    let b: i32 = buf_get(lx.src, lx.pos);
+    lx.pos = lx.pos + 1;
+    track(lx, b);
+    return b;
+}
+
+fn track(lx: &mut Lexer, b: i32) -> i32 {
+    if b == 10 {
+        lx.line = lx.line + 1;
+        lx.col = 1;
+    } else if b != 13 {
+        lx.col = lx.col + 1;
+    }
+    return 0;
+}
+
+// Skip whitespace and comments. Returns 0 (lx.pos at the next significant
+// byte or end of input) or 1 after emitting an error.
+fn skip_trivia(lx: &mut Lexer) -> i32 {
+    let src: Buf = lx.src;
+    let mut again: i32 = 1;
+    while again != 0 {
+        again = 0;
+        let mut ws: i32 = is_space(peek_at(src, lx.pos));
+        while ws == 1 {
+            bump(lx);
+            ws = is_space(peek_at(src, lx.pos));
+        }
+        let a: i32 = peek_at(src, lx.pos);
+        let b2: i32 = peek_at(src, lx.pos + 1);
+        if a == 47 && b2 == 47 {
+            // `//` line comment: runs to and includes the next `\n`
+            bump(lx);
+            bump(lx);
+            let mut go: i32 = 1;
+            while go == 1 {
+                let d: i32 = peek_at(src, lx.pos);
+                if d < 0 {
+                    go = 0;
+                } else {
+                    bump(lx);
+                    if d == 10 {
+                        go = 0;
+                    }
+                }
+            }
+            again = 1;
+        } else if a == 47 && b2 == 42 {
+            // nested `/* ... */`
+            let start: i32 = lx.pos;
+            let sl: i32 = lx.line;
+            let sc: i32 = lx.col;
+            bump(lx);
+            bump(lx);
+            let mut depth: i32 = 1;
+            while depth > 0 {
+                let p: i32 = peek_at(src, lx.pos);
+                if p < 0 {
+                    return fail(lx, 1, start, lx.pos, sl, sc, 1);
+                }
+                let q: i32 = peek_at(src, lx.pos + 1);
+                if p == 47 && q == 42 {
+                    bump(lx);
+                    bump(lx);
+                    depth = depth + 1;
+                } else if p == 42 && q == 47 {
+                    bump(lx);
+                    bump(lx);
+                    depth = depth - 1;
+                } else {
+                    bump(lx);
+                }
+            }
+            again = 1;
+        } else {
+            again = 0;
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// ident_or_kw
+// ---------------------------------------------------------------------------
+
+// lx.pos at an identifier start byte. Emits one token; returns 0.
+fn ident_or_kw(lx: &mut Lexer) -> i32 {
+    let start: i32 = lx.pos;
+    let sl: i32 = lx.line;
+    let sc: i32 = lx.col;
+    while is_ident_cont(peek_at(lx.src, lx.pos)) == 1 {
+        bump(lx);
+    }
+    let end: i32 = lx.pos;
+    let tag: i32 = ops::classify(lx.src, start, end);
+    emit_tok(lx, tag, 0, start, end, sl, sc);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// number
+// ---------------------------------------------------------------------------
+
+// lx.pos at an ASCII digit. Emits one Int token or one error; returns 0/1.
+fn number(lx: &mut Lexer) -> i32 {
+    let start: i32 = lx.pos;
+    let sl: i32 = lx.line;
+    let sc: i32 = lx.col;
+    while is_digit(peek_at(lx.src, lx.pos)) == 1 {
+        bump(lx);
+    }
+    let end: i32 = lx.pos;
+    let c: i32 = peek_at(lx.src, end);
+    if c >= 0 {
+        if c == 120 || c == 88 || c == 98 || c == 66 || c == 111 || c == 79 {
+            lx.pos = end + 1;
+            return fail(lx, 3, start, end + 1, sl, sc, 3);
+        }
+        if is_alpha(c) == 1 || c == 95 {
+            lx.pos = end + 1;
+            return fail(lx, 4, start, end + 1, sl, sc, 4);
+        }
+        if c == 46 {
+            // `1..n`: a `..` after digits is the range operator, not a
+            // floating-point literal. A single dot still fails as float.
+            if peek_at(lx.src, end + 1) != 46 {
+                lx.pos = end + 1;
+                return fail(lx, 5, start, end + 1, sl, sc, 5);
+            }
+        }
+    }
+    let v: i32 = parse_i32(lx.src, start, end);
+    if v < 0 {
+        return fail_overflow(lx, start, end, sl, sc);
+    }
+    emit_tok(lx, 22, v, start, end, sl, sc);
+    return 0;
+}
+
+// Parse src[s..e) (all ASCII digits) as decimal i32. Returns -1 on overflow.
+fn parse_i32(src: Buf, s: i32, e: i32) -> i32 {
+    let mut v: i32 = 0;
+    let mut p: i32 = s;
+    while p < e {
+        let d: i32 = buf_get(src, p) - 48;
+        if v > 214748364 {
+            return -1;
+        }
+        if v == 214748364 && d > 7 {
+            return -1;
+        }
+        v = v * 10 + d;
+        p = p + 1;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// punctuation / operators / string literal
+// ---------------------------------------------------------------------------
+
+// lx.pos at a byte that starts no identifier, digit or non-ASCII byte.
+// Returns 0 (token or Eof-less) or 1 (error emitted).
+fn punct(lx: &mut Lexer) -> i32 {
+    let start: i32 = lx.pos;
+    let sl: i32 = lx.line;
+    let sc: i32 = lx.col;
+    let c: i32 = buf_get(lx.src, start);
+    lx.pos = start + 1;
+    track(lx, c);
+    let mut tag: i32 = 0;
+
+    if c == 40 { tag = 25; }                                       // (
+    else if c == 41 { tag = 26; }                                  // )
+    else if c == 123 { tag = 27; }                                 // {
+    else if c == 125 { tag = 28; }                                 // }
+    else if c == 91 { tag = 29; }                                  // [
+    else if c == 93 { tag = 30; }                                  // ]
+    else if c == 59 { tag = 36; }                                  // ;
+    else if c == 44 { tag = 37; }                                  // ,
+    else if c == 43 { tag = 45; }                                  // +
+    else if c == 42 { tag = 47; }                                  // *
+    else if c == 47 { tag = 48; }                                  // /
+    else if c == 37 { tag = 55; }                                  // %
+    else if c == 63 { tag = 59; }                                  // ?
+    else if c == 58 {                                              // : or ::
+        if peek_at(lx.src, lx.pos) == 58 {
+            bump(lx);
+            tag = 34;
+        } else {
+            tag = 33;
+        }
+    } else if c == 46 {                                            // . or ..
+        if peek_at(lx.src, lx.pos) == 46 {
+            bump(lx);
+            tag = 63;
+        } else {
+            tag = 35;
+        }
+    } else if c == 45 {                                            // - or ->
+        if peek_at(lx.src, lx.pos) == 62 {
+            bump(lx);
+            tag = 31;
+        } else {
+            tag = 46;
+        }
+    } else if c == 61 {                                            // =, ==, =>
+        let n: i32 = peek_at(lx.src, lx.pos);
+        if n == 61 {
+            bump(lx);
+            tag = 39;
+        } else if n == 62 {
+            bump(lx);
+            tag = 32;
+        } else {
+            tag = 38;
+        }
+    } else if c == 33 {                                            // ! or !=
+        if peek_at(lx.src, lx.pos) == 61 {
+            bump(lx);
+            tag = 40;
+        } else {
+            tag = 52;
+        }
+    } else if c == 60 {                                            // < or <=
+        if peek_at(lx.src, lx.pos) == 61 {
+            bump(lx);
+            tag = 42;
+        } else {
+            tag = 41;
+        }
+    } else if c == 62 {                                            // > or >=
+        if peek_at(lx.src, lx.pos) == 61 {
+            bump(lx);
+            tag = 44;
+        } else {
+            tag = 43;
+        }
+    } else if c == 38 {                                            // & or &&
+        if peek_at(lx.src, lx.pos) == 38 {
+            bump(lx);
+            tag = 50;
+        } else {
+            tag = 49;
+        }
+    } else if c == 124 {                                           // || or |
+        if peek_at(lx.src, lx.pos) == 124 {
+            bump(lx);
+            tag = 51;
+        } else {
+            tag = 61;
+        }
+    } else if c == 94 {                                            // ^
+        tag = 62;
+    } else if c == 34 {                                            // string literal
+        return string_lit(lx, start, sl, sc);
+    } else if c == 39 {                                            // '
+        return fail(lx, 12, start, start + 1, sl, sc, 12);
+    } else if c == 35 || c == 64 || c == 36 || c == 92 || c == 126 {
+        return fail(lx, 8, start, start + 1, sl, sc, 10);
+    } else {
+        return fail(lx, 9, start, start + 1, sl, sc, 7);
+    }
+    emit_tok(lx, tag, 0, start, lx.pos, sl, sc);
+    return 0;
+}
+
+// String literal; the opening quote was consumed by punct and lx.pos is just
+// past it. Returns 0 after emitting a Str token, or 1 after an error.
+fn string_lit(lx: &mut Lexer, start: i32, sl: i32, sc: i32) -> i32 {
+    while 1 == 1 {
+        let p: i32 = lx.pos;
+        let b: i32 = peek_at(lx.src, p);
+        if b < 0 {
+            return fail(lx, 6, start, p, sl, sc, 6);
+        }
+        if b == 10 || b == 13 {
+            return fail(lx, 6, start, p, sl, sc, 6);
+        }
+        if b == 92 {
+            bump(lx);
+            let e: i32 = peek_at(lx.src, lx.pos);
+            if e == 110 || e == 114 || e == 116 || e == 92 || e == 34 {
+                bump(lx);
+            } else if e < 0 || e == 10 || e == 13 {
+                return fail(lx, 6, start, lx.pos, sl, sc, 6);
+            } else {
+                // span starts at the backslash; its location is computed by
+                // walking from the token start to p is unnecessary since the
+                // string is single-line: col at p = sc + (p - start).
+                return fail(lx, 9, p, p + 2, sl, sc + (p - start), 9);
+            }
+        } else if b == 34 {
+            bump(lx);
+            emit_tok(lx, 23, 0, start, lx.pos, sl, sc);
+            return 0;
+        } else {
+            bump(lx);
+        }
+    }
+    return 0;
+}

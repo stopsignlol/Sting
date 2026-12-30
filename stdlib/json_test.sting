@@ -1,0 +1,191 @@
+// stdlib/json_test.sting
+// Test harness for stdlib/json.sting (strict RFC 8259 validator + stats parser).
+mod json;
+
+fn check_valid(s: str, max_depth: i32, want: json::JsonStats) {
+    match json::validate_json(s, max_depth) {
+        Ok(got) => {
+            assert(got == want);
+            assert(got.values == got.objects + got.arrays + got.strings + got.numbers + got.bools + got.nulls);
+        },
+        Err(e) => {
+            print_str("unexpected json error ");
+            print_i32(e);
+            print_str(" for: ");
+            println(s);
+            assert(false);
+        },
+    }
+}
+
+fn check_valid_any(s: str, max_depth: i32) {
+    match json::validate_json(s, max_depth) {
+        Ok(got) => {
+            assert(got.values == got.objects + got.arrays + got.strings + got.numbers + got.bools + got.nulls);
+        },
+        Err(e) => {
+            print_str("unexpected json error ");
+            print_i32(e);
+            print_str(" for: ");
+            println(s);
+            assert(false);
+        },
+    }
+}
+
+fn check_invalid(s: str, max_depth: i32, want_err: i32) {
+    match json::validate_json(s, max_depth) {
+        Ok(_) => {
+            print_str("expected json error ");
+            print_i32(want_err);
+            print_str(" but passed: ");
+            println(s);
+            assert(false);
+        },
+        Err(e) => {
+            if e != want_err {
+                print_str("wrong json error: got ");
+                print_i32(e);
+                print_str(" want ");
+                print_i32(want_err);
+                print_str(" for: ");
+                println(s);
+            }
+            assert(e == want_err);
+        },
+    }
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+
+    // 1. Valid RFC 8259 scalar and container vectors with exact JsonStats checks.
+    check_valid("null", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 0, numbers: 0, bools: 0, nulls: 1, max_depth_seen: 0 });
+    check_valid("true", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 0, numbers: 0, bools: 1, nulls: 0, max_depth_seen: 0 });
+    check_valid("false", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 0, numbers: 0, bools: 1, nulls: 0, max_depth_seen: 0 });
+    check_valid("0", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 0, numbers: 1, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("-0", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 0, numbers: 1, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("42", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 0, numbers: 1, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("-123.456e+7", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 0, numbers: 1, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("1E-10", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 0, numbers: 1, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("0.0", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 0, numbers: 1, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("\"\"", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 1, numbers: 0, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("\"hello\\nworld\"", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 1, numbers: 0, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 1, numbers: 0, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("\"\\u0041\\u00e9\\uD83D\\uDE00\"", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 1, numbers: 0, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid("\"utf8: café 😀\"", 0, json::JsonStats { values: 1, objects: 0, arrays: 0, strings: 1, numbers: 0, bools: 0, nulls: 0, max_depth_seen: 0 });
+    check_valid(" \t\r\n { } \r\n\t ", 1, json::JsonStats { values: 1, objects: 1, arrays: 0, strings: 0, numbers: 0, bools: 0, nulls: 0, max_depth_seen: 1 });
+    check_valid("[]", 1, json::JsonStats { values: 1, objects: 0, arrays: 1, strings: 0, numbers: 0, bools: 0, nulls: 0, max_depth_seen: 1 });
+    check_valid("[1, \"a\", true, false, null, {}, []]", 2, json::JsonStats { values: 8, objects: 1, arrays: 2, strings: 1, numbers: 1, bools: 2, nulls: 1, max_depth_seen: 2 });
+    check_valid("{\"k1\": [1, 2], \"k2\": {\"nested\": true}, \"k3\": null}", 3, json::JsonStats { values: 7, objects: 2, arrays: 1, strings: 0, numbers: 2, bools: 1, nulls: 1, max_depth_seen: 2 });
+    check_valid("[[[[0]]]]", 4, json::JsonStats { values: 5, objects: 0, arrays: 4, strings: 0, numbers: 1, bools: 0, nulls: 0, max_depth_seen: 4 });
+    check_valid_any("{\"unicode\":\"\\u0000\\u001F\\uFFFF\"}", 2);
+    passed += 20;
+
+    // 2. Invalid RFC 8259 vectors: empty, whitespace, trailing garbage.
+    check_invalid("", 8, 2);
+    check_invalid("   \t\r\n  ", 8, 2);
+    check_invalid("true false", 8, 4);
+    check_invalid("123 456", 8, 4);
+    check_invalid("{}[]", 8, 4);
+    check_invalid("\"a\"x", 8, 4);
+    let mut vtab_json = String::new();
+    vtab_json.push_byte(0x0B);
+    vtab_json.push_str("1");
+    check_invalid(vtab_json.as_str(), 8, 3);
+    let mut ff_json = String::new();
+    ff_json.push_byte(0x0C);
+    ff_json.push_str("null");
+    check_invalid(ff_json.as_str(), 8, 3);
+    passed += 8;
+
+    // 3. Invalid UTF-8 bytes.
+    let mut bad_utf8 = String::from("\"");
+    bad_utf8.push_byte(0xFF);
+    bad_utf8.push_str("\"");
+    check_invalid(bad_utf8.as_str(), 8, 1);
+    let mut overlong = String::from("\"");
+    overlong.push_byte(0xC0);
+    overlong.push_byte(0xAF);
+    overlong.push_str("\"");
+    check_invalid(overlong.as_str(), 8, 1);
+    passed += 2;
+
+    // 4. Depth limit enforcement.
+    check_invalid("0", -1, 5);
+    check_invalid("[]", 0, 5);
+    check_invalid("{}", 0, 5);
+    check_invalid("[[]]", 1, 5);
+    check_invalid("{\"a\":{\"b\":1}}", 1, 5);
+    check_invalid("[[[[0]]]]", 3, 5);
+    passed += 6;
+
+    // 5. Strict string escapes, raw CTL, and UTF-16 surrogate checks.
+    check_invalid("\"unterminated", 8, 6);
+    check_invalid("\"raw\nnewline\"", 8, 6);
+    check_invalid("\"raw\ttab\"", 8, 6);
+    let mut raw_ctl = String::from("\"");
+    raw_ctl.push_byte(0x01);
+    raw_ctl.push_str("\"");
+    check_invalid(raw_ctl.as_str(), 8, 6);
+    check_invalid("\"bad\\x20\"", 8, 7);
+    check_invalid("\"bad\\'\"", 8, 7);
+    check_invalid("\"bad\\a\"", 8, 7);
+    check_invalid("\"bad\\u12\"", 8, 7);
+    check_invalid("\"bad\\u123g\"", 8, 7);
+    check_invalid("\"\\uD800\"", 8, 8);          // lone high surrogate
+    check_invalid("\"\\uD800a\"", 8, 8);         // high surrogate not followed by \u
+    check_invalid("\"\\uD800\\u0041\"", 8, 8);   // high surrogate + BMP
+    check_invalid("\"\\uD800\\uD800\"", 8, 8);   // high surrogate + high surrogate
+    check_invalid("\"\\uDC00\"", 8, 8);          // lone low surrogate
+    check_invalid("\"\\uDFFF\"", 8, 8);          // lone low surrogate end
+    check_invalid("\"\\uD83D\\u\"", 8, 8);       // truncated low surrogate escape
+    passed += 16;
+
+    // 6. Strict number grammar.
+    check_invalid("01", 8, 9);
+    check_invalid("-01", 8, 9);
+    check_invalid("00", 8, 9);
+    check_invalid("[01]", 8, 9);
+    check_invalid("+1", 8, 3);
+    check_invalid("1.", 8, 9);
+    check_invalid("0.", 8, 9);
+    check_invalid(".5", 8, 3);
+    check_invalid("-.5", 8, 9);
+    check_invalid("-", 8, 9);
+    check_invalid("1e", 8, 9);
+    check_invalid("1e+", 8, 9);
+    check_invalid("1e-", 8, 9);
+    check_invalid("1E", 8, 9);
+    check_invalid("1e2.3", 8, 4);
+    check_invalid("NaN", 8, 3);
+    check_invalid("Infinity", 8, 3);
+    check_invalid("-Infinity", 8, 9);
+    check_invalid("0x10", 8, 4);
+    passed += 19;
+
+    // 7. Strict literals and container syntax.
+    check_invalid("True", 8, 3);
+    check_invalid("FALSE", 8, 3);
+    check_invalid("Null", 8, 3);
+    check_invalid("tru", 8, 10);
+    check_invalid("fals", 8, 10);
+    check_invalid("nul", 8, 10);
+    check_invalid("[1,]", 8, 11);
+    check_invalid("[,1]", 8, 3);
+    check_invalid("[1,,2]", 8, 3);
+    check_invalid("[1 2]", 8, 3);
+    check_invalid("[", 8, 2);
+    check_invalid("{\"a\":1,}", 8, 11);
+    check_invalid("{a:1}", 8, 13);
+    check_invalid("{'a':1}", 8, 13);
+    check_invalid("{\"a\" 1}", 8, 12);
+    check_invalid("{\"a\":}", 8, 3);
+    check_invalid("{", 8, 2);
+    passed += 17;
+
+    print_str("json_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

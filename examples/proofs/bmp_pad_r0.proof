@@ -1,0 +1,22 @@
+# BMP row padding, case r = 0 (PLAN.md section 5 item 5).
+# Unpadded row length n = 4q + r with r = 0; padding is 0.
+# Then n + pad = 4q.
+# This is one of four polynomial identities only. It does not verify the
+# quotient/remainder computation, checked machine arithmetic or buffer checks.
+# Expected outcome: proved
+proposition: n + pad = 4*q
+types: q: int, r: int, n: int, pad: int
+assumption h_n: n = 4*q + r
+assumption h_r: r = 0
+assumption h_pad: pad = 0
+certificate: 22b5496922e1d8f8db43e06d44d1836ef47d1b677a0583d5909dc89924d179c3
+steps:
+  s1: 4*q = 4*q by refl
+  s2: 4*q + r = 4*q + 0 by add_mono s1 h_r
+  s3: n = 4*q + r by given h_n
+  s4: n = 4*q + 0 by trans s3 s2
+  s5: 4*q + 0 = 4*q by normalize
+  s6: n = 4*q by trans s4 s5
+  s7: pad = 0 by given h_pad
+  s8: n + pad = 4*q + 0 by add_mono s6 s7
+  s9: n + pad = 4*q by trans s8 s5

@@ -1,0 +1,17 @@
+fn sq(v: vec4i32) -> vec4i32 needs() { v.mul(v) }
+
+fn main() -> i32 {
+    let a = vec4i32::new(1, 2, 3, 4);
+    let b = vec4i32::splat(2);
+    assert(a.dot(b) == 20);
+    assert(sq(a).sum() == 30);
+    assert(a.add(b).sub(a).lane(2) == 2);
+    let x = vec4f64::new(1.0, 2.0, 3.0, 4.0);
+    let y = vec4f64::splat(2.0);
+    assert(x.mul(y).div(y).sum() == 10.0);
+    assert(x.add(y).sub(y).lane(3) == 4.0);
+    assert(x.dot(y) == 20.0);
+    assert(sizeof::<vec4f64>() == 32);
+    assert(sizeof::<vec4i32>() == 16);
+    return 0;
+}

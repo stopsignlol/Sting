@@ -1,0 +1,833 @@
+// examples/backend_queue.sting
+// Purely offline bounded priority/work queue with flat index arena, dual min-heaps
+// (ready priority queue + delayed retry queue), dead-letter queue (DLQ), checked
+// exponential retry backoff, and strict per-tenant quota isolation.
+// Exercises: SoA `Vec<i32>`/`Vec<i64>` flat arena (zero raw pointers, zero GC),
+// intrusive LIFO free list, `copy struct`, inherent `impl`, `Option`/`Result`/`?`,
+// overflow-safe `i64` arithmetic, structural invariant checker, and a 200-op
+// deterministic fuzz/invariant test. Pure M80/M81 baseline (no M83 builtins).
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_INVALID_INPUT  (bad cap, tenant_id, priority, max_attempts, backoff args)
+//   2 = ERR_QUEUE_FULL     (global arena capacity exhausted)
+//   3 = ERR_TENANT_QUOTA   (per-tenant in-flight quota reached)
+//   4 = ERR_EMPTY          (no ready job available)
+//   5 = ERR_DLQ_FULL       (dead-letter queue full; backpressure keeps job intact)
+//   6 = ERR_OVERFLOW       (checked backoff or timestamp overflow)
+//   7 = ERR_BAD_STATE      (invalid slot index or non-InFlight state transition)
+
+copy struct JobView {
+    slot: i32,
+    job_id: i64,
+    tenant_id: i32,
+    priority: i32,
+    payload_code: i64,
+    attempts: i32,
+    max_attempts: i32,
+    ready_at_ms: i64,
+}
+
+copy struct DlqEntry {
+    job_id: i64,
+    tenant_id: i32,
+    priority: i32,
+    payload_code: i64,
+    attempts: i32,
+    last_err: i32,
+    failed_at_ms: i64,
+}
+
+fn checked_add_i64(a: i64, b: i64) -> Result<i64, i32> {
+    let max_i64: i64 = 9223372036854775807;
+    let min_i64: i64 = -9223372036854775808;
+    let zero: i64 = 0;
+    if b > zero && a > max_i64 - b { return Err(6); }
+    if b < zero && a < min_i64 - b { return Err(6); }
+    Ok(a + b)
+}
+
+// Uncapped checked exponential backoff: base_ms * 2^(attempt - 1).
+// Returns Err(6) instead of trapping when doubling would overflow i64.
+fn checked_exp_backoff_ms(base_ms: i64, attempt: i32) -> Result<i64, i32> {
+    let max_i64: i64 = 9223372036854775807;
+    let zero: i64 = 0;
+    let two: i64 = 2;
+    if base_ms <= zero || attempt < 1 { return Err(1); }
+    let mut delay = base_ms;
+    let steps = attempt - 1;
+    for _ in 0..steps {
+        if delay > max_i64 / two { return Err(6); }
+        delay = delay * two;
+    }
+    Ok(delay)
+}
+
+// Production capped exponential backoff: saturates cleanly at `max_delay_ms`.
+fn capped_backoff_ms(base_ms: i64, attempt: i32, max_delay_ms: i64) -> Result<i64, i32> {
+    let zero: i64 = 0;
+    let two: i64 = 2;
+    if base_ms <= zero || attempt < 1 || max_delay_ms < base_ms { return Err(1); }
+    let mut delay = base_ms;
+    let steps = attempt - 1;
+    for _ in 0..steps {
+        if delay >= max_delay_ms { return Ok(max_delay_ms); }
+        if delay > max_delay_ms / two { return Ok(max_delay_ms); }
+        delay = delay * two;
+    }
+    if delay > max_delay_ms { Ok(max_delay_ms) } else { Ok(delay) }
+}
+
+fn err_code_i64(r: Result<i64, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn err_code_i32(r: Result<i32, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+// Slot states: 0 = Free, 1 = Ready, 2 = Delayed, 3 = InFlight.
+struct WorkQueue {
+    global_cap: i32,
+    tenant_count: i32,
+    dlq_cap: i32,
+    base_backoff_ms: i64,
+    max_backoff_ms: i64,
+    next_job_id: i64,
+    next_enq_seq: i64,
+    free_head: i32,
+    free_count: i32,
+    in_flight_count: i32,
+    total_acked: i64,
+    total_retried: i64,
+    total_dlq: i64,
+    quota_rejects: i64,
+    full_rejects: i64,
+
+    // Flat arena columns (length == global_cap).
+    state: Vec<i32>,
+    free_next: Vec<i32>,
+    job_id: Vec<i64>,
+    tenant_id: Vec<i32>,
+    priority: Vec<i32>,
+    payload_code: Vec<i64>,
+    attempts: Vec<i32>,
+    max_attempts: Vec<i32>,
+    ready_at_ms: Vec<i64>,
+    last_err: Vec<i32>,
+    enq_seq: Vec<i64>,
+
+    // Dual binary min-heaps of arena slot indices.
+    ready_heap: Vec<i32>, // ordered by (priority ASC, enq_seq ASC)
+    delay_heap: Vec<i32>, // ordered by (ready_at_ms ASC, priority ASC, enq_seq ASC)
+
+    // Per-tenant quota accounting (length == tenant_count).
+    tenant_limit: Vec<i32>,
+    tenant_used: Vec<i32>,
+    tenant_dlq_hits: Vec<i32>,
+
+    // Bounded DLQ ring buffer (length == dlq_cap).
+    dlq_head: i32,
+    dlq_len: i32,
+    dlq_job_id: Vec<i64>,
+    dlq_tenant: Vec<i32>,
+    dlq_priority: Vec<i32>,
+    dlq_payload: Vec<i64>,
+    dlq_attempts: Vec<i32>,
+    dlq_err: Vec<i32>,
+    dlq_failed_at_ms: Vec<i64>,
+}
+
+impl WorkQueue {
+    fn new(
+        global_cap: i32,
+        tenant_count: i32,
+        default_quota: i32,
+        dlq_cap: i32,
+        base_backoff_ms: i64,
+        max_backoff_ms: i64,
+    ) -> Result<Self, i32> {
+        let zero: i64 = 0;
+        if global_cap < 1 || tenant_count < 1 || default_quota < 1 || dlq_cap < 1 {
+            return Err(1);
+        }
+        if base_backoff_ms <= zero || max_backoff_ms < base_backoff_ms {
+            return Err(1);
+        }
+
+        let mut state = Vec::new::<i32>();
+        let mut free_next = Vec::new::<i32>();
+        let mut job_id = Vec::new::<i64>();
+        let mut tenant_id = Vec::new::<i32>();
+        let mut priority = Vec::new::<i32>();
+        let mut payload_code = Vec::new::<i64>();
+        let mut attempts = Vec::new::<i32>();
+        let mut max_attempts = Vec::new::<i32>();
+        let mut ready_at_ms = Vec::new::<i64>();
+        let mut last_err = Vec::new::<i32>();
+        let mut enq_seq = Vec::new::<i64>();
+        for i in 0..global_cap {
+            state.push(0);
+            free_next.push(if i + 1 < global_cap { i + 1 } else { -1 });
+            job_id.push(0 as i64);
+            tenant_id.push(0);
+            priority.push(0);
+            payload_code.push(0 as i64);
+            attempts.push(0);
+            max_attempts.push(1);
+            ready_at_ms.push(0 as i64);
+            last_err.push(0);
+            enq_seq.push(0 as i64);
+        }
+
+        let mut tenant_limit = Vec::new::<i32>();
+        let mut tenant_used = Vec::new::<i32>();
+        let mut tenant_dlq_hits = Vec::new::<i32>();
+        for _ in 0..tenant_count {
+            tenant_limit.push(default_quota);
+            tenant_used.push(0);
+            tenant_dlq_hits.push(0);
+        }
+
+        let mut dlq_job_id = Vec::new::<i64>();
+        let mut dlq_tenant = Vec::new::<i32>();
+        let mut dlq_priority = Vec::new::<i32>();
+        let mut dlq_payload = Vec::new::<i64>();
+        let mut dlq_attempts = Vec::new::<i32>();
+        let mut dlq_err = Vec::new::<i32>();
+        let mut dlq_failed_at_ms = Vec::new::<i64>();
+        for _ in 0..dlq_cap {
+            dlq_job_id.push(0 as i64);
+            dlq_tenant.push(0);
+            dlq_priority.push(0);
+            dlq_payload.push(0 as i64);
+            dlq_attempts.push(0);
+            dlq_err.push(0);
+            dlq_failed_at_ms.push(0 as i64);
+        }
+
+        Ok(Self {
+            global_cap: global_cap,
+            tenant_count: tenant_count,
+            dlq_cap: dlq_cap,
+            base_backoff_ms: base_backoff_ms,
+            max_backoff_ms: max_backoff_ms,
+            next_job_id: 1 as i64,
+            next_enq_seq: 1 as i64,
+            free_head: 0,
+            free_count: global_cap,
+            in_flight_count: 0,
+            total_acked: 0 as i64,
+            total_retried: 0 as i64,
+            total_dlq: 0 as i64,
+            quota_rejects: 0 as i64,
+            full_rejects: 0 as i64,
+            state: state,
+            free_next: free_next,
+            job_id: job_id,
+            tenant_id: tenant_id,
+            priority: priority,
+            payload_code: payload_code,
+            attempts: attempts,
+            max_attempts: max_attempts,
+            ready_at_ms: ready_at_ms,
+            last_err: last_err,
+            enq_seq: enq_seq,
+            ready_heap: Vec::new::<i32>(),
+            delay_heap: Vec::new::<i32>(),
+            tenant_limit: tenant_limit,
+            tenant_used: tenant_used,
+            tenant_dlq_hits: tenant_dlq_hits,
+            dlq_head: 0,
+            dlq_len: 0,
+            dlq_job_id: dlq_job_id,
+            dlq_tenant: dlq_tenant,
+            dlq_priority: dlq_priority,
+            dlq_payload: dlq_payload,
+            dlq_attempts: dlq_attempts,
+            dlq_err: dlq_err,
+            dlq_failed_at_ms: dlq_failed_at_ms,
+        })
+    }
+
+    fn set_tenant_quota(&mut self, tenant: i32, limit: i32) -> Result<(), i32> {
+        if tenant < 0 || tenant >= self.tenant_count || limit < 0 { return Err(1); }
+        self.tenant_limit[tenant] = limit;
+        Ok(())
+    }
+
+    fn ready_less(&self, a: i32, b: i32) -> i32 {
+        if self.priority[a] != self.priority[b] {
+            return if self.priority[a] < self.priority[b] { 1 } else { 0 };
+        }
+        if self.enq_seq[a] < self.enq_seq[b] { 1 } else { 0 }
+    }
+
+    fn delay_less(&self, a: i32, b: i32) -> i32 {
+        if self.ready_at_ms[a] != self.ready_at_ms[b] {
+            return if self.ready_at_ms[a] < self.ready_at_ms[b] { 1 } else { 0 };
+        }
+        self.ready_less(a, b)
+    }
+
+    fn ready_push(&mut self, slot: i32) {
+        let mut i = self.ready_heap.len();
+        self.ready_heap.push(slot);
+        while i > 0 {
+            let p = (i - 1) / 2;
+            let s_i = self.ready_heap[i];
+            let s_p = self.ready_heap[p];
+            if self.ready_less(s_i, s_p) == 1 {
+                self.ready_heap[i] = s_p;
+                self.ready_heap[p] = s_i;
+                i = p;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn ready_pop(&mut self) -> Option<i32> {
+        let n = self.ready_heap.len();
+        if n == 0 { return None; }
+        let top = self.ready_heap[0];
+        let last = self.ready_heap.pop().unwrap_or(top);
+        let rem = n - 1;
+        if rem > 0 {
+            self.ready_heap[0] = last;
+            let mut i = 0;
+            while true {
+                let left = i * 2 + 1;
+                if left >= rem { break; }
+                let right = left + 1;
+                let mut best = left;
+                if right < rem && self.ready_less(self.ready_heap[right], self.ready_heap[left]) == 1 {
+                    best = right;
+                }
+                let s_i = self.ready_heap[i];
+                let s_b = self.ready_heap[best];
+                if self.ready_less(s_b, s_i) == 1 {
+                    self.ready_heap[i] = s_b;
+                    self.ready_heap[best] = s_i;
+                    i = best;
+                } else {
+                    break;
+                }
+            }
+        }
+        Some(top)
+    }
+
+    fn delay_push(&mut self, slot: i32) {
+        let mut i = self.delay_heap.len();
+        self.delay_heap.push(slot);
+        while i > 0 {
+            let p = (i - 1) / 2;
+            let s_i = self.delay_heap[i];
+            let s_p = self.delay_heap[p];
+            if self.delay_less(s_i, s_p) == 1 {
+                self.delay_heap[i] = s_p;
+                self.delay_heap[p] = s_i;
+                i = p;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn delay_pop(&mut self) -> Option<i32> {
+        let n = self.delay_heap.len();
+        if n == 0 { return None; }
+        let top = self.delay_heap[0];
+        let last = self.delay_heap.pop().unwrap_or(top);
+        let rem = n - 1;
+        if rem > 0 {
+            self.delay_heap[0] = last;
+            let mut i = 0;
+            while true {
+                let left = i * 2 + 1;
+                if left >= rem { break; }
+                let right = left + 1;
+                let mut best = left;
+                if right < rem && self.delay_less(self.delay_heap[right], self.delay_heap[left]) == 1 {
+                    best = right;
+                }
+                let s_i = self.delay_heap[i];
+                let s_b = self.delay_heap[best];
+                if self.delay_less(s_b, s_i) == 1 {
+                    self.delay_heap[i] = s_b;
+                    self.delay_heap[best] = s_i;
+                    i = best;
+                } else {
+                    break;
+                }
+            }
+        }
+        Some(top)
+    }
+
+    fn promote_due(&mut self, now_ms: i64) {
+        while self.delay_heap.len() > 0 {
+            let top = self.delay_heap[0];
+            if self.ready_at_ms[top] > now_ms { break; }
+            let slot = self.delay_pop().unwrap_or(top);
+            self.state[slot] = 1;
+            self.ready_push(slot);
+        }
+    }
+
+    fn alloc_slot(&mut self) -> Result<i32, i32> {
+        if self.free_head < 0 {
+            self.full_rejects = self.full_rejects + (1 as i64);
+            return Err(2);
+        }
+        let s = self.free_head;
+        self.free_head = self.free_next[s];
+        self.free_next[s] = -1;
+        self.free_count -= 1;
+        Ok(s)
+    }
+
+    fn free_slot(&mut self, slot: i32) {
+        self.state[slot] = 0;
+        self.free_next[slot] = self.free_head;
+        self.free_head = slot;
+        self.free_count += 1;
+    }
+
+    fn enqueue(
+        &mut self,
+        tenant: i32,
+        priority: i32,
+        payload_code: i64,
+        max_attempts: i32,
+        ready_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<i64, i32> {
+        if tenant < 0 || tenant >= self.tenant_count { return Err(1); }
+        if priority < 0 || priority > 3 || max_attempts < 1 { return Err(1); }
+        if self.tenant_used[tenant] >= self.tenant_limit[tenant] {
+            self.quota_rejects = self.quota_rejects + (1 as i64);
+            return Err(3);
+        }
+        let s = self.alloc_slot()?;
+        let jid = self.next_job_id;
+        self.next_job_id = jid + (1 as i64);
+        let seq = self.next_enq_seq;
+        self.next_enq_seq = seq + (1 as i64);
+
+        self.job_id[s] = jid;
+        self.tenant_id[s] = tenant;
+        self.priority[s] = priority;
+        self.payload_code[s] = payload_code;
+        self.attempts[s] = 0;
+        self.max_attempts[s] = max_attempts;
+        self.ready_at_ms[s] = ready_at_ms;
+        self.last_err[s] = 0;
+        self.enq_seq[s] = seq;
+        self.tenant_used[tenant] = self.tenant_used[tenant] + 1;
+
+        if ready_at_ms <= now_ms {
+            self.state[s] = 1;
+            self.ready_push(s);
+        } else {
+            self.state[s] = 2;
+            self.delay_push(s);
+        }
+        Ok(jid)
+    }
+
+    fn dequeue(&mut self, now_ms: i64) -> Result<JobView, i32> {
+        self.promote_due(now_ms);
+        let slot_opt = self.ready_pop();
+        let s = match slot_opt {
+            Some(v) => v,
+            None => return Err(4),
+        };
+        self.state[s] = 3; // InFlight
+        self.attempts[s] = self.attempts[s] + 1;
+        self.in_flight_count += 1;
+        Ok(JobView {
+            slot: s,
+            job_id: self.job_id[s],
+            tenant_id: self.tenant_id[s],
+            priority: self.priority[s],
+            payload_code: self.payload_code[s],
+            attempts: self.attempts[s],
+            max_attempts: self.max_attempts[s],
+            ready_at_ms: self.ready_at_ms[s],
+        })
+    }
+
+    fn ack(&mut self, slot: i32) -> Result<(), i32> {
+        if slot < 0 || slot >= self.global_cap { return Err(7); }
+        if self.state[slot] != 3 { return Err(7); }
+        let t = self.tenant_id[slot];
+        self.tenant_used[t] = self.tenant_used[t] - 1;
+        self.in_flight_count -= 1;
+        self.total_acked = self.total_acked + (1 as i64);
+        self.free_slot(slot);
+        Ok(())
+    }
+
+    // Returns Ok(0) when scheduled for retry, Ok(1) when moved to DLQ.
+    // On Err(5) (DLQ full) or Err(6) (timestamp overflow), job remains InFlight.
+    fn nack(&mut self, slot: i32, err_code: i32, now_ms: i64) -> Result<i32, i32> {
+        if slot < 0 || slot >= self.global_cap { return Err(7); }
+        if self.state[slot] != 3 { return Err(7); }
+        let t = self.tenant_id[slot];
+        let att = self.attempts[slot];
+        if att >= self.max_attempts[slot] {
+            if self.dlq_len >= self.dlq_cap {
+                return Err(5); // Backpressure: never silently drop failed jobs.
+            }
+            let tail = (self.dlq_head + self.dlq_len) % self.dlq_cap;
+            self.dlq_job_id[tail] = self.job_id[slot];
+            self.dlq_tenant[tail] = t;
+            self.dlq_priority[tail] = self.priority[slot];
+            self.dlq_payload[tail] = self.payload_code[slot];
+            self.dlq_attempts[tail] = att;
+            self.dlq_err[tail] = err_code;
+            self.dlq_failed_at_ms[tail] = now_ms;
+            self.dlq_len += 1;
+            self.tenant_dlq_hits[t] = self.tenant_dlq_hits[t] + 1;
+            self.tenant_used[t] = self.tenant_used[t] - 1;
+            self.in_flight_count -= 1;
+            self.total_dlq = self.total_dlq + (1 as i64);
+            self.free_slot(slot);
+            return Ok(1);
+        }
+        let delay = capped_backoff_ms(self.base_backoff_ms, att, self.max_backoff_ms)?;
+        let next_ready = checked_add_i64(now_ms, delay)?;
+        self.last_err[slot] = err_code;
+        self.ready_at_ms[slot] = next_ready;
+        let seq = self.next_enq_seq;
+        self.next_enq_seq = seq + (1 as i64);
+        self.enq_seq[slot] = seq;
+        self.in_flight_count -= 1;
+        self.total_retried = self.total_retried + (1 as i64);
+        self.state[slot] = 2;
+        self.delay_push(slot);
+        Ok(0)
+    }
+
+    fn dlq_peek(&self) -> Option<DlqEntry> {
+        if self.dlq_len == 0 { return None; }
+        let h = self.dlq_head;
+        Some(DlqEntry {
+            job_id: self.dlq_job_id[h],
+            tenant_id: self.dlq_tenant[h],
+            priority: self.dlq_priority[h],
+            payload_code: self.dlq_payload[h],
+            attempts: self.dlq_attempts[h],
+            last_err: self.dlq_err[h],
+            failed_at_ms: self.dlq_failed_at_ms[h],
+        })
+    }
+
+    // Atomic DLQ requeue: leaves DLQ untouched if global queue or tenant quota rejects.
+    fn dlq_requeue(&mut self, max_attempts: i32, now_ms: i64) -> Result<i64, i32> {
+        if self.dlq_len == 0 { return Err(4); }
+        let h = self.dlq_head;
+        let t = self.dlq_tenant[h];
+        let pr = self.dlq_priority[h];
+        let pay = self.dlq_payload[h];
+        let jid = self.enqueue(t, pr, pay, max_attempts, now_ms, now_ms)?;
+        self.dlq_head = (h + 1) % self.dlq_cap;
+        self.dlq_len -= 1;
+        Ok(jid)
+    }
+
+    fn check_invariants(&self) {
+        assert(self.state.len() == self.global_cap);
+        assert(self.free_next.len() == self.global_cap);
+        assert(self.job_id.len() == self.global_cap);
+        assert(self.tenant_id.len() == self.global_cap);
+        assert(self.priority.len() == self.global_cap);
+        assert(self.dlq_len >= 0 && self.dlq_len <= self.dlq_cap);
+
+        let rlen = self.ready_heap.len();
+        let dlen = self.delay_heap.len();
+        assert(self.free_count + rlen + dlen + self.in_flight_count == self.global_cap);
+
+        // Verify free list count and non-cycle.
+        let mut fc = 0;
+        let mut cur = self.free_head;
+        while cur >= 0 {
+            assert(cur < self.global_cap);
+            assert(self.state[cur] == 0);
+            fc += 1;
+            assert(fc <= self.global_cap);
+            cur = self.free_next[cur];
+        }
+        assert(fc == self.free_count);
+
+        // Verify ready min-heap order and states.
+        for i in 0..rlen {
+            let s = self.ready_heap[i];
+            assert(s >= 0 && s < self.global_cap && self.state[s] == 1);
+            if i > 0 {
+                let p = (i - 1) / 2;
+                assert(self.ready_less(s, self.ready_heap[p]) == 0);
+            }
+        }
+
+        // Verify delay min-heap order and states.
+        for i in 0..dlen {
+            let s = self.delay_heap[i];
+            assert(s >= 0 && s < self.global_cap && self.state[s] == 2);
+            if i > 0 {
+                let p = (i - 1) / 2;
+                assert(self.delay_less(s, self.delay_heap[p]) == 0);
+            }
+        }
+
+        // Verify exact per-tenant active accounting and quota limits.
+        let mut used_sum = 0;
+        let mut actual_inflight = 0;
+        for t in 0..self.tenant_count {
+            assert(self.tenant_used[t] >= 0);
+            assert(self.tenant_used[t] <= self.tenant_limit[t]);
+            used_sum += self.tenant_used[t];
+            let mut cnt = 0;
+            for s in 0..self.global_cap {
+                if self.state[s] != 0 && self.tenant_id[s] == t {
+                    cnt += 1;
+                }
+            }
+            assert(cnt == self.tenant_used[t]);
+        }
+        for s in 0..self.global_cap {
+            if self.state[s] == 3 { actual_inflight += 1; }
+        }
+        assert(actual_inflight == self.in_flight_count);
+        assert(used_sum == self.global_cap - self.free_count);
+    }
+}
+
+fn empty_job() -> JobView {
+    JobView {
+        slot: -1, job_id: 0 as i64, tenant_id: -1, priority: 0,
+        payload_code: 0 as i64, attempts: 0, max_attempts: 0, ready_at_ms: 0 as i64,
+    }
+}
+
+fn test_backoff() {
+    assert(checked_exp_backoff_ms(0 as i64, 1).is_err());
+    assert(checked_exp_backoff_ms(100 as i64, 0).is_err());
+    assert(checked_exp_backoff_ms(100 as i64, 1).unwrap_or(-1 as i64) == (100 as i64));
+    assert(checked_exp_backoff_ms(100 as i64, 2).unwrap_or(-1 as i64) == (200 as i64));
+    assert(checked_exp_backoff_ms(100 as i64, 5).unwrap_or(-1 as i64) == (1600 as i64));
+    // Overflow must return Err(6) instead of trapping.
+    assert(err_code_i64(checked_exp_backoff_ms(100 as i64, 60)) == 6);
+    let half_plus: i64 = 4611686018427387904;
+    assert(err_code_i64(checked_exp_backoff_ms(half_plus, 2)) == 6);
+
+    // Capped backoff saturates cleanly even on huge attempt counts.
+    assert(capped_backoff_ms(100 as i64, 1, 1000 as i64).unwrap_or(-1 as i64) == (100 as i64));
+    assert(capped_backoff_ms(100 as i64, 4, 1000 as i64).unwrap_or(-1 as i64) == (800 as i64));
+    assert(capped_backoff_ms(100 as i64, 5, 1000 as i64).unwrap_or(-1 as i64) == (1000 as i64));
+    assert(capped_backoff_ms(100 as i64, 100, 1000 as i64).unwrap_or(-1 as i64) == (1000 as i64));
+    assert(capped_backoff_ms(100 as i64, 1, 50 as i64).is_err());
+}
+
+fn make_queue(
+    global_cap: i32,
+    tenant_count: i32,
+    default_quota: i32,
+    dlq_cap: i32,
+    base_ms: i64,
+    max_ms: i64,
+) -> WorkQueue {
+    let r = WorkQueue::new(global_cap, tenant_count, default_quota, dlq_cap, base_ms, max_ms);
+    assert(r.is_ok());
+    match r {
+        Ok(q) => q,
+        Err(_) => {
+            assert(false);
+            WorkQueue {
+                global_cap: 0, tenant_count: 0, dlq_cap: 0,
+                base_backoff_ms: 1 as i64, max_backoff_ms: 1 as i64,
+                next_job_id: 1 as i64, next_enq_seq: 1 as i64,
+                free_head: -1, free_count: 0, in_flight_count: 0,
+                total_acked: 0 as i64, total_retried: 0 as i64, total_dlq: 0 as i64,
+                quota_rejects: 0 as i64, full_rejects: 0 as i64,
+                state: Vec::new::<i32>(), free_next: Vec::new::<i32>(),
+                job_id: Vec::new::<i64>(), tenant_id: Vec::new::<i32>(),
+                priority: Vec::new::<i32>(), payload_code: Vec::new::<i64>(),
+                attempts: Vec::new::<i32>(), max_attempts: Vec::new::<i32>(),
+                ready_at_ms: Vec::new::<i64>(), last_err: Vec::new::<i32>(),
+                enq_seq: Vec::new::<i64>(),
+                ready_heap: Vec::new::<i32>(), delay_heap: Vec::new::<i32>(),
+                tenant_limit: Vec::new::<i32>(), tenant_used: Vec::new::<i32>(),
+                tenant_dlq_hits: Vec::new::<i32>(),
+                dlq_head: 0, dlq_len: 0,
+                dlq_job_id: Vec::new::<i64>(), dlq_tenant: Vec::new::<i32>(),
+                dlq_priority: Vec::new::<i32>(), dlq_payload: Vec::new::<i64>(),
+                dlq_attempts: Vec::new::<i32>(), dlq_err: Vec::new::<i32>(),
+                dlq_failed_at_ms: Vec::new::<i64>(),
+            }
+        }
+    }
+}
+
+fn test_targeted_semantics() {
+    assert(WorkQueue::new(0, 2, 2, 2, 10 as i64, 100 as i64).is_err());
+    assert(WorkQueue::new(4, 2, 2, 0, 10 as i64, 100 as i64).is_err());
+    let mut q = make_queue(6, 3, 2, 2, 100 as i64, 400 as i64);
+
+    // Tenant 0 fills quota (2 of 2); 3rd enqueue rejected, tenant 1 unaffected.
+    let j1 = q.enqueue(0, 2, 101 as i64, 2, 0 as i64, 0 as i64).unwrap_or(-1 as i64);
+    let j2 = q.enqueue(0, 2, 102 as i64, 1, 0 as i64, 0 as i64).unwrap_or(-1 as i64);
+    assert(err_code_i64(q.enqueue(0, 0, 103 as i64, 1, 0 as i64, 0 as i64)) == 3);
+    // Tenant 1 enqueues priority 0 (should beat tenant 0 priority 2) + delayed retry.
+    let j3 = q.enqueue(1, 0, 201 as i64, 2, 0 as i64, 0 as i64).unwrap_or(-1 as i64);
+    let j4 = q.enqueue(1, 0, 202 as i64, 1, 500 as i64, 0 as i64).unwrap_or(-1 as i64);
+    assert(j4 > j3);
+
+    // Delayed j4 must NOT block ready j3; j1 beats j2 via FIFO tie-break.
+    let d1 = q.dequeue(0 as i64).unwrap_or(empty_job());
+    assert(d1.job_id == j3);
+    assert(q.ack(d1.slot).is_ok());
+
+    let d2 = q.dequeue(0 as i64).unwrap_or(empty_job());
+    assert(d2.job_id == j1);
+    // Nack j1 -> retry delayed at 0 + 100 = 100ms.
+    assert(q.nack(d2.slot, 503, 0 as i64).unwrap_or(-1) == 0);
+    // j2 (ready now) comes out before delayed j1.
+    let d3 = q.dequeue(50 as i64).unwrap_or(empty_job());
+    assert(d3.job_id == j2);
+    // j2 has max_attempts == 1 -> nack sends straight to DLQ.
+    assert(q.nack(d3.slot, 500, 50 as i64).unwrap_or(-1) == 1);
+    assert(q.dlq_len == 1);
+
+    // At t=100, j1 is promoted; attempt 2 nack sends it to DLQ (now full: 2/2).
+    let d4 = q.dequeue(100 as i64).unwrap_or(empty_job());
+    assert(d4.job_id == j1 && d4.attempts == 2);
+    assert(q.nack(d4.slot, 502, 100 as i64).unwrap_or(-1) == 1);
+    assert(q.dlq_len == 2);
+
+    // DLQ-full backpressure: 3rd exhausted job stays InFlight (zero silent loss!).
+    let j5 = q.enqueue(2, 1, 301 as i64, 1, 0 as i64, 100 as i64).unwrap_or(-1 as i64);
+    let d5 = q.dequeue(100 as i64).unwrap_or(empty_job());
+    assert(d5.job_id == j5);
+    assert(err_code_i32(q.nack(d5.slot, 504, 100 as i64)) == 5);
+    assert(q.in_flight_count == 1 && q.dlq_len == 2);
+
+    // Timestamp overflow guard on retry nack leaves job InFlight.
+    let j6 = q.enqueue(2, 1, 302 as i64, 3, 0 as i64, 100 as i64).unwrap_or(-1 as i64);
+    let d6 = q.dequeue(100 as i64).unwrap_or(empty_job());
+    assert(d6.job_id == j6);
+    let max_i64: i64 = 9223372036854775807;
+    assert(err_code_i32(q.nack(d6.slot, 500, max_i64)) == 6);
+    assert(q.in_flight_count == 2);
+    assert(q.ack(d5.slot).is_ok());
+    assert(q.ack(d6.slot).is_ok());
+
+    // Atomic DLQ requeue fails on quota without popping DLQ, succeeds once quota available.
+    assert(q.set_tenant_quota(0, 0).is_ok());
+    assert(err_code_i64(q.dlq_requeue(2, 200 as i64)) == 3);
+    assert(q.dlq_len == 2);
+    assert(q.set_tenant_quota(0, 2).is_ok());
+    let head = q.dlq_peek();
+    assert(head.is_some());
+    assert(q.dlq_requeue(2, 200 as i64).is_ok());
+    assert(q.dlq_len == 1);
+
+    // Advance clock to 500ms: priority-0 j4 beats requeued priority-2 j2.
+    let dr = q.dequeue(500 as i64).unwrap_or(empty_job());
+    assert(dr.job_id == j4);
+    assert(q.ack(dr.slot).is_ok());
+    let dr2 = q.dequeue(500 as i64).unwrap_or(empty_job());
+    assert(dr2.tenant_id == 0 && dr2.priority == 2);
+    assert(q.ack(dr2.slot).is_ok());
+    q.check_invariants();
+}
+
+fn test_200_op_invariants() {
+    let mut q = make_queue(16, 4, 5, 16, 25 as i64, 200 as i64);
+    assert(q.set_tenant_quota(0, 4).is_ok());
+    assert(q.set_tenant_quota(1, 5).is_ok());
+    assert(q.set_tenant_quota(2, 4).is_ok());
+    assert(q.set_tenant_quota(3, 5).is_ok());
+
+    let mut inflight = Vec::new::<i32>();
+    // Wrap inflight inside a struct-free local helper via pop/push only.
+    let mut rng: i64 = 123456789;
+    let mut now_ms: i64 = 0;
+    let mut ops = 0;
+
+    for _ in 0..200 {
+        rng = (rng * (1103515245 as i64) + (12345 as i64)) & (2147483647 as i64);
+        let action = (rng % (10 as i64)) as i32;
+        now_ms = now_ms + (15 as i64);
+        if action < 5 {
+            // Enqueue across 4 tenants, priorities 0..=3, ready or delayed.
+            let t = ((rng >> 4) % (4 as i64)) as i32;
+            let pr = ((rng >> 6) % (4 as i64)) as i32;
+            let max_att = 1 + (((rng >> 8) % (3 as i64)) as i32);
+            let delay = if ((rng >> 10) & (1 as i64)) == (1 as i64) { 40 as i64 } else { 0 as i64 };
+            let r = q.enqueue(t, pr, rng, max_att, now_ms + delay, now_ms);
+            match r {
+                Ok(_) => {}
+                Err(ec) => { assert(ec == 2 || ec == 3); }
+            };
+        } else if action < 7 {
+            // Dequeue if ready.
+            match q.dequeue(now_ms) {
+                Ok(jv) => { inflight.push(jv.slot); }
+                Err(ec) => { assert(ec == 4); }
+            };
+        } else if action == 7 {
+            // Ack one in-flight job.
+            match inflight.pop() {
+                Some(s) => { assert(q.ack(s).is_ok()); }
+                None => {}
+            };
+        } else if action == 8 {
+            // Nack one in-flight job (retry or DLQ).
+            match inflight.pop() {
+                Some(s) => {
+                    match q.nack(s, 503, now_ms) {
+                        Ok(_) => {}
+                        Err(ec) => {
+                            assert(ec == 5);
+                            inflight.push(s);
+                        }
+                    };
+                }
+                None => {}
+            };
+        } else {
+            // Attempt DLQ requeue.
+            match q.dlq_requeue(2, now_ms) {
+                Ok(_) => {}
+                Err(ec) => { assert(ec == 2 || ec == 3 || ec == 4); }
+            };
+        }
+        q.check_invariants();
+        ops += 1;
+    }
+
+    // Drain remaining in-flight jobs cleanly.
+    while inflight.len() > 0 {
+        let s = inflight.pop().unwrap_or(-1);
+        assert(q.ack(s).is_ok());
+    }
+    assert(ops == 200);
+    assert(q.in_flight_count == 0);
+    q.check_invariants();
+}
+
+fn main() -> i32 {
+    test_backoff();
+    test_targeted_semantics();
+    test_200_op_invariants();
+    print_str("BACKEND_QUEUE PASS\n");
+    0
+}

@@ -1,0 +1,890 @@
+// Offline binary diff tool in pure Sting (`bin_diff <a> <b> [max_diffs]`).
+// Compares file size, format/machine/entry-point headers, named section
+// offsets/sizes (ELF64 & PE32+/PE32), and prints the first N differing bytes.
+// Read-only offline inspection; checked readers; overflow-safe i32 math.
+
+extern "C" fn putchar(c: i32) -> i32;
+
+struct U32 {
+    lo: i32,
+    hi: i32,
+    ok: i32,
+}
+
+struct U64 {
+    w0: i32,
+    w1: i32,
+    w2: i32,
+    w3: i32,
+    ok: i32,
+}
+
+struct BinMeta {
+    // 0=RAW, 1=ELF32, 2=ELF64, 3=PE32, 4=PE32+, 5=MZ-other
+    fmt: i32,
+    is_be: i32,
+    machine: i32,
+    etype: i32,
+    entry: U64,
+    sh_off: i32,
+    sh_entsize: i32,
+    sh_num: i32,
+    shstr_off: i32,
+    shstr_end: i32,
+    valid: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Printing helpers
+// ---------------------------------------------------------------------------
+
+fn nl() -> i32 {
+    putchar(10);
+    return 0;
+}
+
+fn put_hex_nibble(n: i32) -> i32 {
+    let v: i32 = n % 16;
+    if v < 10 { putchar(48 + v); }
+    else { putchar(97 + (v - 10)); }
+    return 0;
+}
+
+fn put_hex_byte(b: i32) -> i32 {
+    let v: i32 = b % 256;
+    put_hex_nibble(v / 16);
+    put_hex_nibble(v % 16);
+    return 0;
+}
+
+fn put_hex_u16_fixed(w: i32) -> i32 {
+    put_hex_nibble(w / 4096);
+    put_hex_nibble((w / 256) % 16);
+    put_hex_nibble((w / 16) % 16);
+    put_hex_nibble(w % 16);
+    return 0;
+}
+
+fn put_hex_u64_compact(u: &U64) -> i32 {
+    print_str("0x");
+    if u.w3 != 0 {
+        put_hex_u16_fixed(u.w3);
+        put_hex_u16_fixed(u.w2);
+        put_hex_u16_fixed(u.w1);
+        put_hex_u16_fixed(u.w0);
+    } else if u.w2 != 0 {
+        put_hex_u16_fixed(u.w2);
+        put_hex_u16_fixed(u.w1);
+        put_hex_u16_fixed(u.w0);
+    } else if u.w1 != 0 {
+        put_hex_u16_fixed(u.w1);
+        put_hex_u16_fixed(u.w0);
+    } else {
+        put_hex_u16_fixed(u.w0);
+    }
+    return 0;
+}
+
+fn put_hex_i32(n: i32) -> i32 {
+    if n < 0 {
+        print_str("-");
+        if n == -2147483647 - 1 {
+            print_str("0x80000000");
+            return 0;
+        }
+        let p: i32 = 0 - n;
+        print_str("0x");
+        put_hex_u16_fixed(p / 65536);
+        put_hex_u16_fixed(p % 65536);
+        return 0;
+    }
+    print_str("0x");
+    put_hex_u16_fixed(n / 65536);
+    put_hex_u16_fixed(n % 65536);
+    return 0;
+}
+
+fn print_signed_delta(a: i32, b: i32) -> i32 {
+    if b >= a {
+        print_str("+");
+        print_i32(b - a);
+    } else {
+        print_str("-");
+        print_i32(a - b);
+    }
+    return 0;
+}
+
+fn print_buf_cstr(buf: Buf, off: i32, max_end: i32, max_chars: i32) -> i32 {
+    let n: i32 = buf_len(buf);
+    if off < 0 || off >= n || max_end < off {
+        print_str("<oob>");
+        return 0;
+    }
+    let mut end: i32 = max_end;
+    if end > n { end = n; }
+    let mut i: i32 = 0;
+    while i < max_chars && off + i < end {
+        let ch: i32 = buf_get(buf, off + i);
+        if ch <= 0 { break; }
+        if ch >= 32 && ch <= 126 { putchar(ch); }
+        else { putchar(46); }
+        i = i + 1;
+    }
+    if i == 0 { print_str("<null>"); }
+    return i;
+}
+
+fn buf_cstr_eq(
+    a: Buf, off_a: i32, end_a: i32,
+    b: Buf, off_b: i32, end_b: i32
+) -> i32 {
+    if off_a < 0 || off_b < 0 || end_a < off_a || end_b < off_b {
+        return 0;
+    }
+    let mut i: i32 = 0;
+    while 1 == 1 {
+        let mut ca: i32 = 0;
+        let mut cb: i32 = 0;
+        if off_a + i < end_a {
+            ca = buf_get(a, off_a + i);
+            if ca < 0 { ca = 0; }
+        }
+        if off_b + i < end_b {
+            cb = buf_get(b, off_b + i);
+            if cb < 0 { cb = 0; }
+        }
+        if ca != cb {
+            return 0;
+        }
+        if ca == 0 {
+            return 1;
+        }
+        i = i + 1;
+        if i > 256 {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+fn parse_pos_i32(s: str, default_val: i32) -> i32 {
+    let n: i32 = str_len(s);
+    if n <= 0 {
+        return default_val;
+    }
+    let mut val: i32 = 0;
+    let mut i: i32 = 0;
+    while i < n {
+        let c: i32 = str_byte(s, i);
+        if c < 48 || c > 57 {
+            return default_val;
+        }
+        if val > 214748364 {
+            return default_val;
+        }
+        val = val * 10 + (c - 48);
+        i = i + 1;
+    }
+    if val <= 0 {
+        return default_val;
+    }
+    return val;
+}
+
+// ---------------------------------------------------------------------------
+// Checked binary readers
+// ---------------------------------------------------------------------------
+
+fn read_u8(b: Buf, len: i32, off: i32) -> i32 {
+    if off < 0 || off >= len { return -2; }
+    return buf_get(b, off);
+}
+
+fn read_u16_le(b: Buf, len: i32, off: i32) -> i32 {
+    if off < 0 || off > len || 2 > len - off { return -2; }
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    if b0 < 0 || b1 < 0 { return -2; }
+    return b0 + b1 * 256;
+}
+
+fn read_u16_be(b: Buf, len: i32, off: i32) -> i32 {
+    if off < 0 || off > len || 2 > len - off { return -2; }
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    if b0 < 0 || b1 < 0 { return -2; }
+    return b1 + b0 * 256;
+}
+
+fn read_u16_e(b: Buf, len: i32, off: i32, is_be: i32) -> i32 {
+    if is_be != 0 { return read_u16_be(b, len, off); }
+    return read_u16_le(b, len, off);
+}
+
+fn read_u32_le(b: Buf, len: i32, off: i32) -> U32 {
+    if off < 0 || off > len || 4 > len - off {
+        return U32 { lo: 0, hi: 0, ok: 0 };
+    }
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    let b2: i32 = buf_get(b, off + 2);
+    let b3: i32 = buf_get(b, off + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 {
+        return U32 { lo: 0, hi: 0, ok: 0 };
+    }
+    return U32 { lo: b0 + b1 * 256, hi: b2 + b3 * 256, ok: 1 };
+}
+
+fn read_u32_be(b: Buf, len: i32, off: i32) -> U32 {
+    if off < 0 || off > len || 4 > len - off {
+        return U32 { lo: 0, hi: 0, ok: 0 };
+    }
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    let b2: i32 = buf_get(b, off + 2);
+    let b3: i32 = buf_get(b, off + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 {
+        return U32 { lo: 0, hi: 0, ok: 0 };
+    }
+    return U32 { lo: b3 + b2 * 256, hi: b1 + b0 * 256, ok: 1 };
+}
+
+fn read_u32_e(b: Buf, len: i32, off: i32, is_be: i32) -> U32 {
+    if is_be != 0 { return read_u32_be(b, len, off); }
+    return read_u32_le(b, len, off);
+}
+
+fn read_u64_le(b: Buf, len: i32, off: i32) -> U64 {
+    if off < 0 || off > len || 8 > len - off {
+        return U64 { w0: 0, w1: 0, w2: 0, w3: 0, ok: 0 };
+    }
+    let lo: U32 = read_u32_le(b, len, off);
+    let hi: U32 = read_u32_le(b, len, off + 4);
+    if lo.ok == 0 || hi.ok == 0 {
+        return U64 { w0: 0, w1: 0, w2: 0, w3: 0, ok: 0 };
+    }
+    return U64 { w0: lo.lo, w1: lo.hi, w2: hi.lo, w3: hi.hi, ok: 1 };
+}
+
+fn read_u64_be(b: Buf, len: i32, off: i32) -> U64 {
+    if off < 0 || off > len || 8 > len - off {
+        return U64 { w0: 0, w1: 0, w2: 0, w3: 0, ok: 0 };
+    }
+    let hi: U32 = read_u32_be(b, len, off);
+    let lo: U32 = read_u32_be(b, len, off + 4);
+    if lo.ok == 0 || hi.ok == 0 {
+        return U64 { w0: 0, w1: 0, w2: 0, w3: 0, ok: 0 };
+    }
+    return U64 { w0: lo.lo, w1: lo.hi, w2: hi.lo, w3: hi.hi, ok: 1 };
+}
+
+fn read_u64_e(b: Buf, len: i32, off: i32, is_be: i32) -> U64 {
+    if is_be != 0 { return read_u64_be(b, len, off); }
+    return read_u64_le(b, len, off);
+}
+
+fn u32_to_i32(u: &U32) -> i32 {
+    if u.ok == 0 || u.hi > 32767 { return -1; }
+    return u.hi * 65536 + u.lo;
+}
+
+fn u64_to_i32(u: &U64) -> i32 {
+    if u.ok == 0 || u.w3 != 0 || u.w2 != 0 || u.w1 > 32767 { return -1; }
+    return u.w1 * 65536 + u.w0;
+}
+
+fn u64_eq(a: &U64, b: &U64) -> i32 {
+    if a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3 {
+        return 1;
+    }
+    return 0;
+}
+
+fn empty_meta() -> BinMeta {
+    return BinMeta {
+        fmt: 0, is_be: 0, machine: 0, etype: 0, entry: zero_u64(),
+        sh_off: -1, sh_entsize: 0, sh_num: 0, shstr_off: -1, shstr_end: -1,
+        valid: 0,
+    };
+}
+
+fn zero_u64() -> U64 {
+    return U64 { w0: 0, w1: 0, w2: 0, w3: 0, ok: 1 };
+}
+
+// ---------------------------------------------------------------------------
+// Header extraction
+// ---------------------------------------------------------------------------
+
+fn print_fmt_name(fmt: i32) -> i32 {
+    if fmt == 1 { print_str("ELF32"); }
+    else if fmt == 2 { print_str("ELF64"); }
+    else if fmt == 3 { print_str("PE32"); }
+    else if fmt == 4 { print_str("PE32+"); }
+    else if fmt == 5 { print_str("DOS-MZ"); }
+    else { print_str("RAW"); }
+    return 0;
+}
+
+fn print_machine_name(fmt: i32, m: i32) -> i32 {
+    if fmt == 1 || fmt == 2 {
+        if m == 62 { print_str("x86-64"); }
+        else if m == 183 { print_str("AArch64"); }
+        else if m == 3 { print_str("x86"); }
+        else if m == 40 { print_str("ARM"); }
+        else if m == 243 { print_str("RISC-V"); }
+        else { print_i32(m); }
+    } else if fmt == 3 || fmt == 4 {
+        if m == 34404 { print_str("x86-64/AMD64"); }
+        else if m == 43620 { print_str("ARM64"); }
+        else if m == 332 { print_str("x86/I386"); }
+        else { print_i32(m); }
+    } else {
+        print_str("n/a");
+    }
+    return 0;
+}
+
+fn parse_meta(b: Buf, len: i32) -> BinMeta {
+    if len >= 4
+        && buf_get(b, 0) == 127
+        && buf_get(b, 1) == 69
+        && buf_get(b, 2) == 76
+        && buf_get(b, 3) == 70
+    {
+        if len < 16 { return empty_meta(); }
+        let eclass: i32 = read_u8(b, len, 4);
+        let edata: i32 = read_u8(b, len, 5);
+        let mut is_be: i32 = 0;
+        if edata == 2 { is_be = 1; }
+        else if edata != 1 { return empty_meta(); }
+        if eclass == 1 {
+            if len < 52 { return empty_meta(); }
+            let et: i32 = read_u16_e(b, len, 16, is_be);
+            let em: i32 = read_u16_e(b, len, 18, is_be);
+            let en: U32 = read_u32_e(b, len, 24, is_be);
+            return BinMeta {
+                fmt: 1, is_be: is_be, machine: em, etype: et,
+                entry: U64 { w0: en.lo, w1: en.hi, w2: 0, w3: 0, ok: en.ok },
+                sh_off: -1, sh_entsize: 0, sh_num: read_u16_e(b, len, 48, is_be),
+                shstr_off: -1, shstr_end: -1, valid: 1,
+            };
+        }
+        if eclass == 2 {
+            if len < 64 { return empty_meta(); }
+            let et: i32 = read_u16_e(b, len, 16, is_be);
+            let em: i32 = read_u16_e(b, len, 18, is_be);
+            let en: U64 = read_u64_e(b, len, 24, is_be);
+            let eshoff_u: U64 = read_u64_e(b, len, 40, is_be);
+            let eshent: i32 = read_u16_e(b, len, 58, is_be);
+            let mut eshnum: i32 = read_u16_e(b, len, 60, is_be);
+            let mut eshstr: i32 = read_u16_e(b, len, 62, is_be);
+            let eshoff: i32 = u64_to_i32(&eshoff_u);
+            let mut shstr_off: i32 = -1;
+            let mut shstr_end: i32 = -1;
+            let mut fit_num: i32 = 0;
+            if eshoff >= 0 && eshent >= 64 && eshoff <= len && eshent <= len - eshoff {
+                if eshnum == 0 {
+                    let s0_u: U64 = read_u64_e(b, len, eshoff + 32, is_be);
+                    let s0: i32 = u64_to_i32(&s0_u);
+                    if s0 > 0 { eshnum = s0; }
+                }
+                if eshstr == 65535 {
+                    let l0_u: U32 = read_u32_e(b, len, eshoff + 40, is_be);
+                    let l0: i32 = u32_to_i32(&l0_u);
+                    if l0 >= 0 { eshstr = l0; }
+                }
+                let max_fit: i32 = (len - eshoff) / eshent;
+                fit_num = eshnum;
+                if fit_num > max_fit { fit_num = max_fit; }
+                if fit_num > 4096 { fit_num = 4096; }
+                if eshstr >= 0 && eshstr < fit_num {
+                    let so: i32 = eshoff + eshstr * eshent;
+                    let o_u: U64 = read_u64_e(b, len, so + 24, is_be);
+                    let s_u: U64 = read_u64_e(b, len, so + 32, is_be);
+                    let o_i: i32 = u64_to_i32(&o_u);
+                    let s_i: i32 = u64_to_i32(&s_u);
+                    if o_i >= 0 && s_i >= 0 && o_i <= len && s_i <= len - o_i {
+                        shstr_off = o_i;
+                        shstr_end = o_i + s_i;
+                    }
+                }
+            }
+            return BinMeta {
+                fmt: 2, is_be: is_be, machine: em, etype: et, entry: en,
+                sh_off: eshoff, sh_entsize: eshent, sh_num: fit_num,
+                shstr_off: shstr_off, shstr_end: shstr_end, valid: 1,
+            };
+        }
+        return empty_meta();
+    }
+
+    if len >= 2 && buf_get(b, 0) == 77 && buf_get(b, 1) == 90 {
+        if len < 64 {
+            return BinMeta {
+                fmt: 5, is_be: 0, machine: 0, etype: 0, entry: zero_u64(),
+                sh_off: -1, sh_entsize: 0, sh_num: 0, shstr_off: -1, shstr_end: -1,
+                valid: 0,
+            };
+        }
+        let pe_u: U32 = read_u32_le(b, len, 60);
+        let pe_off: i32 = u32_to_i32(&pe_u);
+        if pe_off < 0 || pe_off > len || 24 > len - pe_off {
+            return BinMeta {
+                fmt: 5, is_be: 0, machine: 0, etype: 0, entry: zero_u64(),
+                sh_off: -1, sh_entsize: 0, sh_num: 0, shstr_off: -1, shstr_end: -1,
+                valid: 0,
+            };
+        }
+        if read_u8(b, len, pe_off) != 80
+            || read_u8(b, len, pe_off + 1) != 69
+            || read_u8(b, len, pe_off + 2) != 0
+            || read_u8(b, len, pe_off + 3) != 0
+        {
+            return BinMeta {
+                fmt: 5, is_be: 0, machine: 0, etype: 0, entry: zero_u64(),
+                sh_off: -1, sh_entsize: 0, sh_num: 0, shstr_off: -1, shstr_end: -1,
+                valid: 0,
+            };
+        }
+        let coff_off: i32 = pe_off + 4;
+        let machine: i32 = read_u16_le(b, len, coff_off + 0);
+        let n_sec: i32 = read_u16_le(b, len, coff_off + 2);
+        let opt_sz: i32 = read_u16_le(b, len, coff_off + 16);
+        let opt_off: i32 = coff_off + 20;
+        let mut fmt: i32 = 3;
+        let mut entry: U64 = zero_u64();
+        let mut magic: i32 = 0;
+        if opt_sz >= 2 && opt_off <= len && opt_sz <= len - opt_off {
+            magic = read_u16_le(b, len, opt_off);
+            if magic == 523 { fmt = 4; }
+            if opt_sz >= 20 {
+                let erva: U32 = read_u32_le(b, len, opt_off + 16);
+                entry = U64 { w0: erva.lo, w1: erva.hi, w2: 0, w3: 0, ok: erva.ok };
+            }
+        }
+        let mut sec_off: i32 = -1;
+        let mut fit_sec: i32 = 0;
+        if opt_off <= len && opt_sz <= len - opt_off {
+            sec_off = opt_off + opt_sz;
+            let max_fit: i32 = (len - sec_off) / 40;
+            fit_sec = n_sec;
+            if fit_sec > max_fit { fit_sec = max_fit; }
+            if fit_sec > 4096 { fit_sec = 4096; }
+        }
+        return BinMeta {
+            fmt: fmt, is_be: 0, machine: machine, etype: magic, entry: entry,
+            sh_off: sec_off, sh_entsize: 40, sh_num: fit_sec,
+            shstr_off: -1, shstr_end: -1, valid: 1,
+        };
+    }
+
+    return empty_meta();
+}
+
+// ---------------------------------------------------------------------------
+// Section-by-section diff (matched by section name)
+// ---------------------------------------------------------------------------
+
+fn elf64_sec_name_bounds(b: Buf, len: i32, m: &BinMeta, idx: i32) -> U32 {
+    if m.shstr_off < 0 || m.shstr_end < m.shstr_off {
+        return U32 { lo: -1, hi: -1, ok: 0 };
+    }
+    let so: i32 = m.sh_off + idx * m.sh_entsize;
+    let noff_u: U32 = read_u32_e(b, len, so, m.is_be);
+    let noff: i32 = u32_to_i32(&noff_u);
+    if noff < 0 || noff >= m.shstr_end - m.shstr_off {
+        return U32 { lo: -1, hi: -1, ok: 0 };
+    }
+    return U32 { lo: m.shstr_off + noff, hi: m.shstr_end, ok: 1 };
+}
+
+fn diff_sections_elf64(
+    a: Buf, len_a: i32, ma: &BinMeta,
+    b: Buf, len_b: i32, mb: &BinMeta
+) -> i32 {
+    nl();
+    println("=== Section Comparison (by name, ELF64) ===");
+    let seen_b: Buf = buf_new(mb.sh_num + 1);
+    if buf_len(seen_b) < 0 {
+        println("  error: could not allocate tracking buffer");
+        return -1;
+    }
+    let mut k: i32 = 0;
+    while k < mb.sh_num {
+        buf_push(seen_b, 0);
+        k = k + 1;
+    }
+
+    let mut same_cnt: i32 = 0;
+    let mut changed_cnt: i32 = 0;
+    let mut only_a_cnt: i32 = 0;
+    let mut only_b_cnt: i32 = 0;
+
+    let mut i: i32 = 0;
+    while i < ma.sh_num {
+        let so_a: i32 = ma.sh_off + i * ma.sh_entsize;
+        let off_a_u: U64 = read_u64_e(a, len_a, so_a + 24, ma.is_be);
+        let sz_a_u: U64 = read_u64_e(a, len_a, so_a + 32, ma.is_be);
+        let off_a: i32 = u64_to_i32(&off_a_u);
+        let sz_a: i32 = u64_to_i32(&sz_a_u);
+        let nb_a: U32 = elf64_sec_name_bounds(a, len_a, ma, i);
+        if nb_a.ok == 0 {
+            i = i + 1;
+            continue;
+        }
+        // Skip empty name (section 0 NULL) when matching duplicates.
+        if i == 0 {
+            if mb.sh_num > 0 { buf_set(seen_b, 0, 1); }
+            i = i + 1;
+            continue;
+        }
+        let mut match_j: i32 = -1;
+        let mut j: i32 = 1;
+        while j < mb.sh_num {
+            if buf_get(seen_b, j) == 0 {
+                let nb_b: U32 = elf64_sec_name_bounds(b, len_b, mb, j);
+                if nb_b.ok == 1
+                    && buf_cstr_eq(a, nb_a.lo, nb_a.hi, b, nb_b.lo, nb_b.hi) == 1
+                {
+                    match_j = j;
+                    break;
+                }
+            }
+            j = j + 1;
+        }
+        if match_j < 0 {
+            print_str("  - ");
+            print_buf_cstr(a, nb_a.lo, nb_a.hi, 40);
+            print_str(" (only in A, size=");
+            print_i32(sz_a);
+            println(")");
+            only_a_cnt = only_a_cnt + 1;
+        } else {
+            buf_set(seen_b, match_j, 1);
+            let so_b: i32 = mb.sh_off + match_j * mb.sh_entsize;
+            let off_b_u: U64 = read_u64_e(b, len_b, so_b + 24, mb.is_be);
+            let sz_b_u: U64 = read_u64_e(b, len_b, so_b + 32, mb.is_be);
+            let off_b: i32 = u64_to_i32(&off_b_u);
+            let sz_b: i32 = u64_to_i32(&sz_b_u);
+            if off_a == off_b && sz_a == sz_b {
+                same_cnt = same_cnt + 1;
+            } else {
+                changed_cnt = changed_cnt + 1;
+                print_str("  ~ ");
+                print_buf_cstr(a, nb_a.lo, nb_a.hi, 40);
+                print_str(" off: ");
+                put_hex_i32(off_a);
+                print_str(" -> ");
+                put_hex_i32(off_b);
+                print_str(" (");
+                print_signed_delta(off_a, off_b);
+                print_str(")  size: ");
+                print_i32(sz_a);
+                print_str(" -> ");
+                print_i32(sz_b);
+                print_str(" (");
+                print_signed_delta(sz_a, sz_b);
+                println(")");
+            }
+        }
+        i = i + 1;
+    }
+
+    let mut j: i32 = 1;
+    while j < mb.sh_num {
+        if buf_get(seen_b, j) == 0 {
+            let so_b: i32 = mb.sh_off + j * mb.sh_entsize;
+            let sz_b_u: U64 = read_u64_e(b, len_b, so_b + 32, mb.is_be);
+            let sz_b: i32 = u64_to_i32(&sz_b_u);
+            let nb_b: U32 = elf64_sec_name_bounds(b, len_b, mb, j);
+            print_str("  + ");
+            if nb_b.ok == 1 {
+                print_buf_cstr(b, nb_b.lo, nb_b.hi, 40);
+            } else {
+                print_str("<name-oob>");
+            }
+            print_str(" (only in B, size=");
+            print_i32(sz_b);
+            println(")");
+            only_b_cnt = only_b_cnt + 1;
+        }
+        j = j + 1;
+    }
+
+    print_str("  summary: unchanged=");
+    print_i32(same_cnt);
+    print_str(", changed=");
+    print_i32(changed_cnt);
+    print_str(", only_A=");
+    print_i32(only_a_cnt);
+    print_str(", only_B=");
+    print_i32_nl(only_b_cnt);
+    buf_free(seen_b);
+    return 0;
+}
+
+fn diff_sections_pe(
+    a: Buf, len_a: i32, ma: &BinMeta,
+    b: Buf, len_b: i32, mb: &BinMeta
+) -> i32 {
+    nl();
+    println("=== Section Comparison (by name, PE) ===");
+    let seen_b: Buf = buf_new(mb.sh_num + 1);
+    if buf_len(seen_b) < 0 {
+        println("  error: could not allocate tracking buffer");
+        return -1;
+    }
+    let mut k: i32 = 0;
+    while k < mb.sh_num {
+        buf_push(seen_b, 0);
+        k = k + 1;
+    }
+
+    let mut same_cnt: i32 = 0;
+    let mut changed_cnt: i32 = 0;
+    let mut only_a_cnt: i32 = 0;
+    let mut only_b_cnt: i32 = 0;
+
+    let mut i: i32 = 0;
+    while i < ma.sh_num {
+        let so_a: i32 = ma.sh_off + i * 40;
+        let sz_a_u: U32 = read_u32_le(a, len_a, so_a + 16);
+        let off_a_u: U32 = read_u32_le(a, len_a, so_a + 20);
+        let sz_a: i32 = u32_to_i32(&sz_a_u);
+        let off_a: i32 = u32_to_i32(&off_a_u);
+        let mut match_j: i32 = -1;
+        let mut j: i32 = 0;
+        while j < mb.sh_num {
+            if buf_get(seen_b, j) == 0 {
+                let so_b: i32 = mb.sh_off + j * 40;
+                if buf_cstr_eq(a, so_a, so_a + 8, b, so_b, so_b + 8) == 1 {
+                    match_j = j;
+                    break;
+                }
+            }
+            j = j + 1;
+        }
+        if match_j < 0 {
+            print_str("  - ");
+            print_buf_cstr(a, so_a, so_a + 8, 8);
+            print_str(" (only in A, rsize=");
+            print_i32(sz_a);
+            println(")");
+            only_a_cnt = only_a_cnt + 1;
+        } else {
+            buf_set(seen_b, match_j, 1);
+            let so_b: i32 = mb.sh_off + match_j * 40;
+            let sz_b_u: U32 = read_u32_le(b, len_b, so_b + 16);
+            let off_b_u: U32 = read_u32_le(b, len_b, so_b + 20);
+            let sz_b: i32 = u32_to_i32(&sz_b_u);
+            let off_b: i32 = u32_to_i32(&off_b_u);
+            if off_a == off_b && sz_a == sz_b {
+                same_cnt = same_cnt + 1;
+            } else {
+                changed_cnt = changed_cnt + 1;
+                print_str("  ~ ");
+                print_buf_cstr(a, so_a, so_a + 8, 8);
+                print_str(" roff: ");
+                put_hex_i32(off_a);
+                print_str(" -> ");
+                put_hex_i32(off_b);
+                print_str(" (");
+                print_signed_delta(off_a, off_b);
+                print_str(")  rsize: ");
+                print_i32(sz_a);
+                print_str(" -> ");
+                print_i32(sz_b);
+                print_str(" (");
+                print_signed_delta(sz_a, sz_b);
+                println(")");
+            }
+        }
+        i = i + 1;
+    }
+
+    let mut j: i32 = 0;
+    while j < mb.sh_num {
+        if buf_get(seen_b, j) == 0 {
+            let so_b: i32 = mb.sh_off + j * 40;
+            let sz_b_u: U32 = read_u32_le(b, len_b, so_b + 16);
+            let sz_b: i32 = u32_to_i32(&sz_b_u);
+            print_str("  + ");
+            print_buf_cstr(b, so_b, so_b + 8, 8);
+            print_str(" (only in B, rsize=");
+            print_i32(sz_b);
+            println(")");
+            only_b_cnt = only_b_cnt + 1;
+        }
+        j = j + 1;
+    }
+
+    print_str("  summary: unchanged=");
+    print_i32(same_cnt);
+    print_str(", changed=");
+    print_i32(changed_cnt);
+    print_str(", only_A=");
+    print_i32(only_a_cnt);
+    print_str(", only_B=");
+    print_i32_nl(only_b_cnt);
+    buf_free(seen_b);
+    return 0;
+}
+
+fn print_i32_nl(n: i32) -> i32 {
+    print_i32(n);
+    nl();
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point
+// ---------------------------------------------------------------------------
+
+fn main() -> i32 {
+    if arg_count() < 3 {
+        eprint_str("usage: bin_diff <file_a> <file_b> [max_diffs]\n");
+        return 2;
+    }
+    let path_a: str = arg_get(1);
+    let path_b: str = arg_get(2);
+    let mut max_diffs: i32 = 32;
+    if arg_count() >= 4 {
+        max_diffs = parse_pos_i32(arg_get(3), 32);
+        if max_diffs > 256 {
+            max_diffs = 256;
+        }
+    }
+
+    // 128 MB per-file cap so debug vs release compiler binaries can be compared.
+    let limit: i32 = 134217728;
+    let a: Buf = buf_from_file(path_a, limit);
+    let len_a: i32 = buf_len(a);
+    if len_a < 0 {
+        eprint_str("error: failed to read file A (code ");
+        if len_a == -1 { eprint_str("-1: not found"); }
+        else if len_a == -2 { eprint_str("-2: exceeds 128 MB limit"); }
+        else { eprint_str("I/O or memory failure"); }
+        eprint_str(")\n");
+        return 2;
+    }
+
+    let b: Buf = buf_from_file(path_b, limit);
+    let len_b: i32 = buf_len(b);
+    if len_b < 0 {
+        buf_free(a);
+        eprint_str("error: failed to read file B (code ");
+        if len_b == -1 { eprint_str("-1: not found"); }
+        else if len_b == -2 { eprint_str("-2: exceeds 128 MB limit"); }
+        else { eprint_str("I/O or memory failure"); }
+        eprint_str(")\n");
+        return 2;
+    }
+
+    println("=== Binary Diff ===");
+    print_str("  A: "); println(path_a);
+    print_str("  B: "); println(path_b);
+    print_str("  size A: "); print_i32(len_a); println(" bytes");
+    print_str("  size B: "); print_i32(len_b); println(" bytes");
+    print_str("  size delta (B - A): "); print_signed_delta(len_a, len_b); println(" bytes");
+
+    let ma: BinMeta = parse_meta(a, len_a);
+    let mb: BinMeta = parse_meta(b, len_b);
+
+    nl();
+    println("=== Header Comparison ===");
+    print_str("  format:  ");
+    print_fmt_name(ma.fmt);
+    print_str(" vs ");
+    print_fmt_name(mb.fmt);
+    if ma.fmt == mb.fmt { println(" [SAME]"); } else { println(" [DIFF]"); }
+
+    if ma.valid == 1 && mb.valid == 1 {
+        print_str("  machine: ");
+        print_machine_name(ma.fmt, ma.machine);
+        print_str(" vs ");
+        print_machine_name(mb.fmt, mb.machine);
+        if ma.machine == mb.machine { println(" [SAME]"); } else { println(" [DIFF]"); }
+
+        print_str("  type:    ");
+        put_hex_i32(ma.etype);
+        print_str(" vs ");
+        put_hex_i32(mb.etype);
+        if ma.etype == mb.etype { println(" [SAME]"); } else { println(" [DIFF]"); }
+
+        print_str("  entry:   ");
+        put_hex_u64_compact(&ma.entry);
+        print_str(" vs ");
+        put_hex_u64_compact(&mb.entry);
+        if u64_eq(&ma.entry, &mb.entry) == 1 { println(" [SAME]"); } else { println(" [DIFF]"); }
+
+        print_str("  sects:   ");
+        print_i32(ma.sh_num);
+        print_str(" vs ");
+        print_i32(mb.sh_num);
+        if ma.sh_num == mb.sh_num { println(" [SAME]"); } else { println(" [DIFF]"); }
+    }
+
+    if ma.fmt == 2 && mb.fmt == 2 && ma.valid == 1 && mb.valid == 1 {
+        diff_sections_elf64(a, len_a, &ma, b, len_b, &mb);
+    } else if (ma.fmt == 3 || ma.fmt == 4) && (mb.fmt == 3 || mb.fmt == 4)
+        && ma.valid == 1 && mb.valid == 1
+    {
+        diff_sections_pe(a, len_a, &ma, b, len_b, &mb);
+    }
+
+    nl();
+    print_str("=== First ");
+    print_i32(max_diffs);
+    println(" Differing Bytes (overlap) ===");
+    let mut min_len: i32 = len_a;
+    if len_b < min_len { min_len = len_b; }
+
+    let mut diff_cnt: i32 = 0;
+    let mut shown: i32 = 0;
+    let mut i: i32 = 0;
+    while i < min_len {
+        let ba: i32 = buf_get(a, i);
+        let bb: i32 = buf_get(b, i);
+        if ba != bb {
+            if shown < max_diffs {
+                print_str("  ");
+                put_hex_i32(i);
+                print_str(": 0x");
+                put_hex_byte(ba);
+                print_str(" -> 0x");
+                put_hex_byte(bb);
+                nl();
+                shown = shown + 1;
+            }
+            diff_cnt = diff_cnt + 1;
+        }
+        i = i + 1;
+    }
+
+    print_str("  differing bytes in overlap (");
+    print_i32(min_len);
+    print_str(" B): ");
+    print_i32_nl(diff_cnt);
+    if len_a != len_b {
+        print_str("  extra trailing bytes: ");
+        if len_b > len_a {
+            print_i32(len_b - len_a);
+            println(" (in B)");
+        } else {
+            print_i32(len_a - len_b);
+            println(" (in A)");
+        }
+    }
+
+    buf_free(a);
+    buf_free(b);
+
+    if diff_cnt == 0 && len_a == len_b {
+        println("Result: IDENTICAL");
+        return 0;
+    }
+    println("Result: DIFFERENT");
+    return 1;
+}

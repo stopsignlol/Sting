@@ -1,0 +1,395 @@
+// tools/bin_inspect/pcap_parse.sting
+// Pure-Sting offline classic libpcap (.pcap) global/packet header +
+// Ethernet II / 802.1Q / IPv4 / TCP summary decoder.
+// Strictly read-only and offline: zero sockets, capture APIs, or network I/O.
+// Pure M80/M81 baseline (no M83 builtins required). Pure ASCII source.
+//
+// Error codes (`Result<PcapReport, i32>`):
+//   1 = ERR_PCAP_TRUNC         (buffer invalid or shorter than 24-byte header)
+//   2 = ERR_PCAP_BAD_MAGIC     (magic not LE/BE usec or LE/BE nsec)
+//   3 = ERR_PCAP_BAD_VERSION   (version != 2.4)
+//   4 = ERR_PCAP_BAD_SNAPLEN   (snaplen == 0)
+//   5 = ERR_PCAP_PKT_HDR_TRUNC (trailing bytes < 16-byte packet header)
+//   6 = ERR_PCAP_PKT_DATA_OOB  (incl_len overflows or exceeds buffer length)
+
+pub copy struct PcapReport {
+    big_endian: i32,
+    nanosec: i32,
+    version_major: i32,
+    version_minor: i32,
+    snaplen: u32,
+    linktype: u32,
+    huge_snaplen: i32,
+    packet_count: i32,
+    truncated_packets: i32,
+    snaplen_anomalies: i32,
+    origlen_anomalies: i32,
+    ts_anomalies: i32,
+    short_frame_count: i32,
+    vlan_count: i32,
+    ipv4_count: i32,
+    ipv6_count: i32,
+    arp_count: i32,
+    other_l3_count: i32,
+    tcp_count: i32,
+    udp_count: i32,
+    malformed_l3_count: i32,
+    malformed_l4_count: i32,
+    syn_count: i32,
+    synack_count: i32,
+    fin_count: i32,
+    rst_count: i32,
+    suspicious_flag_count: i32,
+    tcp_zero_window_count: i32,
+    last_src_ip: u32,
+    last_dst_ip: u32,
+    last_src_port: i32,
+    last_dst_port: i32,
+    last_tcp_flags: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Checked endian-aware Buf readers (zero overflow / traps).
+// ---------------------------------------------------------------------------
+
+fn rd_u8(b: Buf, off: i32, limit: i32, err_code: i32) -> Result<i32, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || limit < 0 || limit > n || off < 0 || off >= limit {
+        return Err(err_code);
+    }
+    let v: i32 = buf_get(b, off);
+    if v < 0 {
+        return Err(err_code);
+    }
+    Ok(v & 0xFF)
+}
+
+fn rd_u16_be(b: Buf, off: i32, limit: i32, err_code: i32) -> Result<i32, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || limit < 2 || limit > n || off < 0 || off > limit - 2 {
+        return Err(err_code);
+    }
+    let b0: i32 = rd_u8(b, off, limit, err_code)?;
+    let b1: i32 = rd_u8(b, off + 1, limit, err_code)?;
+    Ok((b0 << 8) | b1)
+}
+
+fn rd_u16_endian(b: Buf, off: i32, limit: i32, big_endian: i32, err_code: i32) -> Result<i32, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || limit < 2 || limit > n || off < 0 || off > limit - 2 {
+        return Err(err_code);
+    }
+    if big_endian == 1 {
+        return rd_u16_be(b, off, limit, err_code);
+    }
+    let v: i64 = buf_u16_le(b, off);
+    if v < (0 as i64) {
+        return Err(err_code);
+    }
+    Ok(v as i32)
+}
+
+fn rd_u32_be(b: Buf, off: i32, limit: i32, err_code: i32) -> Result<u32, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || limit < 4 || limit > n || off < 0 || off > limit - 4 {
+        return Err(err_code);
+    }
+    let b0: u32 = (rd_u8(b, off, limit, err_code)?) as u32;
+    let b1: u32 = (rd_u8(b, off + 1, limit, err_code)?) as u32;
+    let b2: u32 = (rd_u8(b, off + 2, limit, err_code)?) as u32;
+    let b3: u32 = (rd_u8(b, off + 3, limit, err_code)?) as u32;
+    Ok((b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3)
+}
+
+fn rd_u32_endian(b: Buf, off: i32, limit: i32, big_endian: i32, err_code: i32) -> Result<u32, i32> {
+    let n: i32 = buf_len(b);
+    if n < 0 || limit < 4 || limit > n || off < 0 || off > limit - 4 {
+        return Err(err_code);
+    }
+    if big_endian == 1 {
+        return rd_u32_be(b, off, limit, err_code);
+    }
+    let v: i64 = buf_u32_le(b, off);
+    if v < (0 as i64) {
+        return Err(err_code);
+    }
+    Ok(v as u32)
+}
+
+fn u64_max_val() -> u64 {
+    let half: u64 = (0xFFFFFFFF as u32) as u64;
+    (half << (32 as u64)) | half
+}
+
+fn u64_add_checked(a: u64, b: u64, err_code: i32) -> Result<u64, i32> {
+    if b > u64_max_val() - a {
+        return Err(err_code);
+    }
+    Ok(a + b)
+}
+
+fn is_suspicious_tcp_flags(flags: i32) -> i32 {
+    let low6: i32 = flags & 0x3F;
+    if low6 == 0 { return 1; }         // NULL scan
+    if low6 == 0x29 { return 1; }      // FIN+PSH+URG (Xmas)
+    if (low6 & 0x03) == 0x03 { return 1; } // SYN+FIN
+    if (low6 & 0x06) == 0x06 { return 1; } // SYN+RST
+    0
+}
+
+pub fn parse_pcap(b: Buf) -> Result<PcapReport, i32> {
+    let file_len_i: i32 = buf_len(b);
+    if file_len_i < 24 {
+        return Err(1);
+    }
+    let file_len: u64 = file_len_i as u64;
+
+    // Interpret magic as big-endian bytes to classify endianness & precision.
+    let magic_be: u32 = rd_u32_be(b, 0, file_len_i, 1)?;
+    let mut big_endian: i32 = 0;
+    let mut nanosec: i32 = 0;
+    if magic_be == (0xA1B2C3D4 as u32) {
+        big_endian = 1;
+        nanosec = 0;
+    } else if magic_be == (0xD4C3B2A1 as u32) {
+        big_endian = 0;
+        nanosec = 0;
+    } else if magic_be == (0xA1B23C4D as u32) {
+        big_endian = 1;
+        nanosec = 1;
+    } else if magic_be == (0x4D3CB2A1 as u32) {
+        big_endian = 0;
+        nanosec = 1;
+    } else {
+        return Err(2);
+    }
+
+    let ver_maj: i32 = rd_u16_endian(b, 4, file_len_i, big_endian, 1)?;
+    let ver_min: i32 = rd_u16_endian(b, 6, file_len_i, big_endian, 1)?;
+    if ver_maj != 2 || ver_min != 4 {
+        return Err(3);
+    }
+    let snaplen: u32 = rd_u32_endian(b, 16, file_len_i, big_endian, 1)?;
+    if snaplen == (0 as u32) {
+        return Err(4);
+    }
+    let huge_snaplen: i32 = if snaplen > (262144 as u32) { 1 } else { 0 };
+    let linktype: u32 = rd_u32_endian(b, 20, file_len_i, big_endian, 1)?;
+
+    let subsec_limit: u32 = if nanosec == 1 { 1000000000 as u32 } else { 1000000 as u32 };
+    let mut packet_count: i32 = 0;
+    let mut truncated_packets: i32 = 0;
+    let mut snaplen_anomalies: i32 = 0;
+    let mut origlen_anomalies: i32 = 0;
+    let mut ts_anomalies: i32 = 0;
+    let mut short_frame_count: i32 = 0;
+    let mut vlan_count: i32 = 0;
+    let mut ipv4_count: i32 = 0;
+    let mut ipv6_count: i32 = 0;
+    let mut arp_count: i32 = 0;
+    let mut other_l3_count: i32 = 0;
+    let mut tcp_count: i32 = 0;
+    let mut udp_count: i32 = 0;
+    let mut malformed_l3_count: i32 = 0;
+    let mut malformed_l4_count: i32 = 0;
+    let mut syn_count: i32 = 0;
+    let mut synack_count: i32 = 0;
+    let mut fin_count: i32 = 0;
+    let mut rst_count: i32 = 0;
+    let mut suspicious_flag_count: i32 = 0;
+    let mut tcp_zero_window_count: i32 = 0;
+    let mut last_src_ip: u32 = 0 as u32;
+    let mut last_dst_ip: u32 = 0 as u32;
+    let mut last_src_port: i32 = 0;
+    let mut last_dst_port: i32 = 0;
+    let mut last_tcp_flags: i32 = 0;
+
+    let mut has_prev_ts: i32 = 0;
+    let mut prev_sec: u32 = 0 as u32;
+    let mut prev_sub: u32 = 0 as u32;
+
+    let mut pos: i32 = 24;
+    while pos < file_len_i {
+        if pos > file_len_i - 16 {
+            return Err(5);
+        }
+        let ts_sec: u32 = rd_u32_endian(b, pos, file_len_i, big_endian, 5)?;
+        let ts_sub: u32 = rd_u32_endian(b, pos + 4, file_len_i, big_endian, 5)?;
+        let incl_len: u32 = rd_u32_endian(b, pos + 8, file_len_i, big_endian, 5)?;
+        let orig_len: u32 = rd_u32_endian(b, pos + 12, file_len_i, big_endian, 5)?;
+
+        let pkt_start: i32 = pos + 16;
+        let pkt_end_u64: u64 = u64_add_checked(pkt_start as u64, incl_len as u64, 6)?;
+        if pkt_end_u64 > file_len {
+            return Err(6);
+        }
+        let pkt_end: i32 = pkt_end_u64 as i32;
+        packet_count += 1;
+
+        if incl_len > snaplen {
+            snaplen_anomalies += 1;
+        }
+        if incl_len > orig_len {
+            origlen_anomalies += 1;
+        }
+        if incl_len < orig_len {
+            truncated_packets += 1;
+        }
+
+        let mut bad_ts: i32 = 0;
+        if ts_sub >= subsec_limit {
+            bad_ts = 1;
+        } else if has_prev_ts == 1 {
+            if ts_sec < prev_sec {
+                bad_ts = 1;
+            } else if ts_sec == prev_sec && ts_sub < prev_sub {
+                bad_ts = 1;
+            }
+        }
+        if bad_ts == 1 {
+            ts_anomalies += 1;
+        } else {
+            has_prev_ts = 1;
+            prev_sec = ts_sec;
+            prev_sub = ts_sub;
+        }
+
+        if linktype == (1 as u32) {
+            // LINKTYPE_ETHERNET
+            if incl_len < (14 as u32) {
+                short_frame_count += 1;
+            } else {
+                let mut ethertype: i32 = rd_u16_be(b, pkt_start + 12, pkt_end, 6)?;
+                let mut l3_off: i32 = pkt_start + 14;
+                if ethertype == 0x8100 {
+                    // Single 802.1Q VLAN tag
+                    if pkt_end - pkt_start < 18 {
+                        short_frame_count += 1;
+                        l3_off = pkt_end;
+                        ethertype = -1;
+                    } else {
+                        vlan_count += 1;
+                        ethertype = rd_u16_be(b, pkt_start + 16, pkt_end, 6)?;
+                        l3_off = pkt_start + 18;
+                    }
+                }
+
+                if ethertype == 0x0800 {
+                    ipv4_count += 1;
+                    if l3_off > pkt_end - 20 {
+                        malformed_l3_count += 1;
+                    } else {
+                        let v_ihl: i32 = rd_u8(b, l3_off, pkt_end, 6)?;
+                        let ip_ver: i32 = (v_ihl >> 4) & 0x0F;
+                        let ihl_bytes: i32 = (v_ihl & 0x0F) * 4;
+                        let tot_len: i32 = rd_u16_be(b, l3_off + 2, pkt_end, 6)?;
+                        let avail_l3: i32 = pkt_end - l3_off;
+                        let mut ip_ok: i32 = 1;
+                        if ip_ver != 4 || ihl_bytes < 20 || ihl_bytes > avail_l3 {
+                            ip_ok = 0;
+                        } else if tot_len < ihl_bytes {
+                            ip_ok = 0;
+                        } else if incl_len == orig_len && tot_len > avail_l3 {
+                            ip_ok = 0;
+                        }
+                        if ip_ok == 0 {
+                            malformed_l3_count += 1;
+                        } else {
+                            let proto: i32 = rd_u8(b, l3_off + 9, pkt_end, 6)?;
+                            last_src_ip = rd_u32_be(b, l3_off + 12, pkt_end, 6)?;
+                            last_dst_ip = rd_u32_be(b, l3_off + 16, pkt_end, 6)?;
+                            let l4_off: i32 = l3_off + ihl_bytes;
+                            if proto == 6 {
+                                tcp_count += 1;
+                                if l4_off > pkt_end - 20 {
+                                    malformed_l4_count += 1;
+                                } else {
+                                    let sport: i32 = rd_u16_be(b, l4_off, pkt_end, 6)?;
+                                    let dport: i32 = rd_u16_be(b, l4_off + 2, pkt_end, 6)?;
+                                    let doff_byte: i32 = rd_u8(b, l4_off + 12, pkt_end, 6)?;
+                                    let doff_bytes: i32 = ((doff_byte >> 4) & 0x0F) * 4;
+                                    let tflags: i32 = rd_u8(b, l4_off + 13, pkt_end, 6)?;
+                                    let twin: i32 = rd_u16_be(b, l4_off + 14, pkt_end, 6)?;
+                                    if doff_bytes < 20 || doff_bytes > pkt_end - l4_off {
+                                        malformed_l4_count += 1;
+                                    } else {
+                                        last_src_port = sport;
+                                        last_dst_port = dport;
+                                        last_tcp_flags = tflags;
+                                        if twin == 0 {
+                                            tcp_zero_window_count += 1;
+                                        }
+                                        if (tflags & 0x02) != 0 && (tflags & 0x10) == 0 {
+                                            syn_count += 1;
+                                        }
+                                        if (tflags & 0x12) == 0x12 {
+                                            synack_count += 1;
+                                        }
+                                        if (tflags & 0x01) != 0 {
+                                            fin_count += 1;
+                                        }
+                                        if (tflags & 0x04) != 0 {
+                                            rst_count += 1;
+                                        }
+                                        if is_suspicious_tcp_flags(tflags) == 1 {
+                                            suspicious_flag_count += 1;
+                                        }
+                                    }
+                                }
+                            } else if proto == 17 {
+                                udp_count += 1;
+                                if l4_off > pkt_end - 8 {
+                                    malformed_l4_count += 1;
+                                }
+                            }
+                        }
+                    }
+                } else if ethertype == 0x86DD {
+                    ipv6_count += 1;
+                } else if ethertype == 0x0806 {
+                    arp_count += 1;
+                } else if ethertype >= 0 {
+                    other_l3_count += 1;
+                }
+            }
+        }
+
+        pos = pkt_end;
+    }
+
+    Ok(PcapReport {
+        big_endian: big_endian,
+        nanosec: nanosec,
+        version_major: ver_maj,
+        version_minor: ver_min,
+        snaplen: snaplen,
+        linktype: linktype,
+        huge_snaplen: huge_snaplen,
+        packet_count: packet_count,
+        truncated_packets: truncated_packets,
+        snaplen_anomalies: snaplen_anomalies,
+        origlen_anomalies: origlen_anomalies,
+        ts_anomalies: ts_anomalies,
+        short_frame_count: short_frame_count,
+        vlan_count: vlan_count,
+        ipv4_count: ipv4_count,
+        ipv6_count: ipv6_count,
+        arp_count: arp_count,
+        other_l3_count: other_l3_count,
+        tcp_count: tcp_count,
+        udp_count: udp_count,
+        malformed_l3_count: malformed_l3_count,
+        malformed_l4_count: malformed_l4_count,
+        syn_count: syn_count,
+        synack_count: synack_count,
+        fin_count: fin_count,
+        rst_count: rst_count,
+        suspicious_flag_count: suspicious_flag_count,
+        tcp_zero_window_count: tcp_zero_window_count,
+        last_src_ip: last_src_ip,
+        last_dst_ip: last_dst_ip,
+        last_src_port: last_src_port,
+        last_dst_port: last_dst_port,
+        last_tcp_flags: last_tcp_flags,
+    })
+}

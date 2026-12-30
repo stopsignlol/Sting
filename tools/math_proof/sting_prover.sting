@@ -1,0 +1,2587 @@
+//! Self-Hosted Exact-Integer Proof Checker (`sting-proof/1`) in Pure Sting.
+//!
+//! Independently replays ordered-ring proof certificates over exact integers
+//! and verifies the `certificate:` SHA-256 tamper binding in pure Sting without
+//! calling Rust, an SMT solver, or any external library. Uses native Sting `i64`
+//! (with `as` casts and `0x` hex literals), `i32` bitwise/shift `& | ^ << >>`
+//! for SHA-256, `str`, `Buf`, `struct`, `&T`/`&mut T`, `%`, `break`/`continue`,
+//! `arg_count`/`arg_get`, `buf_*`, `str_*`, and `extern "C" fn putchar`.
+//!
+//! Usage:
+//!   sting_prover <file.proof>
+//!
+//! Supported `sting-proof/1` format:
+//!   # comment (full line only)
+//!   proposition: <fact>
+//!   types: x: int, y: int
+//!   assumption h1: <fact>
+//!   certificate: <64 hex digits, upper or lower case>
+//!   steps:
+//!     s1: <fact> by <rule> [premise-id ...]
+//!
+//! Supported rules (all 12 `sting-proof/1` rules):
+//!   given, refl, eval, normalize, sym, add_mono, sub_mono, neg_mono,
+//!   mul_mono, trans, weaken, ne_of_lt
+//!
+//! SHA-256 binding:
+//!   The canonical binding text is rendered byte-for-byte like Rust
+//!   `compiler/src/proof.rs` (`sting-proof/1\n`, proposition, declared types in
+//!   order, assumptions in order, steps with facts/rules/premises in order) and
+//!   hashed with FIPS 180-4 SHA-256 implemented below over i32 bit patterns.
+//!   Output prints `certificate-sha256: verified <lowercase-hex>` on match and
+//!   `certificate-sha256: mismatch (computed <lowercase-hex>)` on mismatch.
+//!   The comparison is case-insensitive on the file's hex field, matching Rust.
+//!
+//! Counterexample search:
+//!   When the certificate binding is verified and every step replays cleanly
+//!   but the final step does not state the proposition, a bounded deterministic
+//!   search (max 4096 trials, widening integer stages) looks for a concrete
+//!   assignment satisfying every assumption and falsifying the proposition
+//!   under checked `i64` arithmetic. Trials that overflow are skipped; a
+//!   `disproved` verdict is only emitted with a verified concrete witness.
+//!
+//! Exit codes:
+//!   0  proved               (binding verified, every step checked, final step = proposition)
+//!   1  usage / I/O error
+//!   2  invalid-certificate  (malformed, certificate format/mismatch, bad type,
+//!                            undeclared id, unknown rule, bad arity, or invalid rule)
+//!   3  disproved            (valid binding/steps, proposition not derived, and checked
+//!                            counterexample satisfies all assumptions and falsifies proposition)
+//!   4  unknown              (valid binding/steps that neither prove nor disprove within bounds,
+//!                            or i64/degree/term/variable/step/buffer limit exceeded)
+//!
+//! Remaining limitations of this pure-Sting checker:
+//!   1. Exact arithmetic range is checked `i64` (not Rust's `i128`). Literals
+//!      and intermediates outside `i64` report `unknown` (exit 4), never wrap.
+//!   2. Bounded counterexample search covers small integers (up to +/-100,
+//!      4096 trials max); larger witnesses report `unknown` (exit 4).
+//!   3. The canonical binding buffer is capped at 1 MiB (input files at 64 KiB);
+//!      exceeding internal proof tables reports `unknown` (exit 4).
+
+extern "C" fn putchar(c: i32) -> i32;
+
+fn i32_min() -> i32 { return -2147483647 - 1; }
+fn i32_max() -> i32 { return 2147483647; }
+fn i64_min() -> i64 { return -9223372036854775807 - 1; }
+fn i64_max() -> i64 { return 0x7fffffffffffffff; }
+
+fn max_vars() -> i32 { return 16; }
+fn max_steps() -> i32 { return 256; }
+fn max_poly_terms() -> i32 { return 128; }
+fn max_expr_depth() -> i32 { return 128; }
+fn max_cx_trials() -> i32 { return 4096; }
+
+// Relations
+fn rel_eq() -> i32 { return 0; }
+fn rel_ne() -> i32 { return 1; }
+fn rel_le() -> i32 { return 2; }
+fn rel_lt() -> i32 { return 3; }
+
+// AST node tags
+fn node_int() -> i32 { return 0; }
+fn node_var() -> i32 { return 1; }
+fn node_neg() -> i32 { return 2; }
+fn node_add() -> i32 { return 3; }
+fn node_sub() -> i32 { return 4; }
+fn node_mul() -> i32 { return 5; }
+fn node_big() -> i32 { return 6; }
+
+// Token kinds
+fn tok_ident() -> i32 { return 1; }
+fn tok_num() -> i32 { return 2; }
+fn tok_plus() -> i32 { return 3; }
+fn tok_minus() -> i32 { return 4; }
+fn tok_star() -> i32 { return 5; }
+fn tok_lparen() -> i32 { return 6; }
+fn tok_rparen() -> i32 { return 7; }
+fn tok_eq() -> i32 { return 8; }
+fn tok_ne() -> i32 { return 9; }
+fn tok_le() -> i32 { return 10; }
+fn tok_lt() -> i32 { return 11; }
+fn tok_ge() -> i32 { return 12; }
+fn tok_gt() -> i32 { return 13; }
+
+// Status codes used internally:
+//   0 = ok
+//   2 = invalid-certificate
+//   4 = unknown (budget/overflow/unresolved)
+
+struct I32Res {
+    status: i32,
+    val: i32,
+}
+
+struct I64Res {
+    status: i32,
+    val: i64,
+}
+
+fn ok_i32(v: i32) -> I32Res { return I32Res { status: 0, val: v }; }
+fn err_i32(s: i32) -> I32Res { return I32Res { status: s, val: 0 }; }
+fn ok_i64(v: i64) -> I64Res { return I64Res { status: 0, val: v }; }
+fn err_i64(s: i32) -> I64Res { return I64Res { status: s, val: 0 }; }
+
+// ---------------------------------------------------------------------------
+// Checked i64 arithmetic & lossless LE codecs (i32 4B, i64 8B) over byte `Buf`
+// ---------------------------------------------------------------------------
+
+fn ck64_neg(a: i64) -> I64Res {
+    if a == i64_min() { return err_i64(4); }
+    return ok_i64(-a);
+}
+
+fn ck64_add(a: i64, b: i64) -> I64Res {
+    if b > 0 && a > i64_max() - b { return err_i64(4); }
+    if b < 0 && a < i64_min() - b { return err_i64(4); }
+    return ok_i64(a + b);
+}
+
+fn ck64_sub(a: i64, b: i64) -> I64Res {
+    if b < 0 && a > i64_max() + b { return err_i64(4); }
+    if b > 0 && a < i64_min() + b { return err_i64(4); }
+    return ok_i64(a - b);
+}
+
+fn ck64_mul(a: i64, b: i64) -> I64Res {
+    if a == 0 || b == 0 { return ok_i64(0); }
+    if a > 0 {
+        if b > 0 {
+            if a > i64_max() / b { return err_i64(4); }
+        } else {
+            if b < i64_min() / a { return err_i64(4); }
+        }
+    } else {
+        if b > 0 {
+            if a < i64_min() / b { return err_i64(4); }
+        } else {
+            if a < i64_max() / b { return err_i64(4); }
+        }
+    }
+    return ok_i64(a * b);
+}
+
+fn encode_i64_byte(b: Buf, off: i32, v: i64, is_push: i32) -> i32 {
+    let mut b0: i32 = 0;
+    let mut b1: i32 = 0;
+    let mut b2: i32 = 0;
+    let mut b3: i32 = 0;
+    let mut b4: i32 = 0;
+    let mut b5: i32 = 0;
+    let mut b6: i32 = 0;
+    let mut b7: i32 = 0;
+    if v == i64_min() {
+        b7 = 128;
+    } else {
+        let mut mag: i64 = v;
+        let mut sign_bit: i32 = 0;
+        if mag < 0 {
+            mag = -mag;
+            sign_bit = 128;
+        }
+        b0 = (mag & 0xff) as i32; mag = mag >> 8;
+        b1 = (mag & 0xff) as i32; mag = mag >> 8;
+        b2 = (mag & 0xff) as i32; mag = mag >> 8;
+        b3 = (mag & 0xff) as i32; mag = mag >> 8;
+        b4 = (mag & 0xff) as i32; mag = mag >> 8;
+        b5 = (mag & 0xff) as i32; mag = mag >> 8;
+        b6 = (mag & 0xff) as i32; mag = mag >> 8;
+        b7 = ((mag & 0xff) as i32) + sign_bit;
+    }
+    if is_push == 1 {
+        if buf_push(b, b0) != 0 || buf_push(b, b1) != 0 || buf_push(b, b2) != 0 || buf_push(b, b3) != 0 ||
+           buf_push(b, b4) != 0 || buf_push(b, b5) != 0 || buf_push(b, b6) != 0 || buf_push(b, b7) != 0 {
+            return 4;
+        }
+    } else {
+        if buf_set(b, off, b0) != 0 || buf_set(b, off + 1, b1) != 0 || buf_set(b, off + 2, b2) != 0 || buf_set(b, off + 3, b3) != 0 ||
+           buf_set(b, off + 4, b4) != 0 || buf_set(b, off + 5, b5) != 0 || buf_set(b, off + 6, b6) != 0 || buf_set(b, off + 7, b7) != 0 {
+            return 4;
+        }
+    }
+    return 0;
+}
+
+fn buf_push_i64(b: Buf, v: i64) -> i32 { return encode_i64_byte(b, 0, v, 1); }
+fn buf_set_i64(b: Buf, off: i32, v: i64) -> i32 { return encode_i64_byte(b, off, v, 0); }
+
+fn buf_get_i64(b: Buf, off: i32) -> i64 {
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    let b2: i32 = buf_get(b, off + 2);
+    let b3: i32 = buf_get(b, off + 3);
+    let b4: i32 = buf_get(b, off + 4);
+    let b5: i32 = buf_get(b, off + 5);
+    let b6: i32 = buf_get(b, off + 6);
+    let b7: i32 = buf_get(b, off + 7);
+    if b7 == 128 && b6 == 0 && b5 == 0 && b4 == 0 && b3 == 0 && b2 == 0 && b1 == 0 && b0 == 0 {
+        return i64_min();
+    }
+    let mut neg: i32 = 0;
+    let mut top: i32 = b7;
+    if top >= 128 {
+        neg = 1;
+        top = top - 128;
+    }
+    let mag: i64 = ((top as i64) << 56) | ((b6 as i64) << 48) | ((b5 as i64) << 40) | ((b4 as i64) << 32) |
+                   ((b3 as i64) << 24) | ((b2 as i64) << 16) | ((b1 as i64) << 8) | (b0 as i64);
+    if neg != 0 { return -mag; }
+    return mag;
+}
+
+fn encode_i32_byte(b: Buf, off: i32, v: i32, is_push: i32) -> i32 {
+    let mut b0: i32 = 0;
+    let mut b1: i32 = 0;
+    let mut b2: i32 = 0;
+    let mut b3: i32 = 0;
+    if v >= 0 {
+        b0 = v % 256;
+        let q1: i32 = v / 256;
+        b1 = q1 % 256;
+        let q2: i32 = q1 / 256;
+        b2 = q2 % 256;
+        b3 = q2 / 256;
+    } else if v == i32_min() {
+        b3 = 128;
+    } else {
+        let u: i32 = v + i32_max();
+        let s0: i32 = (u % 256) + 1;
+        b0 = s0 % 256;
+        let c0: i32 = s0 / 256;
+        let q1: i32 = u / 256;
+        let s1: i32 = (q1 % 256) + c0;
+        b1 = s1 % 256;
+        let c1: i32 = s1 / 256;
+        let q2: i32 = q1 / 256;
+        let s2: i32 = (q2 % 256) + c1;
+        b2 = s2 % 256;
+        let c2: i32 = s2 / 256;
+        b3 = (q2 / 256) + c2 + 128;
+    }
+    if is_push == 1 {
+        if buf_push(b, b0) != 0 || buf_push(b, b1) != 0 || buf_push(b, b2) != 0 || buf_push(b, b3) != 0 {
+            return 4;
+        }
+    } else {
+        if buf_set(b, off, b0) != 0 || buf_set(b, off + 1, b1) != 0 || buf_set(b, off + 2, b2) != 0 || buf_set(b, off + 3, b3) != 0 {
+            return 4;
+        }
+    }
+    return 0;
+}
+
+fn buf_push_i32(b: Buf, v: i32) -> i32 { return encode_i32_byte(b, 0, v, 1); }
+fn buf_set_i32(b: Buf, off: i32, v: i32) -> i32 { return encode_i32_byte(b, off, v, 0); }
+
+fn buf_get_i32(b: Buf, off: i32) -> i32 {
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    let b2: i32 = buf_get(b, off + 2);
+    let b3: i32 = buf_get(b, off + 3);
+    if b3 < 128 {
+        return ((b3 * 256 + b2) * 256 + b1) * 256 + b0;
+    }
+    if b3 == 128 && b2 == 0 && b1 == 0 && b0 == 0 {
+        return i32_min();
+    }
+    let hi: i32 = ((b3 - 128) * 256 + b2) * 256 + b1;
+    let mut u: i32 = 0;
+    if b0 == 0 {
+        u = (hi - 1) * 256 + 255;
+    } else {
+        u = hi * 256 + (b0 - 1);
+    }
+    return u - i32_max();
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4) in pure Sting over i32 bit patterns
+// ---------------------------------------------------------------------------
+// All 32-bit words are stored as signed i32 bit patterns. Modular additions
+// are done on 16-bit halves so checked i32 `+` never overflows; logical right
+// shift masks out the sign bits that arithmetic `>>` propagates.
+
+fn ushr32(x: i32, k: i32) -> i32 {
+    if k == 0 { return x; }
+    let mask: i32 = ((-1) << (32 - k)) ^ (-1);
+    return (x >> k) & mask;
+}
+
+fn rot32(x: i32, k: i32) -> i32 {
+    if k == 0 { return x; }
+    return ushr32(x, k) | (x << (32 - k));
+}
+
+fn add32(a: i32, b: i32) -> i32 {
+    let alo: i32 = a & 65535;
+    let ahi: i32 = ushr32(a, 16);
+    let blo: i32 = b & 65535;
+    let bhi: i32 = ushr32(b, 16);
+    let slo: i32 = alo + blo;
+    let lo: i32 = slo & 65535;
+    let carry: i32 = ushr32(slo, 16);
+    let shi: i32 = ahi + bhi + carry;
+    let hi: i32 = shi & 65535;
+    return (hi << 16) | lo;
+}
+
+fn sha_k(i: i32) -> i32 {
+    if i == 0 { return 1116352408; }
+    if i == 1 { return 1899447441; }
+    if i == 2 { return -1245643825; }
+    if i == 3 { return -373957723; }
+    if i == 4 { return 961987163; }
+    if i == 5 { return 1508970993; }
+    if i == 6 { return -1841331548; }
+    if i == 7 { return -1424204075; }
+    if i == 8 { return -670586216; }
+    if i == 9 { return 310598401; }
+    if i == 10 { return 607225278; }
+    if i == 11 { return 1426881987; }
+    if i == 12 { return 1925078388; }
+    if i == 13 { return -2132889090; }
+    if i == 14 { return -1680079193; }
+    if i == 15 { return -1046744716; }
+    if i == 16 { return -459576895; }
+    if i == 17 { return -272742522; }
+    if i == 18 { return 264347078; }
+    if i == 19 { return 604807628; }
+    if i == 20 { return 770255983; }
+    if i == 21 { return 1249150122; }
+    if i == 22 { return 1555081692; }
+    if i == 23 { return 1996064986; }
+    if i == 24 { return -1740746414; }
+    if i == 25 { return -1473132947; }
+    if i == 26 { return -1341970488; }
+    if i == 27 { return -1084653625; }
+    if i == 28 { return -958395405; }
+    if i == 29 { return -710438585; }
+    if i == 30 { return 113926993; }
+    if i == 31 { return 338241895; }
+    if i == 32 { return 666307205; }
+    if i == 33 { return 773529912; }
+    if i == 34 { return 1294757372; }
+    if i == 35 { return 1396182291; }
+    if i == 36 { return 1695183700; }
+    if i == 37 { return 1986661051; }
+    if i == 38 { return -2117940946; }
+    if i == 39 { return -1838011259; }
+    if i == 40 { return -1564481375; }
+    if i == 41 { return -1474664885; }
+    if i == 42 { return -1035236496; }
+    if i == 43 { return -949202525; }
+    if i == 44 { return -778901479; }
+    if i == 45 { return -694614492; }
+    if i == 46 { return -200395387; }
+    if i == 47 { return 275423344; }
+    if i == 48 { return 430227734; }
+    if i == 49 { return 506948616; }
+    if i == 50 { return 659060556; }
+    if i == 51 { return 883997877; }
+    if i == 52 { return 958139571; }
+    if i == 53 { return 1322822218; }
+    if i == 54 { return 1537002063; }
+    if i == 55 { return 1747873779; }
+    if i == 56 { return 1955562222; }
+    if i == 57 { return 2024104815; }
+    if i == 58 { return -2067236844; }
+    if i == 59 { return -1933114872; }
+    if i == 60 { return -1866530822; }
+    if i == 61 { return -1538233109; }
+    if i == 62 { return -1090935817; }
+    return -965641998;
+}
+
+/// Hash `bind` in place (appends padding) and write 64 lowercase hex bytes to `out`.
+/// Returns 0 on success, -1 on buffer failure.
+fn sha256_hex_buf(bind: Buf, out: Buf) -> i32 {
+    let len: i32 = buf_len(bind);
+    let bit_len: i32 = len * 8;
+    if buf_push(bind, 128) != 0 { return -1; }
+    while (buf_len(bind) % 64) != 56 {
+        if buf_push(bind, 0) != 0 { return -1; }
+    }
+    if buf_push(bind, 0) != 0 || buf_push(bind, 0) != 0 || buf_push(bind, 0) != 0 || buf_push(bind, 0) != 0 {
+        return -1;
+    }
+    let b0: i32 = ushr32(bit_len, 24) & 255;
+    let b1: i32 = ushr32(bit_len, 16) & 255;
+    let b2: i32 = ushr32(bit_len, 8) & 255;
+    let b3: i32 = bit_len & 255;
+    if buf_push(bind, b0) != 0 || buf_push(bind, b1) != 0 || buf_push(bind, b2) != 0 || buf_push(bind, b3) != 0 {
+        return -1;
+    }
+    let h: Buf = buf_new(32);
+    let w: Buf = buf_new(256);
+    if buf_push_i32(h, 1779033703) != 0 || buf_push_i32(h, -1150833019) != 0 || buf_push_i32(h, 1013904242) != 0 || buf_push_i32(h, -1521486534) != 0 ||
+       buf_push_i32(h, 1359893119) != 0 || buf_push_i32(h, -1694144372) != 0 || buf_push_i32(h, 528734635) != 0 || buf_push_i32(h, 1541459225) != 0 {
+        let d_sha1: i32 = buf_free(h);
+        let d_sha2: i32 = buf_free(w);
+        return -1;
+    }
+    let total: i32 = buf_len(bind);
+    let chunks: i32 = total / 64;
+    let mut ci: i32 = 0;
+    while ci < chunks {
+        let d_w0: i32 = buf_clear(w);
+        let base: i32 = ci * 64;
+        let mut j: i32 = 0;
+        while j < 16 {
+            let c0: i32 = buf_get(bind, base + j * 4);
+            let c1: i32 = buf_get(bind, base + j * 4 + 1);
+            let c2: i32 = buf_get(bind, base + j * 4 + 2);
+            let c3: i32 = buf_get(bind, base + j * 4 + 3);
+            let word: i32 = (c0 << 24) | (c1 << 16) | (c2 << 8) | c3;
+            let d_wp: i32 = buf_push_i32(w, word);
+            j = j + 1;
+        }
+        j = 16;
+        while j < 64 {
+            let x15: i32 = buf_get_i32(w, (j - 15) * 4);
+            let x2: i32 = buf_get_i32(w, (j - 2) * 4);
+            let x16: i32 = buf_get_i32(w, (j - 16) * 4);
+            let x7: i32 = buf_get_i32(w, (j - 7) * 4);
+            let s0: i32 = rot32(x15, 7) ^ rot32(x15, 18) ^ ushr32(x15, 3);
+            let s1: i32 = rot32(x2, 17) ^ rot32(x2, 19) ^ ushr32(x2, 10);
+            let wi: i32 = add32(add32(x16, s0), add32(x7, s1));
+            let d_wp2: i32 = buf_push_i32(w, wi);
+            j = j + 1;
+        }
+        let mut a: i32 = buf_get_i32(h, 0);
+        let mut b: i32 = buf_get_i32(h, 4);
+        let mut c: i32 = buf_get_i32(h, 8);
+        let mut d: i32 = buf_get_i32(h, 12);
+        let mut e: i32 = buf_get_i32(h, 16);
+        let mut f: i32 = buf_get_i32(h, 20);
+        let mut g: i32 = buf_get_i32(h, 24);
+        let mut hh: i32 = buf_get_i32(h, 28);
+        let mut ri: i32 = 0;
+        while ri < 64 {
+            let rs1: i32 = rot32(e, 6) ^ rot32(e, 11) ^ rot32(e, 25);
+            let ch: i32 = (e & f) ^ ((e ^ (-1)) & g);
+            let t1a: i32 = add32(hh, rs1);
+            let t1b: i32 = add32(t1a, ch);
+            let t1c: i32 = add32(t1b, sha_k(ri));
+            let t1: i32 = add32(t1c, buf_get_i32(w, ri * 4));
+            let rs0: i32 = rot32(a, 2) ^ rot32(a, 13) ^ rot32(a, 22);
+            let maj: i32 = (a & b) ^ (a & c) ^ (b & c);
+            let t2: i32 = add32(rs0, maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = add32(d, t1);
+            d = c;
+            c = b;
+            b = a;
+            a = add32(t1, t2);
+            ri = ri + 1;
+        }
+        let d_h0: i32 = buf_set_i32(h, 0, add32(buf_get_i32(h, 0), a));
+        let d_h1: i32 = buf_set_i32(h, 4, add32(buf_get_i32(h, 4), b));
+        let d_h2: i32 = buf_set_i32(h, 8, add32(buf_get_i32(h, 8), c));
+        let d_h3: i32 = buf_set_i32(h, 12, add32(buf_get_i32(h, 12), d));
+        let d_h4: i32 = buf_set_i32(h, 16, add32(buf_get_i32(h, 16), e));
+        let d_h5: i32 = buf_set_i32(h, 20, add32(buf_get_i32(h, 20), f));
+        let d_h6: i32 = buf_set_i32(h, 24, add32(buf_get_i32(h, 24), g));
+        let d_h7: i32 = buf_set_i32(h, 28, add32(buf_get_i32(h, 28), hh));
+        ci = ci + 1;
+    }
+    let d_out0: i32 = buf_clear(out);
+    let mut hi: i32 = 0;
+    while hi < 8 {
+        let word: i32 = buf_get_i32(h, hi * 4);
+        let mut nib_i: i32 = 0;
+        while nib_i < 8 {
+            let sh: i32 = 28 - nib_i * 4;
+            let nib: i32 = ushr32(word, sh) & 15;
+            let mut ch: i32 = 0;
+            if nib < 10 { ch = 48 + nib; } else { ch = 87 + nib; }
+            if buf_push(out, ch) != 0 {
+                let d_sha3: i32 = buf_free(h);
+                let d_sha4: i32 = buf_free(w);
+                return -1;
+            }
+            nib_i = nib_i + 1;
+        }
+        hi = hi + 1;
+    }
+    let d_sha5: i32 = buf_free(h);
+    let d_sha6: i32 = buf_free(w);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// ASCII & slice helpers over `src: Buf`
+// ---------------------------------------------------------------------------
+
+fn is_ws(c: i32) -> i32 {
+    if c == 32 || c == 9 || c == 13 { return 1; }
+    return 0;
+}
+
+fn is_alpha(c: i32) -> i32 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return 1; }
+    return 0;
+}
+
+fn is_digit(c: i32) -> i32 {
+    if c >= 48 && c <= 57 { return 1; }
+    return 0;
+}
+
+fn is_hex(c: i32) -> i32 {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) { return 1; }
+    return 0;
+}
+
+fn is_ident_start(c: i32) -> i32 {
+    if is_alpha(c) == 1 || c == 95 { return 1; }
+    return 0;
+}
+
+fn is_ident_cont(c: i32) -> i32 {
+    if is_alpha(c) == 1 || is_digit(c) == 1 || c == 95 { return 1; }
+    return 0;
+}
+
+fn trim_start(src: Buf, s: i32, e: i32) -> i32 {
+    let mut i: i32 = s;
+    while i < e && is_ws(buf_get(src, i)) == 1 {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn trim_end(src: Buf, s: i32, e: i32) -> i32 {
+    let mut i: i32 = e;
+    while i > s && is_ws(buf_get(src, i - 1)) == 1 {
+        i = i - 1;
+    }
+    return i;
+}
+
+fn slice_eq_lit(src: Buf, s: i32, e: i32, lit: str) -> i32 {
+    let n: i32 = str_len(lit);
+    if e - s != n { return 0; }
+    let mut i: i32 = 0;
+    while i < n {
+        if buf_get(src, s + i) != str_byte(lit, i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn slice_starts_lit(src: Buf, s: i32, e: i32, lit: str) -> i32 {
+    let n: i32 = str_len(lit);
+    if e - s < n { return 0; }
+    let mut i: i32 = 0;
+    while i < n {
+        if buf_get(src, s + i) != str_byte(lit, i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn slice_eq_slice(src: Buf, s1: i32, l1: i32, s2: i32, l2: i32) -> i32 {
+    if l1 != l2 { return 0; }
+    let mut i: i32 = 0;
+    while i < l1 {
+        if buf_get(src, s1 + i) != buf_get(src, s2 + i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn valid_ident_slice(src: Buf, s: i32, e: i32) -> i32 {
+    if e <= s { return 0; }
+    if slice_eq_lit(src, s, e, "by") == 1 { return 0; }
+    if is_ident_start(buf_get(src, s)) == 0 { return 0; }
+    let mut i: i32 = s + 1;
+    while i < e {
+        if is_ident_cont(buf_get(src, i)) == 0 { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn find_byte(src: Buf, s: i32, e: i32, ch: i32) -> i32 {
+    let mut i: i32 = s;
+    while i < e {
+        if buf_get(src, i) == ch { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Find last occurrence of literal ` by ` in `src[s..e]`. Returns start index or -1.
+fn rfind_by(src: Buf, s: i32, e: i32) -> i32 {
+    let mut i: i32 = e - 4;
+    while i >= s {
+        if buf_get(src, i) == 32 && buf_get(src, i + 1) == 98 && buf_get(src, i + 2) == 121 && buf_get(src, i + 3) == 32 {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Prover State
+// ---------------------------------------------------------------------------
+
+struct Prover {
+    src: Buf,
+    vars: Buf,      // 16 bytes/var: (name_start, name_len, type_start, type_len)
+    var_count: i32,
+    ids: Buf,       // 20 bytes/entry: (kind, start, len, fact_id, unused)
+    id_count: i32,
+    assump: Buf,    // 12 bytes/assumption: (id_start, id_len, fact_id), file order
+    assump_count: i32,
+    pend_steps: Buf, // 32 bytes/step: (id_s, id_l, fact_id, rule_s, rule_l, prem_off, prem_count, 0)
+    prems: Buf,     // 8 bytes/premise: (start, len)
+    prem_count: i32,
+    nodes: Buf,     // 20 bytes/node: (tag: i32, a: i32, b: i32, val: i64)
+    node_count: i32,
+    facts: Buf,     // 12 bytes/fact: (lhs, rel, rhs)
+    fact_count: i32,
+    toks: Buf,      // 12 bytes/tok: (kind, start, len)
+    tok_count: i32,
+    tok_pos: i32,
+    depth: i32,
+    prop_fact: i32,
+    has_prop: i32,
+    has_types: i32,
+    has_cert: i32,
+    cert_s: i32,
+    cert_e: i32,
+    saw_steps: i32,
+    step_count: i32,
+    steps_checked: i32,
+    last_step_fact: i32,
+    err_status: i32,
+    err_msg: str,
+}
+
+fn fail_p(p: &mut Prover, status: i32, msg: str) -> i32 {
+    if p.err_status == 0 {
+        p.err_status = status;
+        p.err_msg = msg;
+    }
+    return p.err_status;
+}
+
+fn lookup_var(p: &mut Prover, s: i32, len: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < p.var_count {
+        let vs: i32 = buf_get_i32(p.vars, i * 16);
+        let vl: i32 = buf_get_i32(p.vars, i * 16 + 4);
+        if slice_eq_slice(p.src, vs, vl, s, len) == 1 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn add_var(p: &mut Prover, s: i32, len: i32, ty_s: i32, ty_l: i32) -> i32 {
+    if lookup_var(p, s, len) >= 0 {
+        return fail_p(p, 2, "duplicate type declaration");
+    }
+    if p.var_count >= max_vars() {
+        return fail_p(p, 4, "variable limit exceeded (max 16 variables)");
+    }
+    if buf_push_i32(p.vars, s) != 0 || buf_push_i32(p.vars, len) != 0 || buf_push_i32(p.vars, ty_s) != 0 || buf_push_i32(p.vars, ty_l) != 0 {
+        return fail_p(p, 4, "variable buffer full");
+    }
+    p.var_count = p.var_count + 1;
+    return 0;
+}
+
+fn lookup_id_idx(p: &mut Prover, s: i32, len: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < p.id_count {
+        let ns: i32 = buf_get_i32(p.ids, i * 20 + 4);
+        let nl: i32 = buf_get_i32(p.ids, i * 20 + 8);
+        if slice_eq_slice(p.src, ns, nl, s, len) == 1 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn add_id(p: &mut Prover, kind: i32, s: i32, len: i32, fid: i32) -> i32 {
+    if lookup_id_idx(p, s, len) >= 0 {
+        return fail_p(p, 2, "duplicate assumption or step id");
+    }
+    if buf_push_i32(p.ids, kind) != 0 || buf_push_i32(p.ids, s) != 0 || buf_push_i32(p.ids, len) != 0 || buf_push_i32(p.ids, fid) != 0 || buf_push_i32(p.ids, 0) != 0 {
+        return fail_p(p, 4, "id table full");
+    }
+    p.id_count = p.id_count + 1;
+    return 0;
+}
+
+fn id_kind(p: &mut Prover, idx: i32) -> i32 { return buf_get_i32(p.ids, idx * 20); }
+fn id_fact(p: &mut Prover, idx: i32) -> i32 { return buf_get_i32(p.ids, idx * 20 + 12); }
+
+fn push_node(p: &mut Prover, tag: i32, a: i32, b: i32, val: i64) -> i32 {
+    let id: i32 = p.node_count;
+    if buf_push_i32(p.nodes, tag) != 0 || buf_push_i32(p.nodes, a) != 0 || buf_push_i32(p.nodes, b) != 0 || buf_push_i64(p.nodes, val) != 0 {
+        let d_1: i32 = fail_p(p, 4, "expression node pool exhausted");
+        return -1;
+    }
+    p.node_count = p.node_count + 1;
+    return id;
+}
+
+fn n_tag(p: &mut Prover, id: i32) -> i32 { return buf_get_i32(p.nodes, id * 20); }
+fn n_a(p: &mut Prover, id: i32) -> i32 { return buf_get_i32(p.nodes, id * 20 + 4); }
+fn n_b(p: &mut Prover, id: i32) -> i32 { return buf_get_i32(p.nodes, id * 20 + 8); }
+fn n_val(p: &mut Prover, id: i32) -> i64 { return buf_get_i64(p.nodes, id * 20 + 12); }
+fn n_var(p: &mut Prover, id: i32) -> i32 { return n_val(p, id) as i32; }
+
+fn push_fact(p: &mut Prover, lhs: i32, rel: i32, rhs: i32) -> i32 {
+    let id: i32 = p.fact_count;
+    if buf_push_i32(p.facts, lhs) != 0 || buf_push_i32(p.facts, rel) != 0 || buf_push_i32(p.facts, rhs) != 0 {
+        let d_2: i32 = fail_p(p, 4, "fact table exhausted");
+        return -1;
+    }
+    p.fact_count = p.fact_count + 1;
+    return id;
+}
+
+fn f_lhs(p: &mut Prover, id: i32) -> i32 { return buf_get_i32(p.facts, id * 12); }
+fn f_rel(p: &mut Prover, id: i32) -> i32 { return buf_get_i32(p.facts, id * 12 + 4); }
+fn f_rhs(p: &mut Prover, id: i32) -> i32 { return buf_get_i32(p.facts, id * 12 + 8); }
+
+// ---------------------------------------------------------------------------
+// Canonical binding text (byte-for-byte match with compiler/src/proof.rs)
+// ---------------------------------------------------------------------------
+
+fn bind_push_lit(dst: Buf, lit: str) -> i32 {
+    let n: i32 = str_len(lit);
+    let mut i: i32 = 0;
+    while i < n {
+        if buf_push(dst, str_byte(lit, i)) != 0 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn bind_push_slice(dst: Buf, src: Buf, s: i32, e: i32) -> i32 {
+    let mut i: i32 = s;
+    while i < e {
+        if buf_push(dst, buf_get(src, i)) != 0 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn bind_push_i64(dst: Buf, v: i64) -> i32 {
+    let mut n: i64 = v;
+    if n < 0 {
+        if buf_push(dst, 45) != 0 { return 1; }
+        if n == i64_min() {
+            return bind_push_lit(dst, "9223372036854775808");
+        }
+        n = -n;
+    }
+    let mut div: i64 = 1;
+    while div <= n / 10 {
+        div = div * 10;
+    }
+    let mut rem: i64 = n;
+    while div > 0 {
+        let digit: i64 = rem / div;
+        if buf_push(dst, 48 + (digit as i32)) != 0 { return 1; }
+        rem = rem - digit * div;
+        div = div / 10;
+    }
+    return 0;
+}
+
+fn print_i64_dec(v: i64) -> i32 {
+    let mut n: i64 = v;
+    if n < 0 {
+        let d_m: i32 = putchar(45);
+        if n == i64_min() {
+            return print_str("9223372036854775808");
+        }
+        n = -n;
+    }
+    let mut div: i64 = 1;
+    while div <= n / 10 {
+        div = div * 10;
+    }
+    let mut rem: i64 = n;
+    while div > 0 {
+        let digit: i64 = rem / div;
+        let d_d: i32 = putchar(48 + (digit as i32));
+        rem = rem - digit * div;
+        div = div / 10;
+    }
+    return 0;
+}
+
+/// Match Rust `Expr::Int` vs `Expr::BigInt` canonical formatting.
+/// Rust parses unsigned decimal digits, trims leading zeros, and classifies
+/// against i128::MAX; node_int is used for literals that fit i64.
+fn canon_num_lit(dst: Buf, p: &mut Prover, id: i32) -> i32 {
+    let t: i32 = n_tag(p, id);
+    if t == node_int() {
+        if bind_push_lit(dst, "(int ") != 0 { return 1; }
+        if bind_push_i64(dst, n_val(p, id)) != 0 { return 1; }
+        return bind_push_lit(dst, ")");
+    }
+    let bs: i32 = n_a(p, id);
+    let bl: i32 = n_b(p, id);
+    let mut k: i32 = 0;
+    while k < bl && buf_get(p.src, bs + k) == 48 {
+        k = k + 1;
+    }
+    let ds: i32 = bs + k;
+    let dl: i32 = bl - k;
+    if dl == 0 {
+        return bind_push_lit(dst, "(int 0)");
+    }
+    let max_digits: str = "170141183460469231731687303715884105727";
+    let mut fits: i32 = 0;
+    if dl < 39 {
+        fits = 1;
+    } else if dl == 39 {
+        let mut cmp: i32 = 0;
+        let mut di: i32 = 0;
+        while di < 39 {
+            let d: i32 = buf_get(p.src, ds + di);
+            let m: i32 = str_byte(max_digits, di);
+            if d < m { cmp = -1; di = 39; }
+            else if d > m { cmp = 1; di = 39; }
+            else { di = di + 1; }
+        }
+        if cmp <= 0 { fits = 1; }
+    }
+    if fits == 1 {
+        if bind_push_lit(dst, "(int ") != 0 { return 1; }
+    } else {
+        if bind_push_lit(dst, "(big ") != 0 { return 1; }
+    }
+    if bind_push_slice(dst, p.src, ds, ds + dl) != 0 { return 1; }
+    return bind_push_lit(dst, ")");
+}
+
+fn canon_expr_bind(dst: Buf, p: &mut Prover, id: i32) -> i32 {
+    let t: i32 = n_tag(p, id);
+    if t == node_int() || t == node_big() {
+        return canon_num_lit(dst, p, id);
+    }
+    if t == node_var() {
+        let vid: i32 = n_var(p, id);
+        let vs: i32 = buf_get_i32(p.vars, vid * 16);
+        let vl: i32 = buf_get_i32(p.vars, vid * 16 + 4);
+        if bind_push_lit(dst, "(var ") != 0 { return 1; }
+        if bind_push_slice(dst, p.src, vs, vs + vl) != 0 { return 1; }
+        return bind_push_lit(dst, ")");
+    }
+    if t == node_neg() {
+        if bind_push_lit(dst, "(neg ") != 0 { return 1; }
+        if canon_expr_bind(dst, p, n_a(p, id)) != 0 { return 1; }
+        return bind_push_lit(dst, ")");
+    }
+    if t == node_add() {
+        if bind_push_lit(dst, "(add ") != 0 { return 1; }
+    } else if t == node_sub() {
+        if bind_push_lit(dst, "(sub ") != 0 { return 1; }
+    } else if t == node_mul() {
+        if bind_push_lit(dst, "(mul ") != 0 { return 1; }
+    } else {
+        return 1;
+    }
+    if canon_expr_bind(dst, p, n_a(p, id)) != 0 { return 1; }
+    if bind_push_lit(dst, " ") != 0 { return 1; }
+    if canon_expr_bind(dst, p, n_b(p, id)) != 0 { return 1; }
+    return bind_push_lit(dst, ")");
+}
+
+fn canon_fact_bind(dst: Buf, p: &mut Prover, fid: i32) -> i32 {
+    if bind_push_lit(dst, "(") != 0 { return 1; }
+    let rel: i32 = f_rel(p, fid);
+    if rel == rel_eq() {
+        if bind_push_lit(dst, "eq ") != 0 { return 1; }
+    } else if rel == rel_ne() {
+        if bind_push_lit(dst, "ne ") != 0 { return 1; }
+    } else if rel == rel_le() {
+        if bind_push_lit(dst, "le ") != 0 { return 1; }
+    } else if rel == rel_lt() {
+        if bind_push_lit(dst, "lt ") != 0 { return 1; }
+    } else {
+        return 1;
+    }
+    if canon_expr_bind(dst, p, f_lhs(p, fid)) != 0 { return 1; }
+    if bind_push_lit(dst, " ") != 0 { return 1; }
+    if canon_expr_bind(dst, p, f_rhs(p, fid)) != 0 { return 1; }
+    return bind_push_lit(dst, ")");
+}
+
+fn canonical_binding(p: &mut Prover, dst: Buf) -> i32 {
+    if buf_clear(dst) != 0 { return 1; }
+    if bind_push_lit(dst, "sting-proof/1\n") != 0 { return 1; }
+    if bind_push_lit(dst, "proposition ") != 0 { return 1; }
+    if canon_fact_bind(dst, p, p.prop_fact) != 0 { return 1; }
+    if bind_push_lit(dst, "\n") != 0 { return 1; }
+    let mut i: i32 = 0;
+    while i < p.var_count {
+        let vs: i32 = buf_get_i32(p.vars, i * 16);
+        let vl: i32 = buf_get_i32(p.vars, i * 16 + 4);
+        let ts: i32 = buf_get_i32(p.vars, i * 16 + 8);
+        let tl: i32 = buf_get_i32(p.vars, i * 16 + 12);
+        if bind_push_lit(dst, "type ") != 0 { return 1; }
+        if bind_push_slice(dst, p.src, vs, vs + vl) != 0 { return 1; }
+        if bind_push_lit(dst, " ") != 0 { return 1; }
+        if bind_push_slice(dst, p.src, ts, ts + tl) != 0 { return 1; }
+        if bind_push_lit(dst, "\n") != 0 { return 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < p.assump_count {
+        let is: i32 = buf_get_i32(p.assump, i * 12);
+        let il: i32 = buf_get_i32(p.assump, i * 12 + 4);
+        let fid: i32 = buf_get_i32(p.assump, i * 12 + 8);
+        if bind_push_lit(dst, "assumption ") != 0 { return 1; }
+        if bind_push_slice(dst, p.src, is, is + il) != 0 { return 1; }
+        if bind_push_lit(dst, " ") != 0 { return 1; }
+        if canon_fact_bind(dst, p, fid) != 0 { return 1; }
+        if bind_push_lit(dst, "\n") != 0 { return 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < p.step_count {
+        let off: i32 = i * 32;
+        let is: i32 = buf_get_i32(p.pend_steps, off);
+        let il: i32 = buf_get_i32(p.pend_steps, off + 4);
+        let fid: i32 = buf_get_i32(p.pend_steps, off + 8);
+        let rs: i32 = buf_get_i32(p.pend_steps, off + 12);
+        let rl: i32 = buf_get_i32(p.pend_steps, off + 16);
+        let po: i32 = buf_get_i32(p.pend_steps, off + 20);
+        let pc: i32 = buf_get_i32(p.pend_steps, off + 24);
+        if bind_push_lit(dst, "step ") != 0 { return 1; }
+        if bind_push_slice(dst, p.src, is, is + il) != 0 { return 1; }
+        if bind_push_lit(dst, " ") != 0 { return 1; }
+        if canon_fact_bind(dst, p, fid) != 0 { return 1; }
+        if bind_push_lit(dst, " by ") != 0 { return 1; }
+        if bind_push_slice(dst, p.src, rs, rs + rl) != 0 { return 1; }
+        let mut j: i32 = 0;
+        while j < pc {
+            let pso: i32 = (po + j) * 8;
+            let ps: i32 = buf_get_i32(p.prems, pso);
+            let pl: i32 = buf_get_i32(p.prems, pso + 4);
+            if bind_push_lit(dst, " ") != 0 { return 1; }
+            if bind_push_slice(dst, p.src, ps, ps + pl) != 0 { return 1; }
+            j = j + 1;
+        }
+        if bind_push_lit(dst, "\n") != 0 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn expr_eq(p: &mut Prover, i: i32, j: i32) -> i32 {
+    if i == j { return 1; }
+    let ti: i32 = n_tag(p, i);
+    let tj: i32 = n_tag(p, j);
+    if ti != tj { return 0; }
+    if ti == node_int() {
+        if n_val(p, i) == n_val(p, j) { return 1; }
+        return 0;
+    }
+    if ti == node_var() {
+        if n_var(p, i) == n_var(p, j) { return 1; }
+        return 0;
+    }
+    if ti == node_big() {
+        let mut s1: i32 = n_a(p, i);
+        let mut l1: i32 = n_b(p, i);
+        while l1 > 0 && buf_get(p.src, s1) == 48 { s1 = s1 + 1; l1 = l1 - 1; }
+        let mut s2: i32 = n_a(p, j);
+        let mut l2: i32 = n_b(p, j);
+        while l2 > 0 && buf_get(p.src, s2) == 48 { s2 = s2 + 1; l2 = l2 - 1; }
+        return slice_eq_slice(p.src, s1, l1, s2, l2);
+    }
+    if ti == node_neg() {
+        return expr_eq(p, n_a(p, i), n_a(p, j));
+    }
+    if expr_eq(p, n_a(p, i), n_a(p, j)) == 1 && expr_eq(p, n_b(p, i), n_b(p, j)) == 1 {
+        return 1;
+    }
+    return 0;
+}
+
+fn fact_eq(p: &mut Prover, f1: i32, f2: i32) -> i32 {
+    if f_rel(p, f1) != f_rel(p, f2) { return 0; }
+    if expr_eq(p, f_lhs(p, f1), f_lhs(p, f2)) == 1 && expr_eq(p, f_rhs(p, f1), f_rhs(p, f2)) == 1 {
+        return 1;
+    }
+    return 0;
+}
+
+fn expr_has_var(p: &mut Prover, id: i32) -> i32 {
+    let t: i32 = n_tag(p, id);
+    if t == node_var() { return 1; }
+    if t == node_int() || t == node_big() { return 0; }
+    if t == node_neg() { return expr_has_var(p, n_a(p, id)); }
+    if expr_has_var(p, n_a(p, id)) == 1 || expr_has_var(p, n_b(p, id)) == 1 { return 1; }
+    return 0;
+}
+
+fn expr_check_vars_declared(p: &mut Prover, id: i32) -> i32 {
+    let t: i32 = n_tag(p, id);
+    if t == node_var() {
+        if n_var(p, id) < 0 {
+            return fail_p(p, 2, "undeclared variable; declare it in `types:` as `name: int`");
+        }
+        return 0;
+    }
+    if t == node_int() || t == node_big() { return 0; }
+    if t == node_neg() { return expr_check_vars_declared(p, n_a(p, id)); }
+    let rc: i32 = expr_check_vars_declared(p, n_a(p, id));
+    if rc != 0 { return rc; }
+    return expr_check_vars_declared(p, n_b(p, id));
+}
+
+// ---------------------------------------------------------------------------
+// Fact Lexer & Recursive-Descent Parser
+// ---------------------------------------------------------------------------
+
+fn push_tok(p: &mut Prover, kind: i32, s: i32, len: i32) -> i32 {
+    if buf_push_i32(p.toks, kind) != 0 || buf_push_i32(p.toks, s) != 0 || buf_push_i32(p.toks, len) != 0 {
+        return fail_p(p, 4, "token limit exceeded in fact");
+    }
+    p.tok_count = p.tok_count + 1;
+    return 0;
+}
+
+fn t_kind(p: &mut Prover, idx: i32) -> i32 {
+    if idx >= p.tok_count { return 0; }
+    return buf_get_i32(p.toks, idx * 12);
+}
+fn t_start(p: &mut Prover, idx: i32) -> i32 { return buf_get_i32(p.toks, idx * 12 + 4); }
+fn t_len(p: &mut Prover, idx: i32) -> i32 { return buf_get_i32(p.toks, idx * 12 + 8); }
+
+fn lex_fact(p: &mut Prover, s: i32, e: i32) -> i32 {
+    let d_3: i32 = buf_clear(p.toks);
+    p.tok_count = 0;
+    p.tok_pos = 0;
+    let mut i: i32 = s;
+    while i < e {
+        let c: i32 = buf_get(p.src, i);
+        if is_ws(c) == 1 {
+            i = i + 1;
+            continue;
+        }
+        if is_ident_start(c) == 1 {
+            let st: i32 = i;
+            while i < e && is_ident_cont(buf_get(p.src, i)) == 1 { i = i + 1; }
+            if push_tok(p, tok_ident(), st, i - st) != 0 { return p.err_status; }
+            continue;
+        }
+        if is_digit(c) == 1 {
+            let st: i32 = i;
+            while i < e && is_digit(buf_get(p.src, i)) == 1 { i = i + 1; }
+            if push_tok(p, tok_num(), st, i - st) != 0 { return p.err_status; }
+            continue;
+        }
+        let mut next: i32 = -1;
+        if i + 1 < e { next = buf_get(p.src, i + 1); }
+        if c == 43 { if push_tok(p, tok_plus(), i, 1) != 0 { return p.err_status; } i = i + 1; }
+        else if c == 45 { if push_tok(p, tok_minus(), i, 1) != 0 { return p.err_status; } i = i + 1; }
+        else if c == 42 { if push_tok(p, tok_star(), i, 1) != 0 { return p.err_status; } i = i + 1; }
+        else if c == 40 { if push_tok(p, tok_lparen(), i, 1) != 0 { return p.err_status; } i = i + 1; }
+        else if c == 41 { if push_tok(p, tok_rparen(), i, 1) != 0 { return p.err_status; } i = i + 1; }
+        else if c == 61 { if push_tok(p, tok_eq(), i, 1) != 0 { return p.err_status; } i = i + 1; }
+        else if c == 33 && next == 61 { if push_tok(p, tok_ne(), i, 2) != 0 { return p.err_status; } i = i + 2; }
+        else if c == 60 && next == 61 { if push_tok(p, tok_le(), i, 2) != 0 { return p.err_status; } i = i + 2; }
+        else if c == 60 { if push_tok(p, tok_lt(), i, 1) != 0 { return p.err_status; } i = i + 1; }
+        else if c == 62 && next == 61 { if push_tok(p, tok_ge(), i, 2) != 0 { return p.err_status; } i = i + 2; }
+        else if c == 62 { if push_tok(p, tok_gt(), i, 1) != 0 { return p.err_status; } i = i + 1; }
+        else {
+            return fail_p(p, 2, "unexpected character in expression");
+        }
+    }
+    if p.tok_count == 0 {
+        return fail_p(p, 2, "empty fact");
+    }
+    return 0;
+}
+
+fn parse_atom(p: &mut Prover) -> i32 {
+    if p.tok_pos >= p.tok_count {
+        let d_4: i32 = fail_p(p, 2, "expected expression, found end of line");
+        return -1;
+    }
+    let k: i32 = t_kind(p, p.tok_pos);
+    let st: i32 = t_start(p, p.tok_pos);
+    let ln: i32 = t_len(p, p.tok_pos);
+    p.tok_pos = p.tok_pos + 1;
+    if k == tok_num() {
+        // Parse decimal literal; if > i64::MAX, keep as node_big (yields unknown later).
+        let mut val: i64 = 0;
+        let mut overflow: i32 = 0;
+        let mut i: i32 = 0;
+        while i < ln {
+            let d: i64 = (buf_get(p.src, st + i) - 48) as i64;
+            if val > 922337203685477580 || (val == 922337203685477580 && d > 7) {
+                overflow = 1;
+                break;
+            }
+            val = val * 10 + d;
+            i = i + 1;
+        }
+        if overflow == 1 {
+            return push_node(p, node_big(), st, ln, 0);
+        }
+        return push_node(p, node_int(), -1, -1, val);
+    }
+    if k == tok_ident() {
+        let vid: i32 = lookup_var(p, st, ln);
+        if vid < 0 {
+            let d_5: i32 = fail_p(p, 2, "undeclared variable; declare it in `types:` as `name: int`");
+            return -1;
+        }
+        return push_node(p, node_var(), -1, -1, vid as i64);
+    }
+    if k == tok_lparen() {
+        p.depth = p.depth + 1;
+        if p.depth > max_expr_depth() {
+            let d_6: i32 = fail_p(p, 4, "expression nesting depth exceeded");
+            return -1;
+        }
+        let e: i32 = parse_add(p);
+        p.depth = p.depth - 1;
+        if e < 0 { return -1; }
+        if t_kind(p, p.tok_pos) != tok_rparen() {
+            let d_7: i32 = fail_p(p, 2, "expected `)`");
+            return -1;
+        }
+        p.tok_pos = p.tok_pos + 1;
+        return e;
+    }
+    let d_8: i32 = fail_p(p, 2, "expected number, variable, or `(`");
+    return -1;
+}
+
+fn parse_unary(p: &mut Prover) -> i32 {
+    if t_kind(p, p.tok_pos) == tok_minus() {
+        p.depth = p.depth + 1;
+        if p.depth > max_expr_depth() {
+            let d_9: i32 = fail_p(p, 4, "expression nesting depth exceeded");
+            return -1;
+        }
+        p.tok_pos = p.tok_pos + 1;
+        let inner: i32 = parse_unary(p);
+        p.depth = p.depth - 1;
+        if inner < 0 { return -1; }
+        return push_node(p, node_neg(), inner, -1, 0);
+    }
+    return parse_atom(p);
+}
+
+fn parse_mul(p: &mut Prover) -> i32 {
+    let mut left: i32 = parse_unary(p);
+    if left < 0 { return -1; }
+    while t_kind(p, p.tok_pos) == tok_star() {
+        p.tok_pos = p.tok_pos + 1;
+        let right: i32 = parse_unary(p);
+        if right < 0 { return -1; }
+        left = push_node(p, node_mul(), left, right, 0);
+        if left < 0 { return -1; }
+    }
+    return left;
+}
+
+fn parse_add(p: &mut Prover) -> i32 {
+    let mut left: i32 = parse_mul(p);
+    if left < 0 { return -1; }
+    while t_kind(p, p.tok_pos) == tok_plus() || t_kind(p, p.tok_pos) == tok_minus() {
+        let op: i32 = t_kind(p, p.tok_pos);
+        p.tok_pos = p.tok_pos + 1;
+        let right: i32 = parse_mul(p);
+        if right < 0 { return -1; }
+        if op == tok_plus() {
+            left = push_node(p, node_add(), left, right, 0);
+        } else {
+            left = push_node(p, node_sub(), left, right, 0);
+        }
+        if left < 0 { return -1; }
+    }
+    return left;
+}
+
+fn parse_fact(p: &mut Prover, s: i32, e: i32) -> i32 {
+    if lex_fact(p, s, e) != 0 { return -1; }
+    p.depth = 0;
+    let lhs: i32 = parse_add(p);
+    if lhs < 0 { return -1; }
+    let op: i32 = t_kind(p, p.tok_pos);
+    if op < tok_eq() || op > tok_gt() {
+        let d_10: i32 = fail_p(p, 2, "expected comparison operator (=, !=, <=, <, >=, >)");
+        return -1;
+    }
+    p.tok_pos = p.tok_pos + 1;
+    let rhs: i32 = parse_add(p);
+    if rhs < 0 { return -1; }
+    if p.tok_pos != p.tok_count {
+        let d_11: i32 = fail_p(p, 2, "unexpected trailing token after fact");
+        return -1;
+    }
+    if op == tok_eq() { return push_fact(p, lhs, rel_eq(), rhs); }
+    if op == tok_ne() { return push_fact(p, lhs, rel_ne(), rhs); }
+    if op == tok_le() { return push_fact(p, lhs, rel_le(), rhs); }
+    if op == tok_lt() { return push_fact(p, lhs, rel_lt(), rhs); }
+    if op == tok_ge() { return push_fact(p, rhs, rel_le(), lhs); }
+    return push_fact(p, rhs, rel_lt(), lhs);
+}
+
+// ---------------------------------------------------------------------------
+// Multivariate Polynomial Normalizer (up to 16 variables, checked i64)
+// ---------------------------------------------------------------------------
+// Each term is 24 bytes: [coeff: i64 LE (8B)] [exp[0..16]: u8 (16B)]
+
+fn poly_new() -> Buf {
+    return buf_new(max_poly_terms() * 24);
+}
+
+fn poly_len(poly: Buf) -> i32 {
+    return buf_len(poly) / 24;
+}
+
+fn poly_push_zero_mono(poly: Buf, coeff: i64) -> i32 {
+    if coeff == 0 { return 0; }
+    if poly_len(poly) >= max_poly_terms() { return 4; }
+    if buf_push_i64(poly, coeff) != 0 { return 4; }
+    let mut k: i32 = 0;
+    while k < 16 {
+        if buf_push(poly, 0) != 0 { return 4; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn poly_push_var_mono(poly: Buf, vid: i32) -> i32 {
+    if vid < 0 || vid >= 16 { return 4; }
+    if poly_len(poly) >= max_poly_terms() { return 4; }
+    if buf_push_i64(poly, 1) != 0 { return 4; }
+    let mut k: i32 = 0;
+    while k < 16 {
+        if k == vid {
+            if buf_push(poly, 1) != 0 { return 4; }
+        } else {
+            if buf_push(poly, 0) != 0 { return 4; }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn poly_mono_cmp(a: Buf, ai: i32, b: Buf, bi: i32) -> i32 {
+    let mut k: i32 = 0;
+    while k < 16 {
+        let ea: i32 = buf_get(a, ai * 24 + 8 + k);
+        let eb: i32 = buf_get(b, bi * 24 + 8 + k);
+        if ea < eb { return -1; }
+        if ea > eb { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn poly_push_from(dst: Buf, src: Buf, si: i32, coeff: i64) -> i32 {
+    if coeff == 0 { return 0; }
+    if poly_len(dst) >= max_poly_terms() { return 4; }
+    if buf_push_i64(dst, coeff) != 0 { return 4; }
+    let mut k: i32 = 0;
+    while k < 16 {
+        if buf_push(dst, buf_get(src, si * 24 + 8 + k)) != 0 { return 4; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn poly_normalize(poly: Buf) -> i32 {
+    let n: i32 = poly_len(poly);
+    if n <= 0 { return 0; }
+    // Selection-sort terms lexicographically by exponent vector using a 24-byte swap.
+    let mut i: i32 = 0;
+    while i < n - 1 {
+        let mut min_i: i32 = i;
+        let mut j: i32 = i + 1;
+        while j < n {
+            if poly_mono_cmp(poly, j, poly, min_i) < 0 {
+                min_i = j;
+            }
+            j = j + 1;
+        }
+        if min_i != i {
+            let mut k: i32 = 0;
+            while k < 24 {
+                let tmp: i32 = buf_get(poly, i * 24 + k);
+                let d_12: i32 = buf_set(poly, i * 24 + k, buf_get(poly, min_i * 24 + k));
+                let d_13: i32 = buf_set(poly, min_i * 24 + k, tmp);
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Merge identical monomials with checked i64 addition; drop zeros.
+    let out: Buf = poly_new();
+    let mut cur_idx: i32 = 0;
+    let mut cur_c: i64 = buf_get_i64(poly, 0);
+    i = 1;
+    while i < n {
+        if poly_mono_cmp(poly, i, poly, cur_idx) == 0 {
+            let sc: I64Res = ck64_add(cur_c, buf_get_i64(poly, i * 24));
+            if sc.status != 0 {
+                let d_14: i32 = buf_free(out);
+                return 4;
+            }
+            cur_c = sc.val;
+        } else {
+            let rc: i32 = poly_push_from(out, poly, cur_idx, cur_c);
+            if rc != 0 {
+                let d_15: i32 = buf_free(out);
+                return rc;
+            }
+            cur_idx = i;
+            cur_c = buf_get_i64(poly, i * 24);
+        }
+        i = i + 1;
+    }
+    let rc_last: i32 = poly_push_from(out, poly, cur_idx, cur_c);
+    if rc_last != 0 {
+        let d_16: i32 = buf_free(out);
+        return rc_last;
+    }
+    let d_17: i32 = buf_clear(poly);
+    let m: i32 = buf_len(out);
+    i = 0;
+    while i < m {
+        let d_18: i32 = buf_push(poly, buf_get(out, i));
+        i = i + 1;
+    }
+    let d_19: i32 = buf_free(out);
+    return 0;
+}
+
+fn poly_eq(a: Buf, b: Buf) -> i32 {
+    let na: i32 = buf_len(a);
+    let nb: i32 = buf_len(b);
+    if na != nb { return 0; }
+    let mut i: i32 = 0;
+    while i < na {
+        if buf_get(a, i) != buf_get(b, i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn poly_is_nonzero_const(p: Buf) -> i32 {
+    if poly_len(p) != 1 { return 0; }
+    let mut k: i32 = 0;
+    while k < 16 {
+        if buf_get(p, 8 + k) != 0 { return 0; }
+        k = k + 1;
+    }
+    if buf_get_i64(p, 0) != (0 as i64) { return 1; }
+    return 0;
+}
+
+fn expr_to_poly(p: &mut Prover, id: i32, out: Buf) -> i32 {
+    let d_20: i32 = buf_clear(out);
+    let t: i32 = n_tag(p, id);
+    if t == node_big() { return 4; }
+    if t == node_int() { return poly_push_zero_mono(out, n_val(p, id)); }
+    if t == node_var() { return poly_push_var_mono(out, n_var(p, id)); }
+    let pa: Buf = poly_new();
+    let pb: Buf = poly_new();
+    let mut rc: i32 = expr_to_poly(p, n_a(p, id), pa);
+    if rc == 0 && t == node_neg() {
+        let na: i32 = poly_len(pa);
+        let mut i: i32 = 0;
+        while i < na {
+            let nc: I64Res = ck64_neg(buf_get_i64(pa, i * 24));
+            if nc.status != 0 { rc = 4; break; }
+            rc = poly_push_from(out, pa, i, nc.val);
+            if rc != 0 { break; }
+            i = i + 1;
+        }
+        if rc == 0 { rc = poly_normalize(out); }
+    } else if rc == 0 {
+        rc = expr_to_poly(p, n_b(p, id), pb);
+        if rc == 0 && (t == node_add() || t == node_sub()) {
+            let na: i32 = poly_len(pa);
+            let nb: i32 = poly_len(pb);
+            let mut i: i32 = 0;
+            while i < na {
+                rc = poly_push_from(out, pa, i, buf_get_i64(pa, i * 24));
+                if rc != 0 { break; }
+                i = i + 1;
+            }
+            if rc == 0 {
+                i = 0;
+                while i < nb {
+                    let mut c: i64 = buf_get_i64(pb, i * 24);
+                    if t == node_sub() {
+                        let nc: I64Res = ck64_neg(c);
+                        if nc.status != 0 { rc = 4; break; }
+                        c = nc.val;
+                    }
+                    rc = poly_push_from(out, pb, i, c);
+                    if rc != 0 { break; }
+                    i = i + 1;
+                }
+            }
+            if rc == 0 { rc = poly_normalize(out); }
+        } else if rc == 0 && t == node_mul() {
+            let na: i32 = poly_len(pa);
+            let nb: i32 = poly_len(pb);
+            let mut i: i32 = 0;
+            while i < na && rc == 0 {
+                let ca: i64 = buf_get_i64(pa, i * 24);
+                let mut j: i32 = 0;
+                while j < nb && rc == 0 {
+                    let cb: i64 = buf_get_i64(pb, j * 24);
+                    let cm: I64Res = ck64_mul(ca, cb);
+                    if cm.status != 0 { rc = 4; break; }
+                    if poly_len(out) >= max_poly_terms() { rc = 4; break; }
+                    if buf_push_i64(out, cm.val) != 0 { rc = 4; break; }
+                    let mut k: i32 = 0;
+                    while k < 16 {
+                        let es: i32 = buf_get(pa, i * 24 + 8 + k) + buf_get(pb, j * 24 + 8 + k);
+                        if es > 255 { rc = 4; break; }
+                        let d_21: i32 = buf_push(out, es);
+                        k = k + 1;
+                    }
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            if rc == 0 { rc = poly_normalize(out); }
+        }
+    }
+    let d_22: i32 = buf_free(pa);
+    let d_23: i32 = buf_free(pb);
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// Strict Ground Evaluation & Ordered-Ring Rules (checked i64)
+// ---------------------------------------------------------------------------
+
+fn eval_ground(p: &mut Prover, id: i32) -> I64Res {
+    let t: i32 = n_tag(p, id);
+    if t == node_int() { return ok_i64(n_val(p, id)); }
+    if t == node_big() { return err_i64(4); }
+    if t == node_var() { return err_i64(2); }
+    if t == node_neg() {
+        let a: I64Res = eval_ground(p, n_a(p, id));
+        if a.status != 0 { return err_i64(a.status); }
+        return ck64_neg(a.val);
+    }
+    let a: I64Res = eval_ground(p, n_a(p, id));
+    if a.status != 0 { return err_i64(a.status); }
+    let b: I64Res = eval_ground(p, n_b(p, id));
+    if b.status != 0 { return err_i64(b.status); }
+    if t == node_add() { return ck64_add(a.val, b.val); }
+    if t == node_sub() { return ck64_sub(a.val, b.val); }
+    if t == node_mul() { return ck64_mul(a.val, b.val); }
+    return err_i64(2);
+}
+
+fn order_add(a: i32, b: i32) -> I32Res {
+    if a == rel_ne() || b == rel_ne() { return err_i32(2); }
+    if a == rel_eq() && b == rel_eq() { return ok_i32(rel_eq()); }
+    if a == rel_lt() || b == rel_lt() { return ok_i32(rel_lt()); }
+    return ok_i32(rel_le());
+}
+
+fn order_sub(a: i32, b: i32) -> I32Res {
+    if a == rel_ne() || b == rel_ne() { return err_i32(2); }
+    if a == rel_eq() && b == rel_eq() { return ok_i32(rel_eq()); }
+    if a == rel_lt() || b == rel_lt() { return ok_i32(rel_lt()); }
+    return ok_i32(rel_le());
+}
+
+fn rule_arity(src: Buf, s: i32, e: i32) -> i32 {
+    if slice_eq_lit(src, s, e, "given") == 1 { return 1; }
+    if slice_eq_lit(src, s, e, "refl") == 1 { return 0; }
+    if slice_eq_lit(src, s, e, "eval") == 1 { return 0; }
+    if slice_eq_lit(src, s, e, "normalize") == 1 { return 0; }
+    if slice_eq_lit(src, s, e, "sym") == 1 { return 1; }
+    if slice_eq_lit(src, s, e, "add_mono") == 1 { return 2; }
+    if slice_eq_lit(src, s, e, "sub_mono") == 1 { return 2; }
+    if slice_eq_lit(src, s, e, "neg_mono") == 1 { return 1; }
+    if slice_eq_lit(src, s, e, "mul_mono") == 1 { return 2; }
+    if slice_eq_lit(src, s, e, "trans") == 1 { return 2; }
+    if slice_eq_lit(src, s, e, "weaken") == 1 { return 1; }
+    if slice_eq_lit(src, s, e, "ne_of_lt") == 1 { return 1; }
+    return -1;
+}
+
+fn check_normalize(p: &mut Prover, fid: i32) -> i32 {
+    let rel: i32 = f_rel(p, fid);
+    if rel != rel_eq() && rel != rel_ne() {
+        return fail_p(p, 2, "`normalize` supports only `=` and `!=`");
+    }
+    let pa: Buf = poly_new();
+    let pb: Buf = poly_new();
+    let rca: i32 = expr_to_poly(p, f_lhs(p, fid), pa);
+    let mut rcb: i32 = 0;
+    if rca == 0 {
+        rcb = expr_to_poly(p, f_rhs(p, fid), pb);
+    }
+    let mut status: i32 = 0;
+    if rca != 0 || rcb != 0 {
+        status = fail_p(p, 4, "polynomial normalization exceeded i64 range, degree, or term limit");
+    } else if rel == rel_eq() {
+        if poly_eq(pa, pb) == 0 {
+            status = fail_p(p, 2, "`normalize` rejected: sides have different polynomial normal forms");
+        }
+    } else {
+        // Disequality requires difference to be a nonzero constant polynomial.
+        let diff: Buf = poly_new();
+        let mut rc: i32 = 0;
+        let na: i32 = poly_len(pa);
+        let nb: i32 = poly_len(pb);
+        let mut i: i32 = 0;
+        while i < na && rc == 0 {
+            rc = poly_push_from(diff, pa, i, buf_get_i64(pa, i * 24));
+            i = i + 1;
+        }
+        i = 0;
+        while i < nb && rc == 0 {
+            let nc: I64Res = ck64_neg(buf_get_i64(pb, i * 24));
+            if nc.status != 0 { rc = 4; break; }
+            rc = poly_push_from(diff, pb, i, nc.val);
+            i = i + 1;
+        }
+        if rc == 0 { rc = poly_normalize(diff); }
+        if rc != 0 {
+            status = fail_p(p, 4, "polynomial difference overflow or term limit");
+        } else if poly_is_nonzero_const(diff) == 0 {
+            status = fail_p(p, 2, "`normalize` rejected: disequality does not differ by a nonzero constant");
+        }
+        let d_24: i32 = buf_free(diff);
+    }
+    let d_25: i32 = buf_free(pa);
+    let d_26: i32 = buf_free(pb);
+    return status;
+}
+
+fn check_step(p: &mut Prover, rs: i32, re: i32, fid: i32, pr1_idx: i32, pr2_idx: i32) -> i32 {
+    let cl: i32 = f_lhs(p, fid);
+    let cr: i32 = f_rel(p, fid);
+    let ch: i32 = f_rhs(p, fid);
+
+    if slice_eq_lit(p.src, rs, re, "given") == 1 {
+        if id_kind(p, pr1_idx) != 0 {
+            return fail_p(p, 2, "`given` requires a declared assumption id");
+        }
+        if fact_eq(p, fid, id_fact(p, pr1_idx)) == 0 {
+            return fail_p(p, 2, "`given` conclusion does not match declared assumption");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "refl") == 1 {
+        if expr_eq(p, cl, ch) == 0 || (cr != rel_eq() && cr != rel_le()) {
+            return fail_p(p, 2, "`refl` requires identical sides with `=` or `<=`");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "eval") == 1 {
+        if expr_has_var(p, cl) == 1 || expr_has_var(p, ch) == 1 {
+            return fail_p(p, 2, "`eval` requires a ground fact with no variables");
+        }
+        let lv: I64Res = eval_ground(p, cl);
+        if lv.status != 0 { return fail_p(p, lv.status, "`eval` failed or overflowed i64"); }
+        let rv: I64Res = eval_ground(p, ch);
+        if rv.status != 0 { return fail_p(p, rv.status, "`eval` failed or overflowed i64"); }
+        let mut holds: i32 = 0;
+        if cr == rel_eq() && lv.val == rv.val { holds = 1; }
+        else if cr == rel_ne() && lv.val != rv.val { holds = 1; }
+        else if cr == rel_le() && lv.val <= rv.val { holds = 1; }
+        else if cr == rel_lt() && lv.val < rv.val { holds = 1; }
+        if holds == 0 {
+            return fail_p(p, 2, "`eval` rejected: ground relation is false");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "normalize") == 1 {
+        return check_normalize(p, fid);
+    }
+    if slice_eq_lit(p.src, rs, re, "sym") == 1 {
+        let pf: i32 = id_fact(p, pr1_idx);
+        if f_rel(p, pf) != rel_eq() {
+            return fail_p(p, 2, "`sym` requires an equality premise");
+        }
+        if cr != rel_eq() || expr_eq(p, cl, f_rhs(p, pf)) == 0 || expr_eq(p, ch, f_lhs(p, pf)) == 0 {
+            return fail_p(p, 2, "`sym` conclusion does not match reversed premise");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "add_mono") == 1 {
+        let p1: i32 = id_fact(p, pr1_idx);
+        let p2: i32 = id_fact(p, pr2_idx);
+        let rr: I32Res = order_add(f_rel(p, p1), f_rel(p, p2));
+        if rr.status != 0 { return fail_p(p, 2, "`add_mono` requires `=`, `<=`, or `<` premises"); }
+        if cr != rr.val { return fail_p(p, 2, "`add_mono` relation mismatch"); }
+        if n_tag(p, cl) != node_add() || n_tag(p, ch) != node_add() {
+            return fail_p(p, 2, "`add_mono` requires `(a + c) R (b + d)`");
+        }
+        if expr_eq(p, n_a(p, cl), f_lhs(p, p1)) == 0 || expr_eq(p, n_b(p, cl), f_lhs(p, p2)) == 0 ||
+           expr_eq(p, n_a(p, ch), f_rhs(p, p1)) == 0 || expr_eq(p, n_b(p, ch), f_rhs(p, p2)) == 0 {
+            return fail_p(p, 2, "`add_mono` conclusion does not match premises");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "sub_mono") == 1 {
+        let p1: i32 = id_fact(p, pr1_idx);
+        let p2: i32 = id_fact(p, pr2_idx);
+        let rr: I32Res = order_sub(f_rel(p, p1), f_rel(p, p2));
+        if rr.status != 0 { return fail_p(p, 2, "`sub_mono` requires `=`, `<=`, or `<` premises"); }
+        if cr != rr.val { return fail_p(p, 2, "`sub_mono` relation mismatch"); }
+        if n_tag(p, cl) != node_sub() || n_tag(p, ch) != node_sub() {
+            return fail_p(p, 2, "`sub_mono` requires `(a - d) R (b - c)`");
+        }
+        if expr_eq(p, n_a(p, cl), f_lhs(p, p1)) == 0 || expr_eq(p, n_b(p, cl), f_rhs(p, p2)) == 0 ||
+           expr_eq(p, n_a(p, ch), f_rhs(p, p1)) == 0 || expr_eq(p, n_b(p, ch), f_lhs(p, p2)) == 0 {
+            return fail_p(p, 2, "`sub_mono` conclusion does not match premises");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "neg_mono") == 1 {
+        let pf: i32 = id_fact(p, pr1_idx);
+        if f_rel(p, pf) == rel_ne() {
+            return fail_p(p, 2, "`neg_mono` requires `=`, `<=`, or `<` premise");
+        }
+        if cr != f_rel(p, pf) || n_tag(p, cl) != node_neg() || n_tag(p, ch) != node_neg() {
+            return fail_p(p, 2, "`neg_mono` requires `(-b) R (-a)`");
+        }
+        if expr_eq(p, n_a(p, cl), f_rhs(p, pf)) == 0 || expr_eq(p, n_a(p, ch), f_lhs(p, pf)) == 0 {
+            return fail_p(p, 2, "`neg_mono` conclusion does not match premise");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "mul_mono") == 1 {
+        let sc: i32 = id_fact(p, pr1_idx);
+        let od: i32 = id_fact(p, pr2_idx);
+        let srel: i32 = f_rel(p, sc);
+        let sl: i32 = f_lhs(p, sc);
+        if (srel != rel_le() && srel != rel_lt()) || n_tag(p, sl) != node_int() || n_val(p, sl) != (0 as i64) {
+            return fail_p(p, 2, "`mul_mono` first premise must be `0 <= c` or `0 < c`");
+        }
+        if f_rel(p, od) == rel_ne() {
+            return fail_p(p, 2, "`mul_mono` second premise cannot be `!=`");
+        }
+        let c: i32 = f_rhs(p, sc);
+        if cr != f_rel(p, od) || n_tag(p, cl) != node_mul() || n_tag(p, ch) != node_mul() {
+            return fail_p(p, 2, "`mul_mono` requires `(a * c) R (b * c)`");
+        }
+        if expr_eq(p, n_a(p, cl), f_lhs(p, od)) == 0 || expr_eq(p, n_b(p, cl), c) == 0 ||
+           expr_eq(p, n_a(p, ch), f_rhs(p, od)) == 0 || expr_eq(p, n_b(p, ch), c) == 0 {
+            return fail_p(p, 2, "`mul_mono` conclusion does not match premises");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "trans") == 1 {
+        let p1: i32 = id_fact(p, pr1_idx);
+        let p2: i32 = id_fact(p, pr2_idx);
+        if expr_eq(p, f_rhs(p, p1), f_lhs(p, p2)) == 0 {
+            return fail_p(p, 2, "`trans` middle expressions do not match");
+        }
+        let rr: I32Res = order_add(f_rel(p, p1), f_rel(p, p2));
+        if rr.status != 0 { return fail_p(p, 2, "`trans` requires `=`, `<=`, or `<` premises"); }
+        if cr != rr.val || expr_eq(p, cl, f_lhs(p, p1)) == 0 || expr_eq(p, ch, f_rhs(p, p2)) == 0 {
+            return fail_p(p, 2, "`trans` conclusion does not match premises");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "weaken") == 1 {
+        let pf: i32 = id_fact(p, pr1_idx);
+        if f_rel(p, pf) != rel_eq() && f_rel(p, pf) != rel_lt() {
+            return fail_p(p, 2, "`weaken` requires `=` or `<` premise");
+        }
+        if cr != rel_le() || expr_eq(p, cl, f_lhs(p, pf)) == 0 || expr_eq(p, ch, f_rhs(p, pf)) == 0 {
+            return fail_p(p, 2, "`weaken` conclusion does not match premise");
+        }
+        return 0;
+    }
+    if slice_eq_lit(p.src, rs, re, "ne_of_lt") == 1 {
+        let pf: i32 = id_fact(p, pr1_idx);
+        if f_rel(p, pf) != rel_lt() {
+            return fail_p(p, 2, "`ne_of_lt` requires a `<` premise");
+        }
+        let fwd: i32 = 0;
+        if expr_eq(p, cl, f_lhs(p, pf)) == 1 && expr_eq(p, ch, f_rhs(p, pf)) == 1 {
+            if cr == rel_ne() { return 0; }
+        }
+        if expr_eq(p, cl, f_rhs(p, pf)) == 1 && expr_eq(p, ch, f_lhs(p, pf)) == 1 {
+            if cr == rel_ne() { return 0; }
+        }
+        let d_27: i32 = fwd;
+        return fail_p(p, 2, "`ne_of_lt` conclusion does not match premise");
+    }
+    return fail_p(p, 2, "unknown rule");
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Deterministic Counterexample Search (checked i64)
+// ---------------------------------------------------------------------------
+
+fn expr_has_big(p: &mut Prover, id: i32) -> i32 {
+    let t: i32 = n_tag(p, id);
+    if t == node_big() { return 1; }
+    if t == node_int() || t == node_var() { return 0; }
+    if t == node_neg() { return expr_has_big(p, n_a(p, id)); }
+    if expr_has_big(p, n_a(p, id)) == 1 || expr_has_big(p, n_b(p, id)) == 1 { return 1; }
+    return 0;
+}
+
+fn fact_has_big(p: &mut Prover, fid: i32) -> i32 {
+    if expr_has_big(p, f_lhs(p, fid)) == 1 || expr_has_big(p, f_rhs(p, fid)) == 1 {
+        return 1;
+    }
+    return 0;
+}
+
+fn expr_collect_vars(p: &mut Prover, id: i32, used: Buf) -> i32 {
+    let t: i32 = n_tag(p, id);
+    if t == node_var() {
+        let vid: i32 = n_var(p, id);
+        if vid >= 0 && vid < max_vars() {
+            let d_u: i32 = buf_set(used, vid, 1);
+        }
+        return 0;
+    }
+    if t == node_int() || t == node_big() { return 0; }
+    if t == node_neg() { return expr_collect_vars(p, n_a(p, id), used); }
+    let d_1: i32 = expr_collect_vars(p, n_a(p, id), used);
+    return expr_collect_vars(p, n_b(p, id), used);
+}
+
+fn fact_collect_vars(p: &mut Prover, fid: i32, used: Buf) -> i32 {
+    let d_1: i32 = expr_collect_vars(p, f_lhs(p, fid), used);
+    return expr_collect_vars(p, f_rhs(p, fid), used);
+}
+
+fn var_name_cmp(p: &mut Prover, v1: i32, v2: i32) -> i32 {
+    let s1: i32 = buf_get_i32(p.vars, v1 * 16);
+    let l1: i32 = buf_get_i32(p.vars, v1 * 16 + 4);
+    let s2: i32 = buf_get_i32(p.vars, v2 * 16);
+    let l2: i32 = buf_get_i32(p.vars, v2 * 16 + 4);
+    let mut n: i32 = l1;
+    if l2 < n { n = l2; }
+    let mut i: i32 = 0;
+    while i < n {
+        let c1: i32 = buf_get(p.src, s1 + i);
+        let c2: i32 = buf_get(p.src, s2 + i);
+        if c1 < c2 { return -1; }
+        if c1 > c2 { return 1; }
+        i = i + 1;
+    }
+    if l1 < l2 { return -1; }
+    if l1 > l2 { return 1; }
+    return 0;
+}
+
+fn eval_env(p: &mut Prover, id: i32, vals: Buf) -> I64Res {
+    let t: i32 = n_tag(p, id);
+    if t == node_int() { return ok_i64(n_val(p, id)); }
+    if t == node_big() { return err_i64(4); }
+    if t == node_var() {
+        let vid: i32 = n_var(p, id);
+        if vid < 0 || vid >= max_vars() { return err_i64(4); }
+        return ok_i64(buf_get_i64(vals, vid * 8));
+    }
+    if t == node_neg() {
+        let a: I64Res = eval_env(p, n_a(p, id), vals);
+        if a.status != 0 { return err_i64(4); }
+        return ck64_neg(a.val);
+    }
+    let a: I64Res = eval_env(p, n_a(p, id), vals);
+    if a.status != 0 { return err_i64(4); }
+    let b: I64Res = eval_env(p, n_b(p, id), vals);
+    if b.status != 0 { return err_i64(4); }
+    if t == node_add() { return ck64_add(a.val, b.val); }
+    if t == node_sub() { return ck64_sub(a.val, b.val); }
+    if t == node_mul() { return ck64_mul(a.val, b.val); }
+    return err_i64(4);
+}
+
+fn eval_fact_env(p: &mut Prover, fid: i32, vals: Buf) -> I32Res {
+    let lv: I64Res = eval_env(p, f_lhs(p, fid), vals);
+    if lv.status != 0 { return err_i32(4); }
+    let rv: I64Res = eval_env(p, f_rhs(p, fid), vals);
+    if rv.status != 0 { return err_i32(4); }
+    let rel: i32 = f_rel(p, fid);
+    if rel == rel_eq() {
+        if lv.val == rv.val { return ok_i32(1); }
+        return ok_i32(0);
+    }
+    if rel == rel_ne() {
+        if lv.val != rv.val { return ok_i32(1); }
+        return ok_i32(0);
+    }
+    if rel == rel_le() {
+        if lv.val <= rv.val { return ok_i32(1); }
+        return ok_i32(0);
+    }
+    if rel == rel_lt() {
+        if lv.val < rv.val { return ok_i32(1); }
+        return ok_i32(0);
+    }
+    return err_i32(4);
+}
+
+/// Returns 1 ONLY when every assumption evaluates cleanly (no overflow) to true
+/// AND the proposition evaluates cleanly (no overflow) to false.
+fn is_counterexample(p: &mut Prover, vals: Buf) -> i32 {
+    let mut i: i32 = 0;
+    while i < p.assump_count {
+        let fid: i32 = buf_get_i32(p.assump, i * 12 + 8);
+        let r: I32Res = eval_fact_env(p, fid, vals);
+        if r.status != 0 || r.val != 1 {
+            return 0;
+        }
+        i = i + 1;
+    }
+    let pr: I32Res = eval_fact_env(p, p.prop_fact, vals);
+    if pr.status == 0 && pr.val == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn cx_stage_len(stage: i32) -> i32 {
+    if stage == 0 { return 6; }
+    if stage == 1 { return 11; }
+    return 19;
+}
+
+fn cx_stage_val(idx: i32) -> i64 {
+    if idx == 0 { return 0; }
+    if idx == 1 { return 1; }
+    if idx == 2 { return -1; }
+    if idx == 3 { return 2; }
+    if idx == 4 { return -2; }
+    if idx == 5 { return 3; }
+    if idx == 6 { return -3; }
+    if idx == 7 { return 4; }
+    if idx == 8 { return -4; }
+    if idx == 9 { return 5; }
+    if idx == 10 { return -5; }
+    if idx == 11 { return 8; }
+    if idx == 12 { return -8; }
+    if idx == 13 { return 10; }
+    if idx == 14 { return -10; }
+    if idx == 15 { return 16; }
+    if idx == 16 { return -16; }
+    if idx == 17 { return 100; }
+    return -100;
+}
+
+/// Bounded deterministic counterexample search matching Rust `sting proof`.
+/// Returns: 1 = witness found (written into cx_vars [i32 LE] and cx_vals [i64 LE]),
+///          0 = search exhausted without witness,
+///         -1 = cannot search (literal outside i64 range).
+fn find_counterexample(p: &mut Prover, cx_vars: Buf, cx_vals: Buf) -> i32 {
+    let d_cv: i32 = buf_clear(cx_vars);
+    let d_cl: i32 = buf_clear(cx_vals);
+    if fact_has_big(p, p.prop_fact) == 1 { return -1; }
+    let mut ai: i32 = 0;
+    while ai < p.assump_count {
+        let fid: i32 = buf_get_i32(p.assump, ai * 12 + 8);
+        if fact_has_big(p, fid) == 1 { return -1; }
+        ai = ai + 1;
+    }
+
+    let used: Buf = buf_new(16);
+    let mut vi: i32 = 0;
+    while vi < max_vars() {
+        let d_z: i32 = buf_push(used, 0);
+        vi = vi + 1;
+    }
+    let d_c0: i32 = fact_collect_vars(p, p.prop_fact, used);
+    ai = 0;
+    while ai < p.assump_count {
+        let fid: i32 = buf_get_i32(p.assump, ai * 12 + 8);
+        let d_ca: i32 = fact_collect_vars(p, fid, used);
+        ai = ai + 1;
+    }
+
+    // Collect active variable indices and sort lexicographically by name.
+    let mut k: i32 = 0;
+    vi = 0;
+    while vi < p.var_count {
+        if buf_get(used, vi) == 1 {
+            let d_pv: i32 = buf_push_i32(cx_vars, vi);
+            k = k + 1;
+        }
+        vi = vi + 1;
+    }
+    let d_fu: i32 = buf_free(used);
+
+    let mut i: i32 = 0;
+    while i < k - 1 {
+        let mut min_i: i32 = i;
+        let mut j: i32 = i + 1;
+        while j < k {
+            if var_name_cmp(p, buf_get_i32(cx_vars, j * 4), buf_get_i32(cx_vars, min_i * 4)) < 0 {
+                min_i = j;
+            }
+            j = j + 1;
+        }
+        if min_i != i {
+            let tmp: i32 = buf_get_i32(cx_vars, i * 4);
+            let d_s1: i32 = buf_set_i32(cx_vars, i * 4, buf_get_i32(cx_vars, min_i * 4));
+            let d_s2: i32 = buf_set_i32(cx_vars, min_i * 4, tmp);
+        }
+        i = i + 1;
+    }
+
+    let vals: Buf = buf_new(128);
+    vi = 0;
+    while vi < max_vars() {
+        let d_vz: i32 = buf_push_i64(vals, 0);
+        vi = vi + 1;
+    }
+
+    if k == 0 {
+        let found0: i32 = is_counterexample(p, vals);
+        let d_fv0: i32 = buf_free(vals);
+        if found0 == 1 { return 1; }
+        return 0;
+    }
+
+    let digits: Buf = buf_new(64);
+    i = 0;
+    while i < k {
+        let d_dz: i32 = buf_push_i32(digits, 0);
+        i = i + 1;
+    }
+
+    let max_trials: i32 = max_cx_trials();
+    let mut trials: i32 = 0;
+    let mut prev_len: i32 = 0;
+    let mut stage: i32 = 0;
+    while stage < 3 {
+        let base_len: i32 = cx_stage_len(stage);
+        i = 0;
+        while i < k {
+            let d_dr: i32 = buf_set_i32(digits, i * 4, 0);
+            i = i + 1;
+        }
+        while 1 == 1 {
+            let mut already: i32 = 0;
+            if prev_len > 0 {
+                already = 1;
+                i = 0;
+                while i < k {
+                    if buf_get_i32(digits, i * 4) >= prev_len {
+                        already = 0;
+                        break;
+                    }
+                    i = i + 1;
+                }
+            }
+            if already == 0 {
+                if trials >= max_trials {
+                    let d_fd1: i32 = buf_free(digits);
+                    let d_fv1: i32 = buf_free(vals);
+                    return 0;
+                }
+                trials = trials + 1;
+                i = 0;
+                while i < k {
+                    let vid: i32 = buf_get_i32(cx_vars, i * 4);
+                    let v: i64 = cx_stage_val(buf_get_i32(digits, i * 4));
+                    let d_sv: i32 = buf_set_i64(vals, vid * 8, v);
+                    i = i + 1;
+                }
+                if is_counterexample(p, vals) == 1 {
+                    i = 0;
+                    while i < k {
+                        let vid: i32 = buf_get_i32(cx_vars, i * 4);
+                        let d_cvp: i32 = buf_push_i64(cx_vals, buf_get_i64(vals, vid * 8));
+                        i = i + 1;
+                    }
+                    let d_fd2: i32 = buf_free(digits);
+                    let d_fv2: i32 = buf_free(vals);
+                    return 1;
+                }
+            }
+            // Increment odometer (last variable in sorted order varies fastest).
+            let mut pos: i32 = k;
+            let mut carry: i32 = 1;
+            while pos > 0 {
+                pos = pos - 1;
+                let nv: i32 = buf_get_i32(digits, pos * 4) + 1;
+                if nv < base_len {
+                    let d_dn: i32 = buf_set_i32(digits, pos * 4, nv);
+                    carry = 0;
+                    break;
+                }
+                let d_d0: i32 = buf_set_i32(digits, pos * 4, 0);
+            }
+            if carry == 1 { break; }
+        }
+        prev_len = base_len;
+        stage = stage + 1;
+    }
+
+    let d_fd3: i32 = buf_free(digits);
+    let d_fv3: i32 = buf_free(vals);
+    return 0;
+}
+
+fn print_counterexample(p: &mut Prover, cx_vars: Buf, cx_vals: Buf) -> i32 {
+    let d_hdr: i32 = print_str("counterexample: ");
+    let k: i32 = buf_len(cx_vars) / 4;
+    if k == 0 {
+        return println("(no variables)");
+    }
+    let mut i: i32 = 0;
+    while i < k {
+        if i > 0 {
+            let d_sep: i32 = print_str(", ");
+        }
+        let vid: i32 = buf_get_i32(cx_vars, i * 4);
+        let vs: i32 = buf_get_i32(p.vars, vid * 16);
+        let vl: i32 = buf_get_i32(p.vars, vid * 16 + 4);
+        let mut j: i32 = 0;
+        while j < vl {
+            let d_ch: i32 = putchar(buf_get(p.src, vs + j));
+            j = j + 1;
+        }
+        let d_eq: i32 = print_str(" = ");
+        let d_val: i32 = print_i64_dec(buf_get_i64(cx_vals, i * 8));
+        i = i + 1;
+    }
+    let d_nl: i32 = putchar(10);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// File Parser & Driver
+// ---------------------------------------------------------------------------
+
+fn parse_types_line(p: &mut Prover, s: i32, e: i32) -> i32 {
+    let mut pos: i32 = trim_start(p.src, s, e);
+    let end: i32 = trim_end(p.src, pos, e);
+    if pos >= end { return 0; }
+    while pos < end {
+        let comma: i32 = find_byte(p.src, pos, end, 44);
+        let mut item_end: i32 = end;
+        if comma >= 0 { item_end = comma; }
+        let is: i32 = trim_start(p.src, pos, item_end);
+        let ie: i32 = trim_end(p.src, is, item_end);
+        let colon: i32 = find_byte(p.src, is, ie, 58);
+        if colon < 0 {
+            return fail_p(p, 2, "expected `name: type` in `types:`");
+        }
+        let ns: i32 = trim_start(p.src, is, colon);
+        let ne: i32 = trim_end(p.src, ns, colon);
+        let ts: i32 = trim_start(p.src, colon + 1, ie);
+        let te: i32 = trim_end(p.src, ts, ie);
+        if valid_ident_slice(p.src, ns, ne) == 0 {
+            return fail_p(p, 2, "invalid variable identifier in `types:`");
+        }
+        if valid_ident_slice(p.src, ts, te) == 0 {
+            return fail_p(p, 2, "malformed type in `types:`; expected a type identifier");
+        }
+        if add_var(p, ns, ne - ns, ts, te - ts) != 0 { return p.err_status; }
+        if comma < 0 { break; }
+        pos = comma + 1;
+    }
+    return 0;
+}
+
+fn check_cert_format(p: &mut Prover, s: i32, e: i32) -> i32 {
+    let cs: i32 = trim_start(p.src, s, e);
+    let ce: i32 = trim_end(p.src, cs, e);
+    if ce - cs != 64 {
+        return fail_p(p, 2, "malformed `certificate:` value; expected 64 hex digits");
+    }
+    let mut i: i32 = cs;
+    while i < ce {
+        if is_hex(buf_get(p.src, i)) == 0 {
+            return fail_p(p, 2, "malformed `certificate:` value; non-hex character");
+        }
+        i = i + 1;
+    }
+    p.cert_s = cs;
+    p.cert_e = ce;
+    return 0;
+}
+
+fn process_line(p: &mut Prover, raw_s: i32, raw_e: i32) -> i32 {
+    let ls: i32 = trim_start(p.src, raw_s, raw_e);
+    let le: i32 = trim_end(p.src, ls, raw_e);
+    if ls >= le { return 0; }
+    if buf_get(p.src, ls) == 35 { return 0; } // # comment
+
+    if p.saw_steps == 0 {
+        if slice_eq_lit(p.src, ls, le, "steps:") == 1 {
+            if p.has_prop == 0 {
+                return fail_p(p, 2, "missing `proposition:` before `steps:`");
+            }
+            p.saw_steps = 1;
+            return 0;
+        }
+        if slice_starts_lit(p.src, ls, le, "proposition:") == 1 {
+            if p.has_prop == 1 { return fail_p(p, 2, "duplicate `proposition:` line"); }
+            // Defer parsing proposition until `types:` is read; store span in reserved?
+            // Actually note: in sting-proof/1 `proposition:` appears BEFORE `types:`,
+            // so parse `proposition:` right after the header finishes!
+            p.has_prop = 1;
+            let ps: i32 = trim_start(p.src, ls + 12, le);
+            let pe: i32 = trim_end(p.src, ps, le);
+            if ps >= pe { return fail_p(p, 2, "`proposition:` requires a fact"); }
+            p.prop_fact = ps;
+            p.last_step_fact = pe; // temporarily holds proposition end until header ends
+            return 0;
+        }
+        if slice_starts_lit(p.src, ls, le, "types:") == 1 {
+            if p.has_types == 1 { return fail_p(p, 2, "duplicate `types:` line"); }
+            p.has_types = 1;
+            return parse_types_line(p, ls + 6, le);
+        }
+        if slice_starts_lit(p.src, ls, le, "certificate:") == 1 {
+            if p.has_cert == 1 { return fail_p(p, 2, "duplicate `certificate:` line"); }
+            p.has_cert = 1;
+            return check_cert_format(p, ls + 12, le);
+        }
+        if slice_starts_lit(p.src, ls, le, "assumption ") == 1 || slice_starts_lit(p.src, ls, le, "assumption\t") == 1 {
+            let as_: i32 = trim_start(p.src, ls + 10, le);
+            let colon: i32 = find_byte(p.src, as_, le, 58);
+            if colon < 0 { return fail_p(p, 2, "expected `assumption <id>: <fact>`"); }
+            let id_s: i32 = trim_start(p.src, as_, colon);
+            let id_e: i32 = trim_end(p.src, id_s, colon);
+            if valid_ident_slice(p.src, id_s, id_e) == 0 {
+                return fail_p(p, 2, "invalid assumption id");
+            }
+            let fs: i32 = trim_start(p.src, colon + 1, le);
+            let fe: i32 = trim_end(p.src, fs, le);
+            let fid: i32 = parse_fact(p, fs, fe);
+            if fid < 0 { return p.err_status; }
+            if buf_push_i32(p.assump, id_s) != 0 || buf_push_i32(p.assump, id_e - id_s) != 0 || buf_push_i32(p.assump, fid) != 0 {
+                return fail_p(p, 4, "assumption table full");
+            }
+            p.assump_count = p.assump_count + 1;
+            return 0;
+        }
+        return fail_p(p, 2, "unexpected header line");
+    }
+
+    // Steps section (parse structurally; rule/premise checks happen after hash binding).
+    if slice_eq_lit(p.src, ls, le, "steps:") == 1 {
+        return fail_p(p, 2, "duplicate `steps:` section");
+    }
+    let colon: i32 = find_byte(p.src, ls, le, 58);
+    if colon < 0 {
+        return fail_p(p, 2, "malformed step: expected `<step-id>: <fact> by <rule> [premises]`");
+    }
+    let id_s: i32 = trim_start(p.src, ls, colon);
+    let id_e: i32 = trim_end(p.src, id_s, colon);
+    if valid_ident_slice(p.src, id_s, id_e) == 0 {
+        return fail_p(p, 2, "invalid step id");
+    }
+    let rest_s: i32 = trim_start(p.src, colon + 1, le);
+    let by_pos: i32 = rfind_by(p.src, rest_s, le);
+    if by_pos < 0 {
+        return fail_p(p, 2, "malformed step: missing ` by <rule>`");
+    }
+    let fact_s: i32 = trim_start(p.src, rest_s, by_pos);
+    let fact_e: i32 = trim_end(p.src, fact_s, by_pos);
+    let fid: i32 = parse_fact(p, fact_s, fact_e);
+    if fid < 0 { return p.err_status; }
+
+    // Parse rule name and premise identifiers (semantic validation is deferred
+    // until after the certificate SHA-256 binding check, matching Rust order).
+    let mut pos: i32 = trim_start(p.src, by_pos + 4, le);
+    if pos >= le {
+        return fail_p(p, 2, "missing rule name after `by`");
+    }
+    let rs: i32 = pos;
+    while pos < le && is_ws(buf_get(p.src, pos)) == 0 { pos = pos + 1; }
+    let re: i32 = pos;
+    let prem_off: i32 = p.prem_count;
+    let mut pc: i32 = 0;
+    pos = trim_start(p.src, pos, le);
+    while pos < le {
+        let ws: i32 = pos;
+        while pos < le && is_ws(buf_get(p.src, pos)) == 0 { pos = pos + 1; }
+        let we: i32 = pos;
+        if valid_ident_slice(p.src, ws, we) == 0 {
+            return fail_p(p, 2, "invalid premise identifier");
+        }
+        if buf_push_i32(p.prems, ws) != 0 || buf_push_i32(p.prems, we - ws) != 0 {
+            return fail_p(p, 4, "premise table full");
+        }
+        p.prem_count = p.prem_count + 1;
+        pc = pc + 1;
+        pos = trim_start(p.src, pos, le);
+    }
+    if buf_push_i32(p.pend_steps, id_s) != 0 || buf_push_i32(p.pend_steps, id_e - id_s) != 0 ||
+       buf_push_i32(p.pend_steps, fid) != 0 || buf_push_i32(p.pend_steps, rs) != 0 ||
+       buf_push_i32(p.pend_steps, re - rs) != 0 || buf_push_i32(p.pend_steps, prem_off) != 0 ||
+       buf_push_i32(p.pend_steps, pc) != 0 || buf_push_i32(p.pend_steps, 0) != 0 {
+        return fail_p(p, 4, "step table full");
+    }
+    p.step_count = p.step_count + 1;
+    return 0;
+}
+
+fn replay_proof(p: &mut Prover) -> i32 {
+    // Type validation (certificate binding already covered declared type text).
+    let mut ti: i32 = 0;
+    while ti < p.var_count {
+        let ts: i32 = buf_get_i32(p.vars, ti * 16 + 8);
+        let tl: i32 = buf_get_i32(p.vars, ti * 16 + 12);
+        if slice_eq_lit(p.src, ts, ts + tl, "int") == 0 {
+            return fail_p(p, 2, "type mismatch: the proof checker supports only exact mathematical integers `int`");
+        }
+        ti = ti + 1;
+    }
+    // Register assumptions in file order.
+    let mut i: i32 = 0;
+    while i < p.assump_count {
+        let is: i32 = buf_get_i32(p.assump, i * 12);
+        let il: i32 = buf_get_i32(p.assump, i * 12 + 4);
+        let fid: i32 = buf_get_i32(p.assump, i * 12 + 8);
+        if add_id(p, 0, is, il, fid) != 0 { return p.err_status; }
+        i = i + 1;
+    }
+    // Replay steps in order.
+    i = 0;
+    while i < p.step_count {
+        let off: i32 = i * 32;
+        let is: i32 = buf_get_i32(p.pend_steps, off);
+        let il: i32 = buf_get_i32(p.pend_steps, off + 4);
+        let fid: i32 = buf_get_i32(p.pend_steps, off + 8);
+        let rs: i32 = buf_get_i32(p.pend_steps, off + 12);
+        let rl: i32 = buf_get_i32(p.pend_steps, off + 16);
+        let po: i32 = buf_get_i32(p.pend_steps, off + 20);
+        let pc: i32 = buf_get_i32(p.pend_steps, off + 24);
+        if lookup_id_idx(p, is, il) >= 0 {
+            return fail_p(p, 2, "duplicate assumption or step id");
+        }
+        let arity: i32 = rule_arity(p.src, rs, rs + rl);
+        if arity < 0 {
+            return fail_p(p, 2, "unknown rule");
+        }
+        if pc != arity {
+            return fail_p(p, 2, "rule premise arity mismatch");
+        }
+        let mut pr1_idx: i32 = -1;
+        let mut pr2_idx: i32 = -1;
+        let mut j: i32 = 0;
+        while j < pc {
+            let pso: i32 = (po + j) * 8;
+            let ps: i32 = buf_get_i32(p.prems, pso);
+            let pl: i32 = buf_get_i32(p.prems, pso + 4);
+            let found: i32 = lookup_id_idx(p, ps, pl);
+            if found < 0 {
+                return fail_p(p, 2, "undeclared assumption or premise id");
+            }
+            if j == 0 { pr1_idx = found; }
+            else if j == 1 { pr2_idx = found; }
+            j = j + 1;
+        }
+        let rc: i32 = check_step(p, rs, rs + rl, fid, pr1_idx, pr2_idx);
+        if rc != 0 { return rc; }
+        if add_id(p, 1, is, il, fid) != 0 { return p.err_status; }
+        p.steps_checked = p.steps_checked + 1;
+        p.last_step_fact = fid;
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn free_prover(p: &mut Prover) -> i32 {
+    let d_28: i32 = buf_free(p.src);
+    let d_29: i32 = buf_free(p.vars);
+    let d_30: i32 = buf_free(p.ids);
+    let d_31: i32 = buf_free(p.assump);
+    let d_32: i32 = buf_free(p.pend_steps);
+    let d_33: i32 = buf_free(p.prems);
+    let d_34: i32 = buf_free(p.nodes);
+    let d_35: i32 = buf_free(p.facts);
+    let d_36: i32 = buf_free(p.toks);
+    return 0;
+}
+
+fn print_hex_buf(hex: Buf) -> i32 {
+    let n: i32 = buf_len(hex);
+    let mut i: i32 = 0;
+    while i < n {
+        let d_hc: i32 = putchar(buf_get(hex, i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// kind: 0 = not checked, 1 = verified (hex holds SHA-256), 2 = mismatch (hex holds computed SHA-256)
+fn report(status_str: str, reason: str, steps: i32, code: i32, hex: Buf, kind: i32) -> i32 {
+    let d_37: i32 = print_str("status: ");
+    let d_38: i32 = println(status_str);
+    let d_39: i32 = print_str("reason: ");
+    let d_40: i32 = println(reason);
+    let d_41: i32 = print_str("steps-checked: ");
+    let d_42: i32 = print_i32(steps);
+    let d_43: i32 = putchar(10);
+    let d_44: i32 = print_str("certificate-sha256: ");
+    if kind == 1 {
+        let d_45: i32 = print_str("verified ");
+        let d_46: i32 = print_hex_buf(hex);
+        let d_47: i32 = putchar(10);
+    } else if kind == 2 {
+        let d_48: i32 = print_str("mismatch (computed ");
+        let d_49: i32 = print_hex_buf(hex);
+        let d_50: i32 = println(")");
+    } else {
+        let d_51: i32 = println("not-checked");
+    }
+    return code;
+}
+
+pub fn main() -> i32 {
+    if arg_count() != 2 {
+        let d_52: i32 = println("usage: sting_prover <file.proof>");
+        return 1;
+    }
+    let path: str = arg_get(1);
+    let src: Buf = buf_from_file(path, 65536);
+    if buf_len(src) < 0 {
+        let d_53: i32 = println("error: cannot read proof file (or exceeds 65536 bytes)");
+        return 1;
+    }
+    let hex: Buf = buf_new(64);
+
+    let mut p: Prover = Prover {
+        src: src,
+        vars: buf_new(256),
+        var_count: 0,
+        ids: buf_new(8192),
+        id_count: 0,
+        assump: buf_new(8192),
+        assump_count: 0,
+        pend_steps: buf_new(262144),
+        prems: buf_new(262144),
+        prem_count: 0,
+        nodes: buf_new(131072),
+        node_count: 0,
+        facts: buf_new(8192),
+        fact_count: 0,
+        toks: buf_new(8192),
+        tok_count: 0,
+        tok_pos: 0,
+        depth: 0,
+        prop_fact: -1,
+        has_prop: 0,
+        has_types: 0,
+        has_cert: 0,
+        cert_s: -1,
+        cert_e: -1,
+        saw_steps: 0,
+        step_count: 0,
+        steps_checked: 0,
+        last_step_fact: -1,
+        err_status: 0,
+        err_msg: "",
+    };
+
+    let n: i32 = buf_len(p.src);
+    let mut line_start: i32 = 0;
+    let mut i: i32 = 0;
+    let mut prop_parsed: i32 = 0;
+    let mut prop_s: i32 = -1;
+    let mut prop_e: i32 = -1;
+    while i <= n {
+        if i == n || buf_get(p.src, i) == 10 {
+            let was_steps: i32 = p.saw_steps;
+            let rc: i32 = process_line(&mut p, line_start, i);
+            if was_steps == 0 && p.has_prop == 1 && prop_parsed == 0 {
+                prop_s = p.prop_fact;
+                prop_e = p.last_step_fact;
+            }
+            if rc != 0 {
+                let st: i32 = p.err_status;
+                let msg: str = p.err_msg;
+                let sc: i32 = p.steps_checked;
+                let d_54: i32 = free_prover(&mut p);
+                if st == 4 {
+                    let rr: i32 = report("unknown", msg, sc, 4, hex, 0);
+                    let d_hx1: i32 = buf_free(hex);
+                    return rr;
+                }
+                let rr: i32 = report("invalid-certificate", msg, sc, 2, hex, 0);
+                let d_hx2: i32 = buf_free(hex);
+                return rr;
+            }
+            if was_steps == 0 && p.has_prop == 1 && p.has_types == 1 && prop_parsed == 0 {
+                let pfid: i32 = parse_fact(&mut p, prop_s, prop_e);
+                if pfid < 0 {
+                    let st: i32 = p.err_status;
+                    let msg: str = p.err_msg;
+                    let sc: i32 = p.steps_checked;
+                    let d_55: i32 = free_prover(&mut p);
+                    if st == 4 {
+                        let rr: i32 = report("unknown", msg, sc, 4, hex, 0);
+                        let d_hx3: i32 = buf_free(hex);
+                        return rr;
+                    }
+                    let rr: i32 = report("invalid-certificate", msg, sc, 2, hex, 0);
+                    let d_hx4: i32 = buf_free(hex);
+                    return rr;
+                }
+                p.prop_fact = pfid;
+                p.last_step_fact = -1;
+                prop_parsed = 1;
+            }
+            line_start = i + 1;
+        }
+        i = i + 1;
+    }
+
+    if p.has_prop == 0 {
+        let d_56: i32 = free_prover(&mut p);
+        let rr: i32 = report("invalid-certificate", "missing `proposition:` header", 0, 2, hex, 0);
+        let d_hx5: i32 = buf_free(hex);
+        return rr;
+    }
+    if p.saw_steps == 0 {
+        let d_57: i32 = free_prover(&mut p);
+        let rr: i32 = report("invalid-certificate", "missing `steps:` section", 0, 2, hex, 0);
+        let d_hx6: i32 = buf_free(hex);
+        return rr;
+    }
+    if p.has_cert == 0 {
+        let d_58: i32 = free_prover(&mut p);
+        let rr: i32 = report("invalid-certificate", "missing `certificate:` header", 0, 2, hex, 0);
+        let d_hx7: i32 = buf_free(hex);
+        return rr;
+    }
+    if prop_parsed == 0 {
+        let pfid: i32 = parse_fact(&mut p, prop_s, prop_e);
+        if pfid < 0 {
+            let st: i32 = p.err_status;
+            let msg: str = p.err_msg;
+            let sc: i32 = p.steps_checked;
+            let d_59: i32 = free_prover(&mut p);
+            if st == 4 {
+                let rr: i32 = report("unknown", msg, sc, 4, hex, 0);
+                let d_hx8: i32 = buf_free(hex);
+                return rr;
+            }
+            let rr: i32 = report("invalid-certificate", msg, sc, 2, hex, 0);
+            let d_hx9: i32 = buf_free(hex);
+            return rr;
+        }
+        p.prop_fact = pfid;
+    }
+
+    // Compute SHA-256 over the canonical binding text and compare with `certificate:`.
+    let bind: Buf = buf_new(1048576);
+    let brc: i32 = canonical_binding(&mut p, bind);
+    if brc != 0 {
+        let d_b1: i32 = buf_free(bind);
+        let d_60: i32 = free_prover(&mut p);
+        let rr: i32 = report("unknown", "canonical binding exceeds buffer or contains an unsupported node", 0, 4, hex, 0);
+        let d_hx10: i32 = buf_free(hex);
+        return rr;
+    }
+    let hrc: i32 = sha256_hex_buf(bind, hex);
+    let d_b2: i32 = buf_free(bind);
+    if hrc != 0 {
+        let d_61: i32 = free_prover(&mut p);
+        let rr: i32 = report("unknown", "SHA-256 buffer failure", 0, 4, hex, 0);
+        let d_hx11: i32 = buf_free(hex);
+        return rr;
+    }
+    let mut cmis: i32 = 0;
+    let mut ci: i32 = 0;
+    while ci < 64 {
+        let mut cb: i32 = buf_get(p.src, p.cert_s + ci);
+        if cb >= 65 && cb <= 70 { cb = cb + 32; }
+        if cb != buf_get(hex, ci) { cmis = 1; }
+        ci = ci + 1;
+    }
+    if cmis == 1 {
+        let d_62: i32 = free_prover(&mut p);
+        let rr: i32 = report("invalid-certificate", "certificate mismatch: the `certificate:` field does not match the proposition, types, assumptions and steps; the file was edited or the certificate was not recomputed", 0, 2, hex, 2);
+        let d_hx12: i32 = buf_free(hex);
+        return rr;
+    }
+    if p.step_count > max_steps() {
+        let d_63: i32 = free_prover(&mut p);
+        let rr: i32 = report("unknown", "step budget exceeded (max 256 steps)", 0, 4, hex, 1);
+        let d_hx13: i32 = buf_free(hex);
+        return rr;
+    }
+
+    // Certificate binding verified: validate structure and replay every step.
+    let rrc: i32 = replay_proof(&mut p);
+    if rrc != 0 {
+        let st: i32 = p.err_status;
+        let msg: str = p.err_msg;
+        let sc: i32 = p.steps_checked;
+        let d_64: i32 = free_prover(&mut p);
+        if st == 4 {
+            let rr: i32 = report("unknown", msg, sc, 4, hex, 1);
+            let d_hx14: i32 = buf_free(hex);
+            return rr;
+        }
+        let rr: i32 = report("invalid-certificate", msg, sc, 2, hex, 1);
+        let d_hx15: i32 = buf_free(hex);
+        return rr;
+    }
+
+    let sc: i32 = p.steps_checked;
+    let lf: i32 = p.last_step_fact;
+    let pf: i32 = p.prop_fact;
+    if sc > 0 && lf >= 0 && fact_eq(&mut p, lf, pf) == 1 {
+        let d_65: i32 = free_prover(&mut p);
+        let rr: i32 = report("proved", "all steps replayed, certificate SHA-256 binding verified, and final step equals the proposition", sc, 0, hex, 1);
+        let d_hx16: i32 = buf_free(hex);
+        return rr;
+    }
+    // Certificate is valid and every step replayed, but final step != proposition.
+    // Run bounded deterministic counterexample search under checked i64.
+    let cx_vars: Buf = buf_new(64);
+    let cx_vals: Buf = buf_new(128);
+    let cx_rc: i32 = find_counterexample(&mut p, cx_vars, cx_vals);
+    if cx_rc == 1 {
+        let d_r1: i32 = println("status: disproved");
+        let d_r2: i32 = println("reason: goal not derived by the certificate; checked counterexample satisfies every assumption and falsifies the proposition");
+        let d_r3: i32 = print_counterexample(&mut p, cx_vars, cx_vals);
+        let d_r4: i32 = print_str("steps-checked: ");
+        let d_r5: i32 = print_i32(sc);
+        let d_r6: i32 = putchar(10);
+        let d_r7: i32 = print_str("certificate-sha256: verified ");
+        let d_r8: i32 = print_hex_buf(hex);
+        let d_r9: i32 = putchar(10);
+        let d_fc1: i32 = buf_free(cx_vars);
+        let d_fc2: i32 = buf_free(cx_vals);
+        let d_66a: i32 = free_prover(&mut p);
+        let d_hx17a: i32 = buf_free(hex);
+        return 3;
+    }
+    let d_fc3: i32 = buf_free(cx_vars);
+    let d_fc4: i32 = buf_free(cx_vals);
+    let d_66: i32 = free_prover(&mut p);
+    if cx_rc < 0 {
+        let rr: i32 = report("unknown", "all steps valid, final step does not state the proposition, and counterexample search cannot evaluate literals outside checked i64 range", sc, 4, hex, 1);
+        let d_hx17b: i32 = buf_free(hex);
+        return rr;
+    }
+    let rr: i32 = report("unknown", "all steps valid, final step does not state the proposition, and bounded counterexample search found no witness", sc, 4, hex, 1);
+    let d_hx17: i32 = buf_free(hex);
+    return rr;
+}

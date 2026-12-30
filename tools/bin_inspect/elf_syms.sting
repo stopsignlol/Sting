@@ -1,0 +1,2064 @@
+// Offline ELF64 section header, string table, symbol table, dynamic section,
+// and Shannon entropy analyzer in pure Sting (zero external dependencies).
+// Strictly read-only, offline, defensive binary analysis.
+// Uses f64 + f64_log (M61) for exact Shannon entropy and checked u64/u32
+// arithmetic (M57/M58/M60) to prevent overflow on malformed headers.
+// Pure ASCII source (Sting compiler rejects non-ASCII characters).
+
+extern "C" fn putchar(c: i32) -> i32;
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+fn max_u64() -> u64 { return 18446744073709551615; }
+fn max_i32_u64() -> u64 { return 2147483647; }
+fn max_str_len() -> i32 { return 4096; }
+fn max_sections() -> i32 { return 8192; }
+fn max_syms() -> i32 { return 524288; }
+fn max_dyn_entries() -> i32 { return 4096; }
+fn entropy_heuristic_thresh() -> f64 { return 7.2; }
+
+// Validation status codes
+fn ok_code() -> i32 { return 0; }
+fn err_trunc() -> i32 { return 1; }
+fn err_magic() -> i32 { return 2; }
+fn err_class_data() -> i32 { return 3; }
+fn err_neg_off() -> i32 { return 4; }
+fn err_overflow() -> i32 { return 5; }
+fn err_oob() -> i32 { return 6; }
+fn err_shentsize() -> i32 { return 7; }
+fn err_shstrndx() -> i32 { return 8; }
+fn err_shstr_type() -> i32 { return 9; }
+fn err_cyclic_link() -> i32 { return 10; }
+fn err_unterm_str() -> i32 { return 11; }
+fn err_str_oob() -> i32 { return 12; }
+fn err_sym_entsz() -> i32 { return 13; }
+fn err_sec_bounds() -> i32 { return 14; }
+fn err_ext_hdr() -> i32 { return 15; }
+fn err_dyn_bounds() -> i32 { return 16; }
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & result structs
+// ---------------------------------------------------------------------------
+
+copy struct U32Res {
+    ok: i32,
+    val: u32,
+}
+
+copy struct U64Res {
+    ok: i32,
+    val: u64,
+}
+
+copy struct StrRes {
+    ok: i32,
+    err: i32,
+    off: i32,
+    len: i32,
+}
+
+struct ElfHeader {
+    ok: i32,
+    err: i32,
+    is_be: i32,
+    e_type: i32,
+    e_machine: i32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_phentsize: i32,
+    e_phnum: i32,
+    e_shentsize: i32,
+    e_shnum: i32,
+    e_shstrndx: i32,
+    shoff_i32: i32,
+}
+
+struct SecInfo {
+    ok: i32,
+    err: i32,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+}
+
+struct ReportSummary {
+    rc: i32,
+    err: i32,
+    shnum: i32,
+    high_ent_total: i32,
+    high_ent_exec: i32,
+    high_ent_data: i32,
+    high_ent_other: i32,
+    strtab_issues: i32,
+    dyn_entries: i32,
+    dt_needed_count: i32,
+    dt_soname_count: i32,
+    dt_rpath_count: i32,
+    dt_runpath_count: i32,
+    dt_flags1_present: i32,
+    dynsym_total: i32,
+    dynsym_local: i32,
+    dynsym_global: i32,
+    dynsym_weak: i32,
+    dynsym_undef: i32,
+    dynsym_exported: i32,
+    symtab_total: i32,
+    symtab_local: i32,
+    symtab_global: i32,
+    symtab_weak: i32,
+    symtab_undef: i32,
+    symtab_exported: i32,
+}
+
+fn empty_summary() -> ReportSummary {
+    return ReportSummary {
+        rc: 0, err: 0, shnum: 0,
+        high_ent_total: 0, high_ent_exec: 0, high_ent_data: 0, high_ent_other: 0,
+        strtab_issues: 0,
+        dyn_entries: 0, dt_needed_count: 0, dt_soname_count: 0,
+        dt_rpath_count: 0, dt_runpath_count: 0, dt_flags1_present: 0,
+        dynsym_total: 0, dynsym_local: 0, dynsym_global: 0,
+        dynsym_weak: 0, dynsym_undef: 0, dynsym_exported: 0,
+        symtab_total: 0, symtab_local: 0, symtab_global: 0,
+        symtab_weak: 0, symtab_undef: 0, symtab_exported: 0,
+    };
+}
+
+fn checked_u64_add(a: u64, b: u64) -> U64Res {
+    let m: u64 = max_u64();
+    if a > m - b {
+        return U64Res { ok: 0, val: 0 };
+    }
+    return U64Res { ok: 1, val: a + b };
+}
+
+fn checked_u64_mul(a: u64, b: u64) -> U64Res {
+    if a == 0 || b == 0 {
+        return U64Res { ok: 1, val: 0 };
+    }
+    let m: u64 = max_u64();
+    if a > m / b {
+        return U64Res { ok: 0, val: 0 };
+    }
+    return U64Res { ok: 1, val: a * b };
+}
+
+// Explicitly validates signed 64-bit offsets/sizes (rejects negative offsets and overflow).
+fn validate_signed_range(off: i64, size: i64, file_len: i64) -> i32 {
+    if off < 0 || size < 0 || file_len < 0 {
+        return err_neg_off();
+    }
+    let off_u: u64 = off as u64;
+    let sz_u: u64 = size as u64;
+    let flen_u: u64 = file_len as u64;
+    let end_r: U64Res = checked_u64_add(off_u, sz_u);
+    if end_r.ok == 0 {
+        return err_overflow();
+    }
+    if end_r.val > flen_u {
+        return err_oob();
+    }
+    return ok_code();
+}
+
+// Validates unsigned 64-bit offset + size against Buf file_len (rejects high-bit "negative"
+// offsets, arithmetic overflow, and out-of-bounds ranges).
+fn validate_u64_range(off: u64, size: u64, file_len: i32) -> i32 {
+    if file_len < 0 {
+        return err_neg_off();
+    }
+    // Treat offsets with bit 63 set as negative signed offsets.
+    if (off & 9223372036854775808) != 0 {
+        return err_neg_off();
+    }
+    let end_r: U64Res = checked_u64_add(off, size);
+    if end_r.ok == 0 {
+        return err_overflow();
+    }
+    let flen_u: u64 = file_len as u64;
+    if end_r.val > flen_u {
+        return err_oob();
+    }
+    return ok_code();
+}
+
+// Validates shoff + shnum * shentsize with full u64 overflow checks.
+fn validate_shdr_table(shoff: u64, shnum: u64, shentsize: u64, file_len: u64) -> i32 {
+    if (shoff & 9223372036854775808) != 0 {
+        return err_neg_off();
+    }
+    if shnum == 0 {
+        return ok_code();
+    }
+    if shentsize < 64 {
+        return err_shentsize();
+    }
+    let bytes_r: U64Res = checked_u64_mul(shnum, shentsize);
+    if bytes_r.ok == 0 {
+        return err_overflow();
+    }
+    let end_r: U64Res = checked_u64_add(shoff, bytes_r.val);
+    if end_r.ok == 0 || (end_r.val & 9223372036854775808) != 0 {
+        return err_overflow();
+    }
+    if end_r.val > file_len {
+        return err_oob();
+    }
+    return ok_code();
+}
+
+// ---------------------------------------------------------------------------
+// Printing helpers
+// ---------------------------------------------------------------------------
+
+fn nl() -> i32 {
+    putchar(10);
+    return 0;
+}
+
+fn put_hex_nibble(n: i32) -> i32 {
+    let v: i32 = n & 15;
+    if v < 10 { putchar(48 + v); }
+    else { putchar(97 + (v - 10)); }
+    return 0;
+}
+
+fn put_hex_byte(b: i32) -> i32 {
+    let v: i32 = b & 255;
+    put_hex_nibble(v >> 4);
+    put_hex_nibble(v & 15);
+    return 0;
+}
+
+fn put_hex_u32_compact(v: u32) -> i32 {
+    print_str("0x");
+    if v == 0 {
+        putchar(48);
+        return 0;
+    }
+    let mut started: i32 = 0;
+    let mut sh: i32 = 28;
+    while sh >= 0 {
+        let nib: i32 = ((v >> (sh as u32)) & 15) as i32;
+        if nib != 0 || started != 0 {
+            started = 1;
+            put_hex_nibble(nib);
+        }
+        sh = sh - 4;
+    }
+    return 0;
+}
+
+fn put_hex_u64_compact(v: u64) -> i32 {
+    print_str("0x");
+    if v == 0 {
+        putchar(48);
+        return 0;
+    }
+    let mut started: i32 = 0;
+    let mut sh: i32 = 60;
+    while sh >= 0 {
+        let nib: i32 = ((v >> (sh as u64)) & 15) as i32;
+        if nib != 0 || started != 0 {
+            started = 1;
+            put_hex_nibble(nib);
+        }
+        sh = sh - 4;
+    }
+    return 0;
+}
+
+fn put_hex_u64_fixed16(v: u64) -> i32 {
+    print_str("0x");
+    let mut sh: i32 = 60;
+    while sh >= 0 {
+        let nib: i32 = ((v >> (sh as u64)) & 15) as i32;
+        put_hex_nibble(nib);
+        sh = sh - 4;
+    }
+    return 0;
+}
+
+fn print_i32_pad(v: i32, width: i32) -> i32 {
+    let mut digits: i32 = 1;
+    let mut t: i32 = v;
+    if t < 0 {
+        digits = digits + 1;
+        if t > -2147483647 { t = 0 - t; }
+    }
+    while t >= 10 {
+        digits = digits + 1;
+        t = t / 10;
+    }
+    let mut p: i32 = digits;
+    while p < width {
+        putchar(32);
+        p = p + 1;
+    }
+    print_i32(v);
+    return 0;
+}
+
+fn print_f64_3dp(x: f64) -> i32 {
+    let mut v: f64 = x;
+    if v < 0.0 { v = 0.0; }
+    let scaled: i32 = f64_floor(v * 1000.0 + 0.5) as i32;
+    let whole: i32 = scaled / 1000;
+    let frac: i32 = scaled % 1000;
+    print_i32(whole);
+    putchar(46);
+    if frac < 100 { putchar(48); }
+    if frac < 10 { putchar(48); }
+    print_i32(frac);
+    return 0;
+}
+
+fn print_err_name(e: i32) -> i32 {
+    if e == 0 { return print_str("ok"); }
+    if e == 1 { return print_str("truncated ELF64 header"); }
+    if e == 2 { return print_str("invalid ELF magic"); }
+    if e == 3 { return print_str("unsupported ELF class or data encoding"); }
+    if e == 4 { return print_str("negative offset"); }
+    if e == 5 { return print_str("integer overflow in header bounds"); }
+    if e == 6 { return print_str("table offset/size out of bounds"); }
+    if e == 7 { return print_str("invalid e_shentsize (< 64)"); }
+    if e == 8 { return print_str("invalid e_shstrndx"); }
+    if e == 9 { return print_str("shstrndx section is not SHT_STRTAB"); }
+    if e == 10 { return print_str("cyclic sh_link chain"); }
+    if e == 11 { return print_str("unterminated string table entry"); }
+    if e == 12 { return print_str("string table offset out of bounds"); }
+    if e == 13 { return print_str("invalid symbol table sh_entsize (< 24)"); }
+    if e == 14 { return print_str("section offset/size out of bounds or overflow"); }
+    if e == 15 { return print_str("invalid extended section header numbering"); }
+    if e == 16 { return print_str("invalid dynamic section bounds"); }
+    return print_str("unknown error");
+}
+
+// ---------------------------------------------------------------------------
+// Checked endian-aware readers over Buf
+// ---------------------------------------------------------------------------
+
+fn read_u8(buf: Buf, off: i32) -> i32 {
+    let n: i32 = buf_len(buf);
+    if off < 0 || off >= n { return -1; }
+    return buf_get(buf, off) & 255;
+}
+
+fn read_u16_e(buf: Buf, off: i32, is_be: i32) -> i32 {
+    let n: i32 = buf_len(buf);
+    if off < 0 || off > n || n - off < 2 { return -1; }
+    let b0: i32 = buf_get(buf, off) & 255;
+    let b1: i32 = buf_get(buf, off + 1) & 255;
+    if is_be != 0 { return (b0 << 8) | b1; }
+    return b0 | (b1 << 8);
+}
+
+fn read_u32_e(buf: Buf, off: i32, is_be: i32) -> U32Res {
+    let n: i32 = buf_len(buf);
+    if off < 0 || off > n || n - off < 4 { return U32Res { ok: 0, val: 0 }; }
+    let b0: u32 = (buf_get(buf, off) & 255) as u32;
+    let b1: u32 = (buf_get(buf, off + 1) & 255) as u32;
+    let b2: u32 = (buf_get(buf, off + 2) & 255) as u32;
+    let b3: u32 = (buf_get(buf, off + 3) & 255) as u32;
+    if is_be != 0 {
+        return U32Res { ok: 1, val: (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 };
+    }
+    return U32Res { ok: 1, val: b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) };
+}
+
+fn read_u64_e(buf: Buf, off: i32, is_be: i32) -> U64Res {
+    let n: i32 = buf_len(buf);
+    if off < 0 || off > n || n - off < 8 { return U64Res { ok: 0, val: 0 }; }
+    let mut r: u64 = 0;
+    let mut i: i32 = 0;
+    while i < 8 {
+        let mut idx: i32 = off + i;
+        if is_be != 0 { idx = off + (7 - i); }
+        let b: u64 = (buf_get(buf, idx) & 255) as u64;
+        r = r | (b << ((i * 8) as u64));
+        i = i + 1;
+    }
+    return U64Res { ok: 1, val: r };
+}
+
+// ---------------------------------------------------------------------------
+// Bounded string table lookup & validation
+// ---------------------------------------------------------------------------
+
+fn lookup_strtab(buf: Buf, st_off: i32, st_sz: i32, idx_u32: u32) -> StrRes {
+    let n: i32 = buf_len(buf);
+    if st_off < 0 || st_sz < 0 || st_off > n || st_sz > n - st_off {
+        return StrRes { ok: 0, err: err_oob(), off: 0, len: 0 };
+    }
+    let idx_u64: u64 = idx_u32 as u64;
+    if idx_u64 >= (st_sz as u64) {
+        return StrRes { ok: 0, err: err_str_oob(), off: 0, len: 0 };
+    }
+    let idx: i32 = idx_u32 as i32;
+    let start: i32 = st_off + idx;
+    let end: i32 = st_off + st_sz;
+    let mut len: i32 = 0;
+    let cap: i32 = max_str_len();
+    while start + len < end {
+        let ch: i32 = buf_get(buf, start + len);
+        if ch == 0 {
+            return StrRes { ok: 1, err: ok_code(), off: start, len: len };
+        }
+        if len >= cap {
+            return StrRes { ok: 0, err: err_unterm_str(), off: start, len: len };
+        }
+        len = len + 1;
+    }
+    // Reached end of string table without encountering NUL terminator.
+    return StrRes { ok: 0, err: err_unterm_str(), off: start, len: len };
+}
+
+fn print_str_slice(buf: Buf, sr: StrRes, max_chars: i32) -> i32 {
+    if sr.ok == 0 {
+        print_str("<err:");
+        print_err_name(sr.err);
+        print_str(">");
+        return 0;
+    }
+    if sr.len == 0 {
+        return 0;
+    }
+    let mut lim: i32 = sr.len;
+    if max_chars > 0 && lim > max_chars { lim = max_chars; }
+    let mut i: i32 = 0;
+    while i < lim {
+        let ch: i32 = buf_get(buf, sr.off + i) & 255;
+        if ch >= 32 && ch <= 126 { putchar(ch); }
+        else { putchar(46); }
+        i = i + 1;
+    }
+    if max_chars > 0 && sr.len > max_chars { print_str("..."); }
+    return sr.len;
+}
+
+fn str_slice_eq(buf: Buf, sr: StrRes, target: str) -> i32 {
+    if sr.ok == 0 { return 0; }
+    let tlen: i32 = str_len(target);
+    if sr.len != tlen { return 0; }
+    let mut i: i32 = 0;
+    while i < tlen {
+        if (buf_get(buf, sr.off + i) & 255) != str_byte(target, i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+struct StrtabAudit {
+    ok: i32,
+    nul_term: i32,
+    starts_nul: i32,
+    entries: i32,
+    unterm_tail: i32,
+}
+
+fn audit_strtab_section(buf: Buf, st_off: i32, st_sz: i32) -> StrtabAudit {
+    let n: i32 = buf_len(buf);
+    if st_off < 0 || st_sz <= 0 || st_off > n || st_sz > n - st_off {
+        return StrtabAudit { ok: 0, nul_term: 0, starts_nul: 0, entries: 0, unterm_tail: 0 };
+    }
+    let starts_nul: i32 = ((buf_get(buf, st_off) & 255) == 0) as i32;
+    let last_b: i32 = buf_get(buf, st_off + st_sz - 1) & 255;
+    let nul_term: i32 = (last_b == 0) as i32;
+    let mut entries: i32 = 0;
+    let mut i: i32 = 0;
+    while i < st_sz {
+        if (buf_get(buf, st_off + i) & 255) == 0 {
+            entries = entries + 1;
+        }
+        i = i + 1;
+    }
+    let unterm_tail: i32 = (nul_term == 0) as i32;
+    return StrtabAudit {
+        ok: (nul_term != 0) as i32,
+        nul_term: nul_term,
+        starts_nul: starts_nul,
+        entries: entries,
+        unterm_tail: unterm_tail,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 header & section header reading / validation
+// ---------------------------------------------------------------------------
+
+fn read_sec_hdr(buf: Buf, shoff: i32, shentsize: i32, idx: i32, is_be: i32) -> SecInfo {
+    let empty: SecInfo = SecInfo {
+        ok: 0, err: err_oob(),
+        sh_name: 0, sh_type: 0, sh_flags: 0, sh_addr: 0,
+        sh_offset: 0, sh_size: 0, sh_link: 0, sh_info: 0,
+        sh_addralign: 0, sh_entsize: 0,
+    };
+    let n: i32 = buf_len(buf);
+    if shoff < 0 || shentsize < 64 || idx < 0 {
+        return empty;
+    }
+    let off_r: U64Res = checked_u64_mul(idx as u64, shentsize as u64);
+    if off_r.ok == 0 { return empty; }
+    let pos_r: U64Res = checked_u64_add(shoff as u64, off_r.val);
+    if pos_r.ok == 0 || pos_r.val > max_i32_u64() { return empty; }
+    let pos: i32 = pos_r.val as i32;
+    if pos < 0 || pos > n || n - pos < 64 { return empty; }
+
+    let nm: U32Res = read_u32_e(buf, pos, is_be);
+    let ty: U32Res = read_u32_e(buf, pos + 4, is_be);
+    let fl: U64Res = read_u64_e(buf, pos + 8, is_be);
+    let ad: U64Res = read_u64_e(buf, pos + 16, is_be);
+    let of: U64Res = read_u64_e(buf, pos + 24, is_be);
+    let sz: U64Res = read_u64_e(buf, pos + 32, is_be);
+    let lk: U32Res = read_u32_e(buf, pos + 40, is_be);
+    let inf: U32Res = read_u32_e(buf, pos + 44, is_be);
+    let al: U64Res = read_u64_e(buf, pos + 48, is_be);
+    let es: U64Res = read_u64_e(buf, pos + 56, is_be);
+    if nm.ok == 0 || ty.ok == 0 || fl.ok == 0 || ad.ok == 0 || of.ok == 0 ||
+       sz.ok == 0 || lk.ok == 0 || inf.ok == 0 || al.ok == 0 || es.ok == 0 {
+        return empty;
+    }
+    return SecInfo {
+        ok: 1, err: ok_code(),
+        sh_name: nm.val, sh_type: ty.val, sh_flags: fl.val, sh_addr: ad.val,
+        sh_offset: of.val, sh_size: sz.val, sh_link: lk.val, sh_info: inf.val,
+        sh_addralign: al.val, sh_entsize: es.val,
+    };
+}
+
+fn parse_elf64_header(buf: Buf) -> ElfHeader {
+    let mut h: ElfHeader = ElfHeader {
+        ok: 0, err: err_trunc(), is_be: 0,
+        e_type: 0, e_machine: 0, e_entry: 0,
+        e_phoff: 0, e_shoff: 0, e_phentsize: 0, e_phnum: 0,
+        e_shentsize: 0, e_shnum: 0, e_shstrndx: 0, shoff_i32: -1,
+    };
+    let n: i32 = buf_len(buf);
+    if n < 4 {
+        h.err = err_trunc();
+        return h;
+    }
+    if buf_get(buf, 0) != 127 || buf_get(buf, 1) != 69 || buf_get(buf, 2) != 76 || buf_get(buf, 3) != 70 {
+        h.err = err_magic();
+        return h;
+    }
+    if n < 64 {
+        h.err = err_trunc();
+        return h;
+    }
+    let e_class: i32 = read_u8(buf, 4);
+    let e_data: i32 = read_u8(buf, 5);
+    if e_class != 2 || (e_data != 1 && e_data != 2) {
+        h.err = err_class_data();
+        return h;
+    }
+    let is_be: i32 = (e_data == 2) as i32;
+
+    let e_type: i32 = read_u16_e(buf, 16, is_be);
+    let e_machine: i32 = read_u16_e(buf, 18, is_be);
+    let e_entry_r: U64Res = read_u64_e(buf, 24, is_be);
+    let e_phoff_r: U64Res = read_u64_e(buf, 32, is_be);
+    let e_shoff_r: U64Res = read_u64_e(buf, 40, is_be);
+    let e_phentsize: i32 = read_u16_e(buf, 54, is_be);
+    let e_phnum: i32 = read_u16_e(buf, 56, is_be);
+    let e_shentsize: i32 = read_u16_e(buf, 58, is_be);
+    let e_shnum_raw: i32 = read_u16_e(buf, 60, is_be);
+    let e_shstrndx_raw: i32 = read_u16_e(buf, 62, is_be);
+
+    if e_entry_r.ok == 0 || e_phoff_r.ok == 0 || e_shoff_r.ok == 0 ||
+       e_type < 0 || e_machine < 0 || e_shentsize < 0 || e_shnum_raw < 0 || e_shstrndx_raw < 0 {
+        h.err = err_trunc();
+        return h;
+    }
+
+    h.is_be = is_be;
+    h.e_type = e_type;
+    h.e_machine = e_machine;
+    h.e_entry = e_entry_r.val;
+    h.e_phoff = e_phoff_r.val;
+    h.e_shoff = e_shoff_r.val;
+    h.e_phentsize = e_phentsize;
+    h.e_phnum = e_phnum;
+    h.e_shentsize = e_shentsize;
+
+    let shoff: u64 = e_shoff_r.val;
+    let flen_u: u64 = n as u64;
+    if (shoff & 9223372036854775808) != 0 {
+        h.err = err_neg_off();
+        return h;
+    }
+
+    // No section header table at all.
+    if shoff == 0 && e_shnum_raw == 0 {
+        if e_shstrndx_raw != 0 {
+            h.err = err_shstrndx();
+            return h;
+        }
+        h.e_shnum = 0;
+        h.e_shstrndx = 0;
+        h.shoff_i32 = 0;
+        h.ok = 1;
+        h.err = ok_code();
+        return h;
+    }
+
+    if shoff == 0 && e_shnum_raw != 0 {
+        h.err = err_oob();
+        return h;
+    }
+
+    // Need at least shdr[0] when extended numbering is used, or all headers otherwise.
+    let v0: i32 = validate_shdr_table(shoff, 1, e_shentsize as u64, flen_u);
+    if v0 != ok_code() {
+        h.err = v0;
+        return h;
+    }
+    let shoff_i32: i32 = shoff as i32;
+
+    let mut shnum: i32 = e_shnum_raw;
+    if shnum == 0 {
+        let s0: SecInfo = read_sec_hdr(buf, shoff_i32, e_shentsize, 0, is_be);
+        if s0.ok == 0 {
+            h.err = err_ext_hdr();
+            return h;
+        }
+        if s0.sh_size == 0 || s0.sh_size > (max_sections() as u64) {
+            h.err = err_ext_hdr();
+            return h;
+        }
+        shnum = s0.sh_size as i32;
+    } else if shnum > max_sections() {
+        h.err = err_overflow();
+        return h;
+    }
+
+    let vtbl: i32 = validate_shdr_table(shoff, shnum as u64, e_shentsize as u64, flen_u);
+    if vtbl != ok_code() {
+        h.err = vtbl;
+        return h;
+    }
+
+    let mut shstrndx: i32 = e_shstrndx_raw;
+    if shstrndx == 65535 {
+        let s0: SecInfo = read_sec_hdr(buf, shoff_i32, e_shentsize, 0, is_be);
+        if s0.ok == 0 || (s0.sh_link as u64) >= (shnum as u64) {
+            h.err = err_shstrndx();
+            return h;
+        }
+        shstrndx = s0.sh_link as i32;
+    }
+
+    if shstrndx != 0 && (shstrndx < 0 || shstrndx >= shnum) {
+        h.err = err_shstrndx();
+        return h;
+    }
+
+    if shstrndx != 0 {
+        let shstr_sec: SecInfo = read_sec_hdr(buf, shoff_i32, e_shentsize, shstrndx, is_be);
+        if shstr_sec.ok == 0 {
+            h.err = err_shstrndx();
+            return h;
+        }
+        if shstr_sec.sh_type != 3 {
+            h.err = err_shstr_type();
+            return h;
+        }
+        let sv: i32 = validate_u64_range(shstr_sec.sh_offset, shstr_sec.sh_size, n);
+        if sv != ok_code() {
+            h.err = sv;
+            return h;
+        }
+    }
+
+    h.e_shnum = shnum;
+    h.e_shstrndx = shstrndx;
+    h.shoff_i32 = shoff_i32;
+    h.ok = 1;
+    h.err = ok_code();
+    return h;
+}
+
+// 3-color cycle detection across sh_link references (catches self-loops and A->B->A cycles).
+fn detect_sh_link_cycle(buf: Buf, h: &ElfHeader) -> i32 {
+    if h.e_shnum <= 0 { return ok_code(); }
+    let color: Buf = buf_new(h.e_shnum);
+    let mut i: i32 = 0;
+    while i < h.e_shnum {
+        buf_push(color, 0);
+        i = i + 1;
+    }
+
+    let mut found_cycle: i32 = 0;
+    i = 0;
+    while i < h.e_shnum && found_cycle == 0 {
+        if buf_get(color, i) == 0 {
+            let mut cur: i32 = i;
+            let mut steps: i32 = 0;
+            while cur > 0 && cur < h.e_shnum && steps <= h.e_shnum {
+                let c: i32 = buf_get(color, cur);
+                if c == 1 {
+                    found_cycle = 1;
+                    break;
+                }
+                if c == 2 {
+                    break;
+                }
+                buf_set(color, cur, 1);
+                let sec: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, cur, h.is_be);
+                if sec.ok == 0 { break; }
+                let lk_u: u32 = sec.sh_link;
+                if lk_u == 0 || (lk_u as u64) >= (h.e_shnum as u64) {
+                    break;
+                }
+                cur = lk_u as i32;
+                steps = steps + 1;
+            }
+            // Mark active chain as finished (2)
+            let mut cur2: i32 = i;
+            let mut s2: i32 = 0;
+            while cur2 > 0 && cur2 < h.e_shnum && s2 <= h.e_shnum {
+                if buf_get(color, cur2) != 1 { break; }
+                buf_set(color, cur2, 2);
+                let sec2: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, cur2, h.is_be);
+                if sec2.ok == 0 { break; }
+                let lk2: u32 = sec2.sh_link;
+                if lk2 == 0 || (lk2 as u64) >= (h.e_shnum as u64) { break; }
+                cur2 = lk2 as i32;
+                s2 = s2 + 1;
+            }
+        }
+        i = i + 1;
+    }
+    buf_free(color);
+    if found_cycle != 0 { return err_cyclic_link(); }
+    return ok_code();
+}
+
+// ---------------------------------------------------------------------------
+// Shannon entropy calculator using f64 + f64_log (M61)
+// ---------------------------------------------------------------------------
+
+fn calc_shannon_entropy(buf: Buf, off: i32, len: i32) -> f64 {
+    let n: i32 = buf_len(buf);
+    if off < 0 || len <= 0 || off > n || len > n - off {
+        return 0.0;
+    }
+    let mut hist: [i32; 256] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ];
+    let mut i: i32 = 0;
+    while i < len {
+        let b: i32 = buf_get(buf, off + i) & 255;
+        hist[b] = hist[b] + 1;
+        i = i + 1;
+    }
+    let ln2: f64 = f64_log(2.0);
+    let total_f: f64 = len as f64;
+    let mut h: f64 = 0.0;
+    let mut k: i32 = 0;
+    while k < 256 {
+        let c: i32 = hist[k];
+        if c > 0 {
+            let p: f64 = (c as f64) / total_f;
+            h = h - p * (f64_log(p) / ln2);
+        }
+        k = k + 1;
+    }
+    if h < 0.0 { return 0.0; }
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// Name formatters matching readelf
+// ---------------------------------------------------------------------------
+
+fn print_machine_name(m: i32) -> i32 {
+    if m == 62 { return print_str("x86-64/AMD64"); }
+    if m == 3 { return print_str("x86/i386"); }
+    if m == 183 { return print_str("AArch64"); }
+    if m == 40 { return print_str("ARM"); }
+    if m == 243 { return print_str("RISC-V"); }
+    print_str("machine=");
+    return print_i32(m);
+}
+
+fn print_e_type(t: i32) -> i32 {
+    if t == 0 { return print_str("ET_NONE"); }
+    if t == 1 { return print_str("ET_REL"); }
+    if t == 2 { return print_str("ET_EXEC"); }
+    if t == 3 { return print_str("ET_DYN"); }
+    if t == 4 { return print_str("ET_CORE"); }
+    return print_i32(t);
+}
+
+fn print_sh_type(t: u32) -> i32 {
+    if t == 0 { return print_str("NULL"); }
+    if t == 1 { return print_str("PROGBITS"); }
+    if t == 2 { return print_str("SYMTAB"); }
+    if t == 3 { return print_str("STRTAB"); }
+    if t == 4 { return print_str("RELA"); }
+    if t == 5 { return print_str("HASH"); }
+    if t == 6 { return print_str("DYNAMIC"); }
+    if t == 7 { return print_str("NOTE"); }
+    if t == 8 { return print_str("NOBITS"); }
+    if t == 9 { return print_str("REL"); }
+    if t == 10 { return print_str("SHLIB"); }
+    if t == 11 { return print_str("DYNSYM"); }
+    if t == 14 { return print_str("INIT_ARRAY"); }
+    if t == 15 { return print_str("FINI_ARRAY"); }
+    if t == 16 { return print_str("PREINIT_ARRAY"); }
+    if t == 17 { return print_str("GROUP"); }
+    if t == 18 { return print_str("SYMTAB_SHNDX"); }
+    if t == 1879048182 { return print_str("GNU_HASH"); }
+    if t == 1879048189 { return print_str("GNU_VERDEF"); }
+    if t == 1879048190 { return print_str("GNU_VERNEED"); }
+    if t == 1879048191 { return print_str("GNU_VERSYM"); }
+    return put_hex_u32_compact(t);
+}
+
+fn print_sh_flags(f: u64) -> i32 {
+    let mut any: i32 = 0;
+    if (f & 1) != 0 { putchar(87); any = 1; }          // W: SHF_WRITE
+    if (f & 2) != 0 { putchar(65); any = 1; }          // A: SHF_ALLOC
+    if (f & 4) != 0 { putchar(88); any = 1; }          // X: SHF_EXECINSTR
+    if (f & 16) != 0 { putchar(77); any = 1; }         // M: SHF_MERGE
+    if (f & 32) != 0 { putchar(83); any = 1; }         // S: SHF_STRINGS
+    if (f & 64) != 0 { putchar(73); any = 1; }         // I: SHF_INFO_LINK
+    if (f & 128) != 0 { putchar(76); any = 1; }        // L: SHF_LINK_ORDER
+    if (f & 256) != 0 { putchar(79); any = 1; }        // O: SHF_OS_NONCONFORMING
+    if (f & 512) != 0 { putchar(71); any = 1; }        // G: SHF_GROUP
+    if (f & 1024) != 0 { putchar(84); any = 1; }       // T: SHF_TLS
+    if (f & 2048) != 0 { putchar(67); any = 1; }       // C: SHF_COMPRESSED
+    if (f & 2147483648) != 0 { putchar(69); any = 1; } // E: SHF_EXCLUDE
+    if any == 0 { putchar(45); }
+    return 0;
+}
+
+fn print_df1_flags(v: u64) -> i32 {
+    let mut first: i32 = 1;
+    let flags: [u64; 27] = [
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
+        16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152,
+        4194304, 8388608, 16777216, 33554432, 134217728
+    ];
+    let mut i: i32 = 0;
+    while i < 27 {
+        if (v & flags[i]) != 0 {
+            if first == 0 { putchar(32); }
+            first = 0;
+            if i == 0 { print_str("NOW"); }
+            else if i == 1 { print_str("GLOBAL"); }
+            else if i == 2 { print_str("GROUP"); }
+            else if i == 3 { print_str("NODELETE"); }
+            else if i == 4 { print_str("LOADFLTR"); }
+            else if i == 5 { print_str("INITFIRST"); }
+            else if i == 6 { print_str("NOOPEN"); }
+            else if i == 7 { print_str("ORIGIN"); }
+            else if i == 8 { print_str("DIRECT"); }
+            else if i == 9 { print_str("TRANS"); }
+            else if i == 10 { print_str("INTERPOSE"); }
+            else if i == 11 { print_str("NODEFLIB"); }
+            else if i == 12 { print_str("NODUMP"); }
+            else if i == 13 { print_str("CONFALT"); }
+            else if i == 14 { print_str("ENDFILTEE"); }
+            else if i == 15 { print_str("DISPRELDNE"); }
+            else if i == 16 { print_str("DISPRELPND"); }
+            else if i == 17 { print_str("NODIRECT"); }
+            else if i == 18 { print_str("IGNMULDEF"); }
+            else if i == 19 { print_str("NOKSYMS"); }
+            else if i == 20 { print_str("NOHDR"); }
+            else if i == 21 { print_str("EDITED"); }
+            else if i == 22 { print_str("NORELRO"); }
+            else if i == 23 { print_str("SYMINTPOSE"); }
+            else if i == 24 { print_str("GLOBAUDIT"); }
+            else if i == 25 { print_str("SINGLETON"); }
+            else if i == 26 { print_str("PIE"); }
+        }
+        i = i + 1;
+    }
+    if first != 0 { print_str("NONE"); }
+    return 0;
+}
+
+fn print_sym_type(st: i32) -> i32 {
+    if st == 0 { return print_str("NOTYPE"); }
+    if st == 1 { return print_str("OBJECT"); }
+    if st == 2 { return print_str("FUNC"); }
+    if st == 3 { return print_str("SECTION"); }
+    if st == 4 { return print_str("FILE"); }
+    if st == 5 { return print_str("COMMON"); }
+    if st == 6 { return print_str("TLS"); }
+    if st == 10 { return print_str("IFUNC"); }
+    return print_i32(st);
+}
+
+fn print_sym_bind(sb: i32) -> i32 {
+    if sb == 0 { return print_str("LOCAL"); }
+    if sb == 1 { return print_str("GLOBAL"); }
+    if sb == 2 { return print_str("WEAK"); }
+    if sb == 10 { return print_str("UNIQUE"); }
+    return print_i32(sb);
+}
+
+fn print_sym_vis(sv: i32) -> i32 {
+    if sv == 0 { return print_str("DEFAULT"); }
+    if sv == 1 { return print_str("INTERNAL"); }
+    if sv == 2 { return print_str("HIDDEN"); }
+    if sv == 3 { return print_str("PROTECTED"); }
+    return print_i32(sv);
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic section parser (DT_NEEDED, DT_SONAME, DT_RPATH, DT_RUNPATH, DT_FLAGS_1)
+// ---------------------------------------------------------------------------
+
+fn parse_dynamic_section(
+    buf: Buf,
+    is_be: i32,
+    dyn_off: i32,
+    dyn_sz: i32,
+    str_off: i32,
+    str_sz: i32,
+    link_idx: i32,
+    sum: &mut ReportSummary,
+    verbose: i32
+) -> i32 {
+    let n: i32 = buf_len(buf);
+    if validate_u64_range(dyn_off as u64, dyn_sz as u64, n) != ok_code() {
+        return err_dyn_bounds();
+    }
+    if dyn_sz < 16 {
+        return err_dyn_bounds();
+    }
+    let has_str: i32 = (str_off >= 0 && str_sz > 0 && validate_u64_range(str_off as u64, str_sz as u64, n) == ok_code()) as i32;
+    let dcount: i32 = dyn_sz / 16;
+    if verbose != 0 {
+        nl();
+        print_str("dynamic section (linked strtab=[");
+        print_i32(link_idx);
+        print_str("]):");
+        nl();
+    }
+
+    let mut entries: i32 = 0;
+    let mut bad_str: i32 = 0;
+    let mut i: i32 = 0;
+    while i < dcount && i < max_dyn_entries() {
+        let dp: i32 = dyn_off + i * 16;
+        let tag_r: U64Res = read_u64_e(buf, dp, is_be);
+        let val_r: U64Res = read_u64_e(buf, dp + 8, is_be);
+        if tag_r.ok == 0 || val_r.ok == 0 {
+            return err_dyn_bounds();
+        }
+        let tag: u64 = tag_r.val;
+        let val: u64 = val_r.val;
+        entries = entries + 1;
+
+        if tag == 0 { break; } // DT_NULL
+
+        // String-valued tags: DT_NEEDED(1), DT_SONAME(14), DT_RPATH(15), DT_RUNPATH(29)
+        if tag == 1 || tag == 14 || tag == 15 || tag == 29 {
+            if tag == 1 { sum.dt_needed_count = sum.dt_needed_count + 1; }
+            if tag == 14 { sum.dt_soname_count = sum.dt_soname_count + 1; }
+            if tag == 15 { sum.dt_rpath_count = sum.dt_rpath_count + 1; }
+            if tag == 29 { sum.dt_runpath_count = sum.dt_runpath_count + 1; }
+
+            if has_str == 0 || val > max_i32_u64() {
+                bad_str = err_str_oob();
+                sum.strtab_issues = sum.strtab_issues + 1;
+            } else {
+                let sr: StrRes = lookup_strtab(buf, str_off, str_sz, val as u32);
+                if sr.ok == 0 {
+                    bad_str = sr.err;
+                    sum.strtab_issues = sum.strtab_issues + 1;
+                }
+                if verbose != 0 {
+                    print_str("  ");
+                    if tag == 1 { print_str("DT_NEEDED:   "); }
+                    else if tag == 14 { print_str("DT_SONAME:   "); }
+                    else if tag == 15 { print_str("DT_RPATH:    "); }
+                    else { print_str("DT_RUNPATH:  "); }
+                    print_str_slice(buf, sr, 256);
+                    nl();
+                }
+            }
+        } else if tag == 1879048187 { // DT_FLAGS_1 = 0x6ffffffb
+            sum.dt_flags1_present = 1;
+            if verbose != 0 {
+                print_str("  DT_FLAGS_1:  ");
+                put_hex_u64_compact(val);
+                print_str(" (");
+                print_df1_flags(val);
+                print_str(")");
+                nl();
+            }
+        }
+        i = i + 1;
+    }
+
+    sum.dyn_entries = entries;
+    if verbose != 0 {
+        print_str("  summary: entries=");
+        print_i32(entries);
+        print_str(" needed=");
+        print_i32(sum.dt_needed_count);
+        print_str(" soname=");
+        print_i32(sum.dt_soname_count);
+        print_str(" rpath=");
+        print_i32(sum.dt_rpath_count);
+        print_str(" runpath=");
+        print_i32(sum.dt_runpath_count);
+        print_str(" flags_1=");
+        print_i32(sum.dt_flags1_present);
+        nl();
+    }
+    if bad_str != 0 { return bad_str; }
+    return ok_code();
+}
+
+// ---------------------------------------------------------------------------
+// Symbol table parser (.dynsym / .symtab)
+// ---------------------------------------------------------------------------
+
+fn parse_sym_table(
+    buf: Buf,
+    is_be: i32,
+    is_dynsym: i32,
+    sec_idx: i32,
+    link_idx: i32,
+    sym_off: i32,
+    sym_sz: i32,
+    sym_entsz: i32,
+    str_off: i32,
+    str_sz: i32,
+    max_exports: i32,
+    sum: &mut ReportSummary,
+    verbose: i32
+) -> i32 {
+    let n: i32 = buf_len(buf);
+    if sym_entsz < 24 {
+        return err_sym_entsz();
+    }
+    if validate_u64_range(sym_off as u64, sym_sz as u64, n) != ok_code() {
+        return err_sec_bounds();
+    }
+    let has_str: i32 = (str_off >= 0 && str_sz > 0 && validate_u64_range(str_off as u64, str_sz as u64, n) == ok_code()) as i32;
+    let count: i32 = sym_sz / sym_entsz;
+    if count > max_syms() {
+        return err_overflow();
+    }
+
+    let mut total: i32 = 0;
+    let mut local: i32 = 0;
+    let mut global: i32 = 0;
+    let mut weak: i32 = 0;
+    let mut other_b: i32 = 0;
+    let mut undef: i32 = 0;
+    let mut defined: i32 = 0;
+    let mut exported: i32 = 0;
+    let mut first_str_err: i32 = 0;
+
+    let mut i: i32 = 0;
+    while i < count {
+        let ep: i32 = sym_off + i * sym_entsz;
+        let nm_r: U32Res = read_u32_e(buf, ep, is_be);
+        let info: i32 = read_u8(buf, ep + 4);
+        let other: i32 = read_u8(buf, ep + 5);
+        let shndx: i32 = read_u16_e(buf, ep + 6, is_be);
+        if nm_r.ok == 0 || info < 0 || other < 0 || shndx < 0 {
+            return err_sec_bounds();
+        }
+        let bind: i32 = (info >> 4) & 15;
+        let vis: i32 = other & 3;
+        total = total + 1;
+
+        if bind == 0 { local = local + 1; }
+        else if bind == 1 { global = global + 1; }
+        else if bind == 2 { weak = weak + 1; }
+        else { other_b = other_b + 1; }
+
+        if shndx == 0 { undef = undef + 1; }
+        else { defined = defined + 1; }
+
+        if shndx != 0 && (bind == 1 || bind == 2) && (vis == 0 || vis == 3) {
+            exported = exported + 1;
+        }
+
+        if nm_r.val != 0 {
+            if has_str == 0 {
+                if first_str_err == 0 { first_str_err = err_str_oob(); }
+                sum.strtab_issues = sum.strtab_issues + 1;
+            } else {
+                let sr: StrRes = lookup_strtab(buf, str_off, str_sz, nm_r.val);
+                if sr.ok == 0 {
+                    if first_str_err == 0 { first_str_err = sr.err; }
+                    sum.strtab_issues = sum.strtab_issues + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    if is_dynsym != 0 {
+        sum.dynsym_total = total;
+        sum.dynsym_local = local;
+        sum.dynsym_global = global;
+        sum.dynsym_weak = weak;
+        sum.dynsym_undef = undef;
+        sum.dynsym_exported = exported;
+    } else {
+        sum.symtab_total = total;
+        sum.symtab_local = local;
+        sum.symtab_global = global;
+        sum.symtab_weak = weak;
+        sum.symtab_undef = undef;
+        sum.symtab_exported = exported;
+    }
+
+    if verbose != 0 {
+        nl();
+        print_str("symbol table ");
+        if is_dynsym != 0 { print_str(".dynsym"); } else { print_str(".symtab"); }
+        print_str(" [");
+        print_i32(sec_idx);
+        print_str("] (link=[");
+        print_i32(link_idx);
+        print_str("], entsz=");
+        print_i32(sym_entsz);
+        print_str("):");
+        nl();
+        print_str("  counts: total=");
+        print_i32(total);
+        print_str(" local=");
+        print_i32(local);
+        print_str(" global=");
+        print_i32(global);
+        print_str(" weak=");
+        print_i32(weak);
+        if other_b > 0 {
+            print_str(" other=");
+            print_i32(other_b);
+        }
+        print_str(" defined=");
+        print_i32(defined);
+        print_str(" undef=");
+        print_i32(undef);
+        print_str(" exported=");
+        print_i32(exported);
+        nl();
+
+        if exported > 0 && max_exports != 0 {
+            let mut shown: i32 = 0;
+            print_str("  exported symbols (");
+            print_i32(exported);
+            if max_exports > 0 && exported > max_exports {
+                print_str(", showing first ");
+                print_i32(max_exports);
+            }
+            print_str("):");
+            nl();
+            i = 0;
+            while i < count {
+                if max_exports > 0 && shown >= max_exports { break; }
+                let ep: i32 = sym_off + i * sym_entsz;
+                let nm_r: U32Res = read_u32_e(buf, ep, is_be);
+                let info: i32 = read_u8(buf, ep + 4);
+                let other: i32 = read_u8(buf, ep + 5);
+                let shndx: i32 = read_u16_e(buf, ep + 6, is_be);
+                let val_r: U64Res = read_u64_e(buf, ep + 8, is_be);
+                let sz_r: U64Res = read_u64_e(buf, ep + 16, is_be);
+                let bind: i32 = (info >> 4) & 15;
+                let stype: i32 = info & 15;
+                let vis: i32 = other & 3;
+                if shndx != 0 && (bind == 1 || bind == 2) && (vis == 0 || vis == 3) {
+                    print_str("    [");
+                    print_i32_pad(i, 5);
+                    print_str("] ");
+                    print_sym_type(stype);
+                    putchar(32);
+                    print_sym_bind(bind);
+                    putchar(32);
+                    print_sym_vis(vis);
+                    print_str(" shndx=");
+                    print_i32(shndx);
+                    print_str(" val=");
+                    put_hex_u64_compact(val_r.val);
+                    print_str(" sz=");
+                    print_u64(sz_r.val);
+                    putchar(32);
+                    if nm_r.val == 0 || has_str == 0 {
+                        print_str("<empty>");
+                    } else {
+                        let sr: StrRes = lookup_strtab(buf, str_off, str_sz, nm_r.val);
+                        print_str_slice(buf, sr, 96);
+                    }
+                    nl();
+                    shown = shown + 1;
+                }
+                i = i + 1;
+            }
+        }
+    }
+
+    if first_str_err != 0 { return first_str_err; }
+    return ok_code();
+}
+
+// ---------------------------------------------------------------------------
+// Full ELF64 analyzer
+// ---------------------------------------------------------------------------
+
+fn analyze_elf64(buf: Buf, path: str, max_exports: i32, verbose: i32) -> ReportSummary {
+    let mut sum: ReportSummary = empty_summary();
+    let n: i32 = buf_len(buf);
+
+    let h: ElfHeader = parse_elf64_header(buf);
+    if h.ok == 0 {
+        sum.rc = 1;
+        sum.err = h.err;
+        if verbose != 0 {
+            print_str("error: ");
+            print_err_name(h.err);
+            nl();
+        }
+        return sum;
+    }
+
+    let cyc: i32 = detect_sh_link_cycle(buf, &h);
+    if cyc != ok_code() {
+        sum.rc = 1;
+        sum.err = cyc;
+        if verbose != 0 {
+            print_str("error: ");
+            print_err_name(cyc);
+            nl();
+        }
+        return sum;
+    }
+
+    sum.shnum = h.e_shnum;
+
+    if verbose != 0 {
+        print_str("file:    ");
+        print_str(path);
+        print_str(" (");
+        print_i32(n);
+        print_str(" bytes)");
+        nl();
+        print_str("format:  ELF64 ");
+        if h.is_be != 0 { print_str("BE "); } else { print_str("LE "); }
+        print_machine_name(h.e_machine);
+        print_str("  e_type=");
+        print_e_type(h.e_type);
+        print_str("  e_entry=");
+        put_hex_u64_compact(h.e_entry);
+        nl();
+        print_str("header:  e_shoff=");
+        put_hex_u64_compact(h.e_shoff);
+        print_str("  e_shentsize=");
+        print_i32(h.e_shentsize);
+        print_str("  e_shnum=");
+        print_i32(h.e_shnum);
+        print_str("  e_shstrndx=");
+        print_i32(h.e_shstrndx);
+        print_str("  e_phoff=");
+        put_hex_u64_compact(h.e_phoff);
+        print_str("  e_phnum=");
+        print_i32(h.e_phnum);
+        nl();
+    }
+
+    // Locate .shstrtab bounds
+    let mut shstr_off: i32 = -1;
+    let mut shstr_sz: i32 = 0;
+    if h.e_shstrndx > 0 && h.e_shstrndx < h.e_shnum {
+        let ss: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, h.e_shstrndx, h.is_be);
+        if ss.ok == 0 {
+            sum.rc = 1;
+            sum.err = err_shstrndx();
+            return sum;
+        }
+        shstr_off = ss.sh_offset as i32;
+        shstr_sz = ss.sh_size as i32;
+    }
+
+    // Pass 1: validate all section headers, print section table + entropy, find .dynstr / .strtab
+    let mut first_err: i32 = ok_code();
+    let mut dynstr_idx: i32 = -1;
+    let mut dynstr_off: i32 = -1;
+    let mut dynstr_sz: i32 = 0;
+    let mut strtab_idx: i32 = -1;
+    let mut strtab_off: i32 = -1;
+    let mut strtab_sz: i32 = 0;
+    let mut dyn_idx: i32 = -1;
+    let mut dynsym_idx: i32 = -1;
+    let mut symtab_idx: i32 = -1;
+
+    if verbose != 0 {
+        nl();
+        print_str("section headers (");
+        print_i32(h.e_shnum);
+        print_str("):");
+        nl();
+    }
+
+    let mut i: i32 = 0;
+    while i < h.e_shnum {
+        let sec: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, i, h.is_be);
+        if sec.ok == 0 {
+            first_err = err_sec_bounds();
+            break;
+        }
+
+        // Bounds-check section data (skip SHT_NOBITS=8 which takes 0 file bytes)
+        let mut data_ok: i32 = 0;
+        if sec.sh_type != 8 && sec.sh_size > 0 {
+            let rv: i32 = validate_u64_range(sec.sh_offset, sec.sh_size, n);
+            if rv != ok_code() {
+                if first_err == ok_code() { first_err = rv; }
+                if verbose != 0 {
+                    print_str("  [");
+                    print_i32_pad(i, 2);
+                    print_str("] ERROR: ");
+                    print_err_name(rv);
+                    nl();
+                }
+                i = i + 1;
+                continue;
+            }
+            data_ok = 1;
+        }
+
+        // Validate and fetch section name from .shstrtab
+        let mut name_res: StrRes = StrRes { ok: 1, err: ok_code(), off: 0, len: 0 };
+        if shstr_off >= 0 && sec.sh_name != 0 {
+            name_res = lookup_strtab(buf, shstr_off, shstr_sz, sec.sh_name);
+            if name_res.ok == 0 {
+                sum.strtab_issues = sum.strtab_issues + 1;
+                if first_err == ok_code() { first_err = name_res.err; }
+            }
+        }
+
+        // Record well-known sections
+        if sec.sh_type == 3 {
+            if str_slice_eq(buf, name_res, ".dynstr") != 0 && data_ok != 0 {
+                dynstr_idx = i;
+                dynstr_off = sec.sh_offset as i32;
+                dynstr_sz = sec.sh_size as i32;
+            } else if str_slice_eq(buf, name_res, ".strtab") != 0 && data_ok != 0 {
+                strtab_idx = i;
+                strtab_off = sec.sh_offset as i32;
+                strtab_sz = sec.sh_size as i32;
+            }
+        } else if sec.sh_type == 6 && dyn_idx < 0 {
+            dyn_idx = i;
+        } else if sec.sh_type == 11 && dynsym_idx < 0 {
+            dynsym_idx = i;
+        } else if sec.sh_type == 2 && symtab_idx < 0 {
+            symtab_idx = i;
+        }
+
+        // Compute Shannon entropy via f64 + f64_log
+        let mut ent: f64 = 0.0;
+        let mut has_ent: i32 = 0;
+        if data_ok != 0 {
+            ent = calc_shannon_entropy(buf, sec.sh_offset as i32, sec.sh_size as i32);
+            has_ent = 1;
+            if ent > entropy_heuristic_thresh() {
+                sum.high_ent_total = sum.high_ent_total + 1;
+                if (sec.sh_flags & 4) != 0 {
+                    sum.high_ent_exec = sum.high_ent_exec + 1;
+                } else if (sec.sh_flags & 2) != 0 {
+                    sum.high_ent_data = sum.high_ent_data + 1;
+                } else {
+                    sum.high_ent_other = sum.high_ent_other + 1;
+                }
+            }
+        }
+
+        if verbose != 0 {
+            print_str("  [");
+            print_i32_pad(i, 2);
+            print_str("] ");
+            if name_res.ok != 0 && name_res.len == 0 {
+                print_str("<empty>");
+            } else {
+                print_str_slice(buf, name_res, 32);
+            }
+            print_str("  type=");
+            print_sh_type(sec.sh_type);
+            print_str("  off=");
+            put_hex_u64_compact(sec.sh_offset);
+            print_str("  size=");
+            put_hex_u64_compact(sec.sh_size);
+            print_str("  flags=");
+            print_sh_flags(sec.sh_flags);
+            print_str("  link=");
+            print_u32(sec.sh_link);
+            print_str("  info=");
+            print_u32(sec.sh_info);
+            print_str("  entsz=");
+            print_u64(sec.sh_entsize);
+            print_str("  ent=");
+            if has_ent != 0 {
+                print_f64_3dp(ent);
+                if ent > entropy_heuristic_thresh() {
+                    if (sec.sh_flags & 4) != 0 {
+                        print_str(" [HIGH-ENTROPY EXEC heuristic >7.2]");
+                    } else if (sec.sh_flags & 2) != 0 {
+                        print_str(" [HIGH-ENTROPY DATA heuristic >7.2]");
+                    } else {
+                        print_str(" [HIGH-ENTROPY heuristic >7.2]");
+                    }
+                }
+            } else {
+                print_str("-");
+            }
+            nl();
+        }
+        i = i + 1;
+    }
+
+    if verbose != 0 {
+        print_str("  high-entropy sections (heuristic > 7.2 bits/byte): ");
+        print_i32(sum.high_ent_total);
+        print_str(" (exec=");
+        print_i32(sum.high_ent_exec);
+        print_str(" data=");
+        print_i32(sum.high_ent_data);
+        print_str(" other=");
+        print_i32(sum.high_ent_other);
+        print_str(")");
+        nl();
+        print_str("  note: >7.2 bits/byte is a heuristic signal only; compressed data, tables, or constants can also score high.");
+        nl();
+    }
+
+    // String tables validation report
+    if verbose != 0 {
+        nl();
+        print_str("string tables:");
+        nl();
+        if shstr_off >= 0 && shstr_sz > 0 {
+            let a1: StrtabAudit = audit_strtab_section(buf, shstr_off, shstr_sz);
+            if a1.unterm_tail != 0 { sum.strtab_issues = sum.strtab_issues + 1; }
+            print_str("  .shstrtab [");
+            print_i32(h.e_shstrndx);
+            print_str("]: off=");
+            put_hex_u64_compact(shstr_off as u64);
+            print_str(" size=");
+            print_i32(shstr_sz);
+            print_str(" nul_term=");
+            if a1.nul_term != 0 { print_str("YES"); } else { print_str("NO"); }
+            print_str(" entries=");
+            print_i32(a1.entries);
+            nl();
+        }
+        if dynstr_off >= 0 && dynstr_sz > 0 {
+            let a2: StrtabAudit = audit_strtab_section(buf, dynstr_off, dynstr_sz);
+            if a2.unterm_tail != 0 { sum.strtab_issues = sum.strtab_issues + 1; }
+            print_str("  .dynstr [");
+            print_i32(dynstr_idx);
+            print_str("]: off=");
+            put_hex_u64_compact(dynstr_off as u64);
+            print_str(" size=");
+            print_i32(dynstr_sz);
+            print_str(" nul_term=");
+            if a2.nul_term != 0 { print_str("YES"); } else { print_str("NO"); }
+            print_str(" entries=");
+            print_i32(a2.entries);
+            nl();
+        }
+        if strtab_off >= 0 && strtab_sz > 0 {
+            let a3: StrtabAudit = audit_strtab_section(buf, strtab_off, strtab_sz);
+            if a3.unterm_tail != 0 { sum.strtab_issues = sum.strtab_issues + 1; }
+            print_str("  .strtab [");
+            print_i32(strtab_idx);
+            print_str("]: off=");
+            put_hex_u64_compact(strtab_off as u64);
+            print_str(" size=");
+            print_i32(strtab_sz);
+            print_str(" nul_term=");
+            if a3.nul_term != 0 { print_str("YES"); } else { print_str("NO"); }
+            print_str(" entries=");
+            print_i32(a3.entries);
+            nl();
+        }
+        print_str("  string table issues: ");
+        print_i32(sum.strtab_issues);
+        nl();
+    }
+
+    // Dynamic section
+    if dyn_idx >= 0 {
+        let ds: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, dyn_idx, h.is_be);
+        if ds.ok != 0 && ds.sh_size > 0 && validate_u64_range(ds.sh_offset, ds.sh_size, n) == ok_code() {
+            let mut l_off: i32 = dynstr_off;
+            let mut l_sz: i32 = dynstr_sz;
+            let mut l_idx: i32 = dynstr_idx;
+            if (ds.sh_link as u64) < (h.e_shnum as u64) {
+                let ls: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, ds.sh_link as i32, h.is_be);
+                if ls.ok != 0 && ls.sh_type == 3 && validate_u64_range(ls.sh_offset, ls.sh_size, n) == ok_code() {
+                    l_off = ls.sh_offset as i32;
+                    l_sz = ls.sh_size as i32;
+                    l_idx = ds.sh_link as i32;
+                }
+            }
+            let dr: i32 = parse_dynamic_section(
+                buf, h.is_be, ds.sh_offset as i32, ds.sh_size as i32,
+                l_off, l_sz, l_idx, &mut sum, verbose
+            );
+            if dr != ok_code() && first_err == ok_code() {
+                first_err = dr;
+            }
+        }
+    }
+
+    // .dynsym
+    if dynsym_idx >= 0 {
+        let sy: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, dynsym_idx, h.is_be);
+        if sy.ok != 0 && sy.sh_size > 0 && validate_u64_range(sy.sh_offset, sy.sh_size, n) == ok_code() {
+            let mut l_off: i32 = -1;
+            let mut l_sz: i32 = 0;
+            let mut l_idx: i32 = -1;
+            if (sy.sh_link as u64) < (h.e_shnum as u64) {
+                let ls: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, sy.sh_link as i32, h.is_be);
+                if ls.ok != 0 && ls.sh_type == 3 && validate_u64_range(ls.sh_offset, ls.sh_size, n) == ok_code() {
+                    l_off = ls.sh_offset as i32;
+                    l_sz = ls.sh_size as i32;
+                    l_idx = sy.sh_link as i32;
+                }
+            }
+            let sr: i32 = parse_sym_table(
+                buf, h.is_be, 1, dynsym_idx, l_idx,
+                sy.sh_offset as i32, sy.sh_size as i32, sy.sh_entsize as i32,
+                l_off, l_sz, max_exports, &mut sum, verbose
+            );
+            if sr != ok_code() && first_err == ok_code() {
+                first_err = sr;
+            }
+        }
+    }
+
+    // .symtab
+    if symtab_idx >= 0 {
+        let sy: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, symtab_idx, h.is_be);
+        if sy.ok != 0 && sy.sh_size > 0 && validate_u64_range(sy.sh_offset, sy.sh_size, n) == ok_code() {
+            let mut l_off: i32 = -1;
+            let mut l_sz: i32 = 0;
+            let mut l_idx: i32 = -1;
+            if (sy.sh_link as u64) < (h.e_shnum as u64) {
+                let ls: SecInfo = read_sec_hdr(buf, h.shoff_i32, h.e_shentsize, sy.sh_link as i32, h.is_be);
+                if ls.ok != 0 && ls.sh_type == 3 && validate_u64_range(ls.sh_offset, ls.sh_size, n) == ok_code() {
+                    l_off = ls.sh_offset as i32;
+                    l_sz = ls.sh_size as i32;
+                    l_idx = sy.sh_link as i32;
+                }
+            }
+            let sr: i32 = parse_sym_table(
+                buf, h.is_be, 0, symtab_idx, l_idx,
+                sy.sh_offset as i32, sy.sh_size as i32, sy.sh_entsize as i32,
+                l_off, l_sz, max_exports, &mut sum, verbose
+            );
+            if sr != ok_code() && first_err == ok_code() {
+                first_err = sr;
+            }
+        }
+    }
+
+    if first_err != ok_code() {
+        sum.rc = 1;
+        sum.err = first_err;
+        if verbose != 0 {
+            nl();
+            print_str("validation error: ");
+            print_err_name(first_err);
+            nl();
+        }
+    }
+    return sum;
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic ELF64 builder helpers for --self-test
+// ---------------------------------------------------------------------------
+
+fn push_u16_le(b: Buf, v: i32) -> i32 {
+    buf_push(b, v & 255);
+    buf_push(b, (v >> 8) & 255);
+    return 0;
+}
+
+fn push_u32_le(b: Buf, v: u32) -> i32 {
+    buf_push(b, (v & 255) as i32);
+    buf_push(b, ((v >> 8) & 255) as i32);
+    buf_push(b, ((v >> 16) & 255) as i32);
+    buf_push(b, ((v >> 24) & 255) as i32);
+    return 0;
+}
+
+fn push_u64_le(b: Buf, v: u64) -> i32 {
+    let mut i: i32 = 0;
+    while i < 8 {
+        buf_push(b, ((v >> ((i * 8) as u64)) & 255) as i32);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn push_zeros(b: Buf, count: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < count {
+        buf_push(b, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn push_str_nul(b: Buf, s: str) -> i32 {
+    let n: i32 = str_len(s);
+    let mut i: i32 = 0;
+    while i < n {
+        buf_push(b, str_byte(s, i));
+        i = i + 1;
+    }
+    buf_push(b, 0);
+    return 0;
+}
+
+fn push_ehdr(
+    b: Buf,
+    e_type: i32,
+    e_machine: i32,
+    e_shoff: u64,
+    e_shentsize: i32,
+    e_shnum: i32,
+    e_shstrndx: i32
+) -> i32 {
+    // e_ident (16 bytes)
+    buf_push(b, 127); buf_push(b, 69); buf_push(b, 76); buf_push(b, 70);
+    buf_push(b, 2);   // ELFCLASS64
+    buf_push(b, 1);   // ELFDATA2LSB
+    buf_push(b, 1);   // EV_CURRENT
+    push_zeros(b, 9);
+    push_u16_le(b, e_type);
+    push_u16_le(b, e_machine);
+    push_u32_le(b, 1);      // e_version
+    push_u64_le(b, 4096);   // e_entry
+    push_u64_le(b, 0);      // e_phoff
+    push_u64_le(b, e_shoff);
+    push_u32_le(b, 0);      // e_flags
+    push_u16_le(b, 64);     // e_ehsize
+    push_u16_le(b, 56);     // e_phentsize
+    push_u16_le(b, 0);      // e_phnum
+    push_u16_le(b, e_shentsize);
+    push_u16_le(b, e_shnum);
+    push_u16_le(b, e_shstrndx);
+    return 0;
+}
+
+fn push_shdr(
+    b: Buf,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_off: u64,
+    sh_sz: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_entsz: u64
+) -> i32 {
+    push_u32_le(b, sh_name);
+    push_u32_le(b, sh_type);
+    push_u64_le(b, sh_flags);
+    push_u64_le(b, 0);        // sh_addr
+    push_u64_le(b, sh_off);
+    push_u64_le(b, sh_sz);
+    push_u32_le(b, sh_link);
+    push_u32_le(b, sh_info);
+    push_u64_le(b, 1);        // sh_addralign
+    push_u64_le(b, sh_entsz);
+    return 0;
+}
+
+fn push_sym(b: Buf, st_name: u32, st_info: i32, st_other: i32, st_shndx: i32, st_val: u64, st_sz: u64) -> i32 {
+    push_u32_le(b, st_name);
+    buf_push(b, st_info & 255);
+    buf_push(b, st_other & 255);
+    push_u16_le(b, st_shndx);
+    push_u64_le(b, st_val);
+    push_u64_le(b, st_sz);
+    return 0;
+}
+
+// Builds a complete valid ELF64 fixture with 6 sections:
+// [0] NULL, [1] .text (256-byte uniform -> entropy 8.0), [2] .dynstr, [3] .dynsym,
+// [4] .dynamic (DT_NEEDED, DT_SONAME, DT_RUNPATH, DT_FLAGS_1), [5] .shstrtab
+fn build_valid_fixture() -> Buf {
+    let b: Buf = buf_new(1024);
+    // Reserve header (filled later by writing directly first since offsets are known)
+    // Layout:
+    //   0..64:   Ehdr
+    //   64..320: .text (256 bytes: 0..255 -> exact entropy 8.000)
+    //   320..366: .dynstr ("libc.so.6\0libfoo.so\0/opt/lib\0my_export\0")
+    //     offset 0: ""
+    //     offset 1: "libc.so.6" (10 bytes)
+    //     offset 11: "libfoo.so" (10 bytes)
+    //     offset 21: "/opt/lib" (9 bytes)
+    //     offset 30: "my_export" (10 bytes)
+    //     total = 40 bytes -> 320..360
+    //   360..408: .dynsym (2 entries x 24 = 48 bytes: NULL + global FUNC my_export)
+    //   408..488: .dynamic (5 entries x 16 = 80 bytes: NEEDED, SONAME, RUNPATH, FLAGS_1=PIE, NULL)
+    //   488..527: .shstrtab
+    //     offset 0: ""
+    //     offset 1: ".text" (6)
+    //     offset 7: ".dynstr" (8)
+    //     offset 15: ".dynsym" (8)
+    //     offset 23: ".dynamic" (9)
+    //     offset 32: ".shstrtab" (10)
+    //     total = 42 bytes -> 488..530
+    //   530..914: 6 Shdrs x 64 = 384 bytes
+    let shoff: u64 = 530;
+    push_ehdr(b, 3, 62, shoff, 64, 6, 5);
+
+    // .text (64..320)
+    let mut k: i32 = 0;
+    while k < 256 {
+        buf_push(b, k);
+        k = k + 1;
+    }
+
+    // .dynstr (320..360)
+    buf_push(b, 0);
+    push_str_nul(b, "libc.so.6");
+    push_str_nul(b, "libfoo.so");
+    push_str_nul(b, "/opt/lib");
+    push_str_nul(b, "my_export");
+
+    // .dynsym (360..408)
+    push_sym(b, 0, 0, 0, 0, 0, 0);
+    // STB_GLOBAL (1<<4) | STT_FUNC (2) = 18; STV_DEFAULT = 0; shndx = 1 (.text)
+    push_sym(b, 30, 18, 0, 1, 4096, 16);
+
+    // .dynamic (408..488)
+    push_u64_le(b, 1); push_u64_le(b, 1);           // DT_NEEDED -> "libc.so.6"
+    push_u64_le(b, 14); push_u64_le(b, 11);         // DT_SONAME -> "libfoo.so"
+    push_u64_le(b, 29); push_u64_le(b, 21);         // DT_RUNPATH -> "/opt/lib"
+    push_u64_le(b, 1879048187); push_u64_le(b, 134217728); // DT_FLAGS_1 -> DF_1_PIE
+    push_u64_le(b, 0); push_u64_le(b, 0);           // DT_NULL
+
+    // .shstrtab (488..530)
+    buf_push(b, 0);
+    push_str_nul(b, ".text");
+    push_str_nul(b, ".dynstr");
+    push_str_nul(b, ".dynsym");
+    push_str_nul(b, ".dynamic");
+    push_str_nul(b, ".shstrtab");
+
+    // Shdrs (530..914)
+    push_shdr(b, 0, 0, 0, 0, 0, 0, 0, 0);                     // [0] NULL
+    push_shdr(b, 1, 1, 6, 64, 256, 0, 0, 0);                  // [1] .text (A|X)
+    push_shdr(b, 7, 3, 2, 320, 40, 0, 0, 0);                  // [2] .dynstr
+    push_shdr(b, 15, 11, 2, 360, 48, 2, 1, 24);               // [3] .dynsym -> link 2
+    push_shdr(b, 23, 6, 3, 408, 80, 2, 0, 16);                // [4] .dynamic -> link 2
+    push_shdr(b, 32, 3, 0, 488, 42, 0, 0, 0);                 // [5] .shstrtab
+    return b;
+}
+
+struct TestCounts {
+    passed: i32,
+    failed: i32,
+}
+
+fn check_test(tc: &mut TestCounts, name: str, ok: i32) -> i32 {
+    if ok != 0 {
+        tc.passed = tc.passed + 1;
+        print_str("  [PASS] ");
+    } else {
+        tc.failed = tc.failed + 1;
+        print_str("  [FAIL] ");
+    }
+    print_str(name);
+    nl();
+    return 0;
+}
+
+fn run_self_test() -> i32 {
+    let mut tc = TestCounts { passed: 0, failed: 0 };
+
+    print_str("elf_syms --self-test:");
+    nl();
+
+    // 1. Valid synthetic ELF64 fixture
+    let vf: Buf = build_valid_fixture();
+    let vs: ReportSummary = analyze_elf64(vf, "valid_fixture", 0, 0);
+    check_test(&mut tc, "valid ELF64 fixture parses cleanly", (vs.rc == 0 && vs.shnum == 6) as i32);
+    check_test(&mut tc, "valid fixture DT_NEEDED/SONAME/RUNPATH/FLAGS_1",
+        (vs.dt_needed_count == 1 && vs.dt_soname_count == 1 && vs.dt_runpath_count == 1 && vs.dt_flags1_present == 1) as i32);
+    check_test(&mut tc, "valid fixture .dynsym counts & export",
+        (vs.dynsym_total == 2 && vs.dynsym_local == 1 && vs.dynsym_global == 1 && vs.dynsym_undef == 1 && vs.dynsym_exported == 1) as i32);
+    check_test(&mut tc, "valid fixture flags high-entropy exec section (>7.2)",
+        (vs.high_ent_exec == 1 && vs.high_ent_total == 1) as i32);
+    buf_free(vf);
+
+    // 2. Entropy math checks using f64 + f64_log
+    let ez: Buf = buf_new(64);
+    push_zeros(ez, 64);
+    let hz: f64 = calc_shannon_entropy(ez, 0, 64);
+    check_test(&mut tc, "entropy of all-zero buffer == 0.0", (f64_abs(hz) < 0.0001) as i32);
+    buf_free(ez);
+
+    let e2: Buf = buf_new(64);
+    let mut i: i32 = 0;
+    while i < 64 {
+        buf_push(e2, i & 1);
+        i = i + 1;
+    }
+    let h2: f64 = calc_shannon_entropy(e2, 0, 64);
+    check_test(&mut tc, "entropy of balanced 2-symbol buffer == 1.0", (f64_abs(h2 - 1.0) < 0.0001) as i32);
+    buf_free(e2);
+
+    let e8: Buf = buf_new(256);
+    i = 0;
+    while i < 256 {
+        buf_push(e8, i);
+        i = i + 1;
+    }
+    let h8: f64 = calc_shannon_entropy(e8, 0, 256);
+    check_test(&mut tc, "entropy of uniform 256-byte buffer == 8.0", (f64_abs(h8 - 8.0) < 0.0001) as i32);
+    buf_free(e8);
+
+    // 3. Direct signed negative offset & u64 overflow checks
+    check_test(&mut tc, "reject negative signed offset",
+        (validate_signed_range(-1, 64, 1024) == err_neg_off()) as i32);
+    check_test(&mut tc, "reject negative signed size",
+        (validate_signed_range(0, -16, 1024) == err_neg_off()) as i32);
+    check_test(&mut tc, "reject shoff high-bit negative u64",
+        (validate_shdr_table(18446744073709551600, 1, 64, 1024) == err_neg_off()) as i32);
+    check_test(&mut tc, "reject shnum*shentsize u64 mul overflow",
+        (validate_shdr_table(64, 288230376151711744, 65, 1024) == err_overflow()) as i32);
+    check_test(&mut tc, "reject shoff + shnum*shentsize u64 add overflow",
+        (validate_shdr_table(9223372036854775790, 2, 64, 1024) == err_overflow()) as i32);
+
+    // 4. Truncated header & invalid magic
+    let tr: Buf = buf_new(16);
+    buf_push(tr, 127); buf_push(tr, 69); buf_push(tr, 76); buf_push(tr, 70);
+    let trs: ReportSummary = analyze_elf64(tr, "trunc", 0, 0);
+    check_test(&mut tc, "reject truncated ELF64 header", (trs.rc == 1 && trs.err == err_trunc()) as i32);
+    buf_free(tr);
+
+    let mg: Buf = buf_new(64);
+    push_zeros(mg, 64);
+    let mgs: ReportSummary = analyze_elf64(mg, "bad_magic", 0, 0);
+    check_test(&mut tc, "reject invalid ELF magic", (mgs.rc == 1 && mgs.err == err_magic()) as i32);
+    buf_free(mg);
+
+    // 5. ELF32 rejected
+    let e32: Buf = buf_new(64);
+    push_ehdr(e32, 3, 3, 0, 64, 0, 0);
+    buf_set(e32, 4, 1);
+    let e32s: ReportSummary = analyze_elf64(e32, "elf32", 0, 0);
+    check_test(&mut tc, "reject non-ELF64 class", (e32s.rc == 1 && e32s.err == err_class_data()) as i32);
+    buf_free(e32);
+
+    // 6. Negative (high-bit) e_shoff in real header
+    let neg: Buf = buf_new(64);
+    push_ehdr(neg, 3, 62, 18446744073709551552, 64, 2, 1);
+    let negs: ReportSummary = analyze_elf64(neg, "neg_shoff", 0, 0);
+    check_test(&mut tc, "reject header with negative e_shoff", (negs.rc == 1 && negs.err == err_neg_off()) as i32);
+    buf_free(neg);
+
+    // 7. Overflowed e_shoff + e_shnum * e_shentsize in real header
+    let ovf: Buf = buf_new(64);
+    push_ehdr(ovf, 3, 62, 9223372036854775792, 64, 2, 1);
+    let ovfs: ReportSummary = analyze_elf64(ovf, "ovf_shdr", 0, 0);
+    check_test(&mut tc, "reject header with overflowing shoff+shnum*shentsize", (ovfs.rc == 1 && ovfs.err == err_overflow()) as i32);
+    buf_free(ovf);
+
+    // 8. Out-of-bounds shoff table
+    let oob: Buf = buf_new(64);
+    push_ehdr(oob, 3, 62, 64, 64, 2, 1);
+    let oobs: ReportSummary = analyze_elf64(oob, "oob_shdr", 0, 0);
+    check_test(&mut tc, "reject out-of-bounds shdr table", (oobs.rc == 1 && oobs.err == err_oob()) as i32);
+    buf_free(oob);
+
+    // 9. Invalid e_shentsize < 64
+    let ses: Buf = buf_new(128);
+    push_ehdr(ses, 3, 62, 64, 32, 1, 0);
+    push_zeros(ses, 64);
+    let sess: ReportSummary = analyze_elf64(ses, "bad_shentsize", 0, 0);
+    check_test(&mut tc, "reject e_shentsize < 64", (sess.rc == 1 && sess.err == err_shentsize()) as i32);
+    buf_free(ses);
+
+    // 10. Invalid e_shstrndx >= e_shnum
+    let bsx: Buf = buf_new(256);
+    push_ehdr(bsx, 3, 62, 64, 64, 2, 5);
+    push_shdr(bsx, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(bsx, 0, 3, 0, 192, 1, 0, 0, 0);
+    buf_push(bsx, 0);
+    let bsxs: ReportSummary = analyze_elf64(bsx, "bad_shstrndx", 0, 0);
+    check_test(&mut tc, "reject e_shstrndx >= e_shnum", (bsxs.rc == 1 && bsxs.err == err_shstrndx()) as i32);
+    buf_free(bsx);
+
+    // 11. e_shstrndx pointing to non-STRTAB
+    let bst: Buf = buf_new(256);
+    push_ehdr(bst, 3, 62, 64, 64, 2, 1);
+    push_shdr(bst, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(bst, 0, 1, 0, 192, 4, 0, 0, 0); // PROGBITS instead of STRTAB
+    push_zeros(bst, 4);
+    let bsts: ReportSummary = analyze_elf64(bst, "non_strtab_shstrndx", 0, 0);
+    check_test(&mut tc, "reject shstrndx with non-SHT_STRTAB type", (bsts.rc == 1 && bsts.err == err_shstr_type()) as i32);
+    buf_free(bst);
+
+    // 12. Cyclic sh_link chain (A -> B -> A)
+    let cyc: Buf = buf_new(320);
+    push_ehdr(cyc, 3, 62, 64, 64, 3, 0);
+    push_shdr(cyc, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(cyc, 0, 1, 0, 0, 0, 2, 0, 0); // [1] -> [2]
+    push_shdr(cyc, 0, 1, 0, 0, 0, 1, 0, 0); // [2] -> [1]
+    let cycs: ReportSummary = analyze_elf64(cyc, "cyclic_link", 0, 0);
+    check_test(&mut tc, "reject cyclic sh_link chain (1->2->1)", (cycs.rc == 1 && cycs.err == err_cyclic_link()) as i32);
+    buf_free(cyc);
+
+    // 13. Self-cyclic sh_link (1 -> 1)
+    let scyc: Buf = buf_new(256);
+    push_ehdr(scyc, 3, 62, 64, 64, 2, 0);
+    push_shdr(scyc, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(scyc, 0, 3, 0, 0, 0, 1, 0, 0); // [1] -> [1]
+    let scycs: ReportSummary = analyze_elf64(scyc, "self_cyclic", 0, 0);
+    check_test(&mut tc, "reject self-cyclic sh_link (1->1)", (scycs.rc == 1 && scycs.err == err_cyclic_link()) as i32);
+    buf_free(scyc);
+
+    // 14. Unterminated string table entry in .shstrtab
+    let unt: Buf = buf_new(256);
+    push_ehdr(unt, 3, 62, 64, 64, 2, 1);
+    push_shdr(unt, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(unt, 1, 3, 0, 192, 6, 0, 0, 0); // name at offset 1, no trailing NUL!
+    buf_push(unt, 0);
+    buf_push(unt, 46); buf_push(unt, 116); buf_push(unt, 101); buf_push(unt, 120); buf_push(unt, 116);
+    let unts: ReportSummary = analyze_elf64(unt, "unterm_shstrtab", 0, 0);
+    check_test(&mut tc, "reject unterminated .shstrtab entry", (unts.rc == 1 && unts.err == err_unterm_str()) as i32);
+    buf_free(unt);
+
+    // 15. Out-of-bounds string table offset
+    let soob: Buf = buf_new(256);
+    push_ehdr(soob, 3, 62, 64, 64, 2, 1);
+    push_shdr(soob, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(soob, 99, 3, 0, 192, 2, 0, 0, 0); // sh_name=99 >= size=2
+    buf_push(soob, 0); buf_push(soob, 0);
+    let soobs: ReportSummary = analyze_elf64(soob, "str_oob", 0, 0);
+    check_test(&mut tc, "reject out-of-bounds sh_name offset", (soobs.rc == 1 && soobs.err == err_str_oob()) as i32);
+    buf_free(soob);
+
+    // 16. Section sh_offset + sh_size out of bounds
+    let sb: Buf = buf_new(256);
+    push_ehdr(sb, 3, 62, 64, 64, 2, 0);
+    push_shdr(sb, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(sb, 0, 1, 0, 192, 1024, 0, 0, 0); // 192+1024 > 192
+    let sbs: ReportSummary = analyze_elf64(sb, "sec_oob", 0, 0);
+    check_test(&mut tc, "reject section offset+size out of bounds", (sbs.rc == 1 && sbs.err == err_oob()) as i32);
+    buf_free(sb);
+
+    // 17. Unterminated DT_NEEDED string in .dynstr
+    let udyn: Buf = buf_new(512);
+    push_ehdr(udyn, 3, 62, 192, 64, 4, 3);
+    // .dynstr at 64..70 (NO NUL terminator after "liba")
+    buf_push(udyn, 0);
+    buf_push(udyn, 108); buf_push(udyn, 105); buf_push(udyn, 98); buf_push(udyn, 97); buf_push(udyn, 98);
+    // .dynamic at 70..102 (DT_NEEDED=1 -> offset 1, DT_NULL)
+    push_u64_le(udyn, 1); push_u64_le(udyn, 1);
+    push_u64_le(udyn, 0); push_u64_le(udyn, 0);
+    // .shstrtab at 102..103 (pad to 192)
+    buf_push(udyn, 0);
+    push_zeros(udyn, 89);
+    // Shdrs at 192
+    push_shdr(udyn, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(udyn, 0, 3, 2, 64, 6, 0, 0, 0);     // [1] .dynstr
+    push_shdr(udyn, 0, 6, 3, 70, 32, 1, 0, 16);   // [2] .dynamic -> [1]
+    push_shdr(udyn, 0, 3, 0, 102, 1, 0, 0, 0);    // [3] .shstrtab
+    let udyns: ReportSummary = analyze_elf64(udyn, "unterm_dynstr", 0, 0);
+    check_test(&mut tc, "reject unterminated DT_NEEDED in .dynstr", (udyns.rc == 1 && udyns.err == err_unterm_str()) as i32);
+    buf_free(udyn);
+
+    print_str("self-test result: ");
+    print_i32(tc.passed);
+    print_str(" passed, ");
+    print_i32(tc.failed);
+    print_str(" failed");
+    nl();
+    if tc.failed > 0 { return 1; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+fn print_usage() -> i32 {
+    print_str("usage: elf_syms --self-test");
+    nl();
+    print_str("       elf_syms <elf64_file> [--all-exports | --no-exports]");
+    nl();
+    return 1;
+}
+
+fn main() -> i32 {
+    let argc: i32 = arg_count();
+    if argc < 2 || argc > 3 {
+        return print_usage();
+    }
+    let a1: str = arg_get(1);
+    if argc == 2 && str_eq(a1, "--self-test") != 0 {
+        return run_self_test();
+    }
+
+    let mut max_exports: i32 = 32;
+    if argc == 3 {
+        let a2: str = arg_get(2);
+        if str_eq(a2, "--all-exports") != 0 {
+            max_exports = -1;
+        } else if str_eq(a2, "--no-exports") != 0 {
+            max_exports = 0;
+        } else {
+            return print_usage();
+        }
+    }
+
+    // Load up to 128 MB read-only.
+    let buf: Buf = buf_from_file(a1, 134217728);
+    let flen: i32 = buf_len(buf);
+    if flen < 0 {
+        print_str("error: failed to read file: ");
+        print_str(a1);
+        nl();
+        return 2;
+    }
+    let sum: ReportSummary = analyze_elf64(buf, a1, max_exports, 1);
+    buf_free(buf);
+    return sum.rc;
+}

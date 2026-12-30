@@ -1,0 +1,305 @@
+//! Bounded 8-slot multi-tenant integer/metadata key-value store.
+//!
+//! Security model:
+//!   - Each occupied slot belongs to a positive `owner` principal ID (`> 0`).
+//!   - `owner <= 0` is always rejected with status -1.
+//!   - Cross-tenant reads (`kv_get`) and deletes (`kv_delete`) fail closed with
+//!     status -3 and zeroed payloads — identical to a missing key.
+//!   - Cross-tenant writes (`kv_put`) never overwrite another tenant's entry
+//!     and fail closed with status -4.
+//!
+//! Status codes:
+//!   0   success
+//!   -1  invalid owner (`<= 0`)
+//!   -2  store full (all 8 slots occupied)
+//!   -3  not found (missing key or owned by another tenant)
+//!   -4  conflict (key owned by another tenant on write)
+//!   -5  version counter overflow
+//!
+//! Internals use v2 `Option`/`Result` lookups; the public status-code contract
+//! above is unchanged. Slot helpers take `&mut KvStore` because Sting does not
+//! coerce `&mut` to `&` across calls, so `kv_get` also takes `&mut`.
+//!
+//! Run `sting test examples/kv_store.sting` — exits 0 when all checks pass.
+
+pub struct Entry {
+    owner: i32,
+    key: i32,
+    value: i32,
+    meta: i32,
+    version: i32,
+}
+
+pub struct KvResult {
+    status: i32,
+    value: i32,
+    meta: i32,
+    version: i32,
+}
+
+pub struct KvStore {
+    s0: Entry,
+    s1: Entry,
+    s2: Entry,
+    s3: Entry,
+    s4: Entry,
+    s5: Entry,
+    s6: Entry,
+    s7: Entry,
+    count: i32,
+}
+
+fn empty_entry() -> Entry {
+    return Entry { owner: 0, key: 0, value: 0, meta: 0, version: 0 };
+}
+
+fn err_result(status: i32) -> KvResult {
+    return KvResult { status: status, value: 0, meta: 0, version: 0 };
+}
+
+pub fn kv_new() -> KvStore {
+    return KvStore {
+        s0: empty_entry(),
+        s1: empty_entry(),
+        s2: empty_entry(),
+        s3: empty_entry(),
+        s4: empty_entry(),
+        s5: empty_entry(),
+        s6: empty_entry(),
+        s7: empty_entry(),
+        count: 0,
+    };
+}
+
+pub fn kv_count(st: &KvStore) -> i32 {
+    return st.count;
+}
+
+pub fn kv_owner_count(st: &KvStore, owner: i32) -> i32 {
+    if owner <= 0 {
+        return -1;
+    }
+    return (st.s0.owner == owner) as i32 + (st.s1.owner == owner) as i32 + (st.s2.owner == owner) as i32 + (st.s3.owner == owner) as i32 + (st.s4.owner == owner) as i32 + (st.s5.owner == owner) as i32 + (st.s6.owner == owner) as i32 + (st.s7.owner == owner) as i32;
+}
+
+fn find_key(st: &mut KvStore, key: i32) -> Option<i32> {
+    if st.s0.owner != 0 && st.s0.key == key { return Some(0); }
+    if st.s1.owner != 0 && st.s1.key == key { return Some(1); }
+    if st.s2.owner != 0 && st.s2.key == key { return Some(2); }
+    if st.s3.owner != 0 && st.s3.key == key { return Some(3); }
+    if st.s4.owner != 0 && st.s4.key == key { return Some(4); }
+    if st.s5.owner != 0 && st.s5.key == key { return Some(5); }
+    if st.s6.owner != 0 && st.s6.key == key { return Some(6); }
+    if st.s7.owner != 0 && st.s7.key == key { return Some(7); }
+    return None;
+}
+
+fn find_free(st: &mut KvStore) -> Option<i32> {
+    if st.s0.owner == 0 { return Some(0); }
+    if st.s1.owner == 0 { return Some(1); }
+    if st.s2.owner == 0 { return Some(2); }
+    if st.s3.owner == 0 { return Some(3); }
+    if st.s4.owner == 0 { return Some(4); }
+    if st.s5.owner == 0 { return Some(5); }
+    if st.s6.owner == 0 { return Some(6); }
+    if st.s7.owner == 0 { return Some(7); }
+    return None;
+}
+
+fn or_missing(found: Option<i32>) -> i32 {
+    return match found {
+        Some(i) => i,
+        None => -1,
+    };
+}
+
+fn clone_entry(e: &Entry) -> Entry {
+    return Entry { owner: e.owner, key: e.key, value: e.value, meta: e.meta, version: e.version };
+}
+
+fn slot(st: &mut KvStore, idx: i32) -> Entry {
+    if idx == 0 { return clone_entry(&st.s0); }
+    if idx == 1 { return clone_entry(&st.s1); }
+    if idx == 2 { return clone_entry(&st.s2); }
+    if idx == 3 { return clone_entry(&st.s3); }
+    if idx == 4 { return clone_entry(&st.s4); }
+    if idx == 5 { return clone_entry(&st.s5); }
+    if idx == 6 { return clone_entry(&st.s6); }
+    if idx == 7 { return clone_entry(&st.s7); }
+    return empty_entry();
+}
+
+fn set_slot(st: &mut KvStore, idx: i32, e: Entry) -> i32 {
+    if idx == 0 { st.s0 = clone_entry(&e); return 0; }
+    if idx == 1 { st.s1 = clone_entry(&e); return 0; }
+    if idx == 2 { st.s2 = clone_entry(&e); return 0; }
+    if idx == 3 { st.s3 = clone_entry(&e); return 0; }
+    if idx == 4 { st.s4 = clone_entry(&e); return 0; }
+    if idx == 5 { st.s5 = clone_entry(&e); return 0; }
+    if idx == 6 { st.s6 = clone_entry(&e); return 0; }
+    if idx == 7 { st.s7 = clone_entry(&e); return 0; }
+    return -1;
+}
+
+/// Insert or update `(key, value, meta)` scoped to `owner`.
+pub fn kv_put(st: &mut KvStore, owner: i32, key: i32, value: i32, meta: i32) -> i32 {
+    if owner <= 0 {
+        return -1;
+    }
+    let existing: i32 = or_missing(find_key(st, key));
+    if existing >= 0 {
+        let cur: Entry = slot(st, existing);
+        if cur.owner != owner {
+            return -4;
+        }
+        if cur.version == 2147483647 {
+            return -5;
+        }
+        let next: Entry = Entry { owner: owner, key: key, value: value, meta: meta, version: cur.version + 1 };
+        return set_slot(st, existing, next);
+    }
+    let free: i32 = or_missing(find_free(st));
+    if free < 0 {
+        return -2;
+    }
+    let fresh: Entry = Entry { owner: owner, key: key, value: value, meta: meta, version: 1 };
+    let rc: i32 = set_slot(st, free, fresh);
+    if rc != 0 {
+        return rc;
+    }
+    st.count = st.count + 1;
+    return 0;
+}
+
+/// Resolve `(owner, key)` to a slot index; `Err` carries the public status.
+fn lookup(st: &mut KvStore, owner: i32, key: i32) -> Result<i32, i32> {
+    if owner <= 0 {
+        return Err(-1);
+    }
+    let idx: i32 = or_missing(find_key(st, key));
+    if idx < 0 {
+        return Err(-3);
+    }
+    let cur: Entry = slot(st, idx);
+    if cur.owner != owner {
+        return Err(-3);
+    }
+    return Ok(idx);
+}
+
+/// Read `key` for `owner`. Fails closed with status -3 and zeroed fields when
+/// `key` is missing or belongs to another tenant.
+pub fn kv_get(st: &mut KvStore, owner: i32, key: i32) -> KvResult {
+    let found: Result<i32, i32> = lookup(st, owner, key);
+    let idx: i32 = match found {
+        Ok(i) => i,
+        Err(status) => status,
+    };
+    if idx < 0 {
+        return err_result(idx);
+    }
+    let cur: Entry = slot(st, idx);
+    return KvResult { status: 0, value: cur.value, meta: cur.meta, version: cur.version };
+}
+
+/// Delete `key` if owned by `owner`. Fails closed with -3 when missing or
+/// owned by another tenant.
+pub fn kv_delete(st: &mut KvStore, owner: i32, key: i32) -> i32 {
+    if owner <= 0 {
+        return -1;
+    }
+    let idx: i32 = or_missing(find_key(st, key));
+    if idx < 0 {
+        return -3;
+    }
+    let cur: Entry = slot(st, idx);
+    if cur.owner != owner {
+        return -3;
+    }
+    let rc: i32 = set_slot(st, idx, empty_entry());
+    if rc != 0 {
+        return rc;
+    }
+    st.count = st.count - 1;
+    return 0;
+}
+
+fn main() -> i32 {
+    let mut st: KvStore = kv_new();
+    let alice: i32 = 1;
+    let bob: i32 = 2;
+
+    if kv_count(&st) != 0 { return 1; }
+    let empty_r: KvResult = kv_get(&mut st, alice, 10);
+    if empty_r.status != -3 || empty_r.value != 0 || empty_r.meta != 0 || empty_r.version != 0 {
+        return 2;
+    }
+
+    // Invalid owners rejected.
+    if kv_put(&mut st, 0, 10, 1, 0) != -1 { return 3; }
+    if kv_put(&mut st, -5, 10, 1, 0) != -1 { return 4; }
+    let bad_owner_r: KvResult = kv_get(&mut st, 0, 10);
+    if bad_owner_r.status != -1 { return 5; }
+    if kv_delete(&mut st, -1, 10) != -1 { return 6; }
+    if kv_owner_count(&st, 0) != -1 { return 7; }
+
+    // Alice writes and updates key 10.
+    if kv_put(&mut st, alice, 10, 100, 7) != 0 { return 8; }
+    if kv_count(&st) != 1 { return 9; }
+    let r1: KvResult = kv_get(&mut st, alice, 10);
+    if r1.status != 0 || r1.value != 100 || r1.meta != 7 || r1.version != 1 {
+        return 10;
+    }
+    if kv_put(&mut st, alice, 10, 200, 9) != 0 { return 11; }
+    if kv_count(&st) != 1 { return 12; }
+    let r2: KvResult = kv_get(&mut st, alice, 10);
+    if r2.status != 0 || r2.value != 200 || r2.meta != 9 || r2.version != 2 {
+        return 13;
+    }
+
+    // Bob cannot read, overwrite, or delete Alice's key 10.
+    let cross_r: KvResult = kv_get(&mut st, bob, 10);
+    let miss_r: KvResult = kv_get(&mut st, bob, 999);
+    if cross_r.status != -3 || cross_r.value != 0 || cross_r.meta != 0 || cross_r.version != 0 {
+        return 14;
+    }
+    if cross_r.status != miss_r.status {
+        return 15;
+    }
+    if kv_put(&mut st, bob, 10, 999, 1) != -4 { return 16; }
+    if kv_delete(&mut st, bob, 10) != -3 { return 17; }
+    let intact: KvResult = kv_get(&mut st, alice, 10);
+    if intact.status != 0 || intact.value != 200 || intact.meta != 9 || intact.version != 2 {
+        return 18;
+    }
+
+    // Fill all 8 slots across Alice and Bob; 9th key must fail with -2.
+    if kv_put(&mut st, alice, 11, 110, 1) != 0 { return 19; }
+    if kv_put(&mut st, alice, 12, 120, 1) != 0 { return 20; }
+    if kv_put(&mut st, alice, 13, 130, 1) != 0 { return 21; }
+    if kv_put(&mut st, bob, 20, 200, 2) != 0 { return 22; }
+    if kv_put(&mut st, bob, 21, 210, 2) != 0 { return 23; }
+    if kv_put(&mut st, bob, 22, 220, 2) != 0 { return 24; }
+    if kv_put(&mut st, bob, 23, 230, 2) != 0 { return 25; }
+    if kv_count(&st) != 8 { return 26; }
+    if kv_owner_count(&st, alice) != 4 { return 27; }
+    if kv_owner_count(&st, bob) != 4 { return 28; }
+    if kv_put(&mut st, bob, 24, 240, 2) != -2 { return 29; }
+
+    // Delete frees a slot for reuse; double delete fails with -3.
+    if kv_delete(&mut st, alice, 11) != 0 { return 30; }
+    if kv_delete(&mut st, alice, 11) != -3 { return 31; }
+    if kv_count(&st) != 7 { return 32; }
+    if kv_put(&mut st, bob, 24, 240, 2) != 0 { return 33; }
+    if kv_count(&st) != 8 { return 34; }
+    if kv_owner_count(&st, alice) != 3 { return 35; }
+    if kv_owner_count(&st, bob) != 5 { return 36; }
+
+    // Bob reads his own newly inserted key.
+    let rb: KvResult = kv_get(&mut st, bob, 24);
+    if rb.status != 0 || rb.value != 240 || rb.meta != 2 || rb.version != 1 {
+        return 37;
+    }
+
+    return 0;
+}

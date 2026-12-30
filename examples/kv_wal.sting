@@ -1,0 +1,298 @@
+// examples/kv_wal.sting
+// Crash-safe append-only binary WAL encoder & replay engine over `Buf`.
+// Standalone IEEE 802.3 reflected CRC-32 (`0xEDB88320`, matches `stdlib/crc32.sting`).
+// Record format (LE):
+//   [magic: u32 = 0x57414C31 "WAL1"][op: u8 (1=PUT, 2=DEL)]
+//   [key_len: u16][val_len: u16 (8 for PUT, 0 for DEL)]
+//   [key bytes][val i64 LE if PUT][crc32: u32 over header+key+val]
+// Exercises: `Buf`, `defer { b.free(); }`, `u32` CRC-32, `Map<str, i64>` +
+// `Map<str, i32>` live flags, `String`, partial-tail crash recovery, tampered-CRC
+// rejection (atomic: failed record never mutates state), and 100-iter stress loop.
+// Error codes: 1 = bad magic, 2 = invalid op/lengths, 3 = CRC-32 mismatch, 4 = Buf err.
+
+copy struct WalSummary {
+    puts: i32,
+    dels: i32,
+    applied: i32,
+    valid_end: i32,
+    truncated_tail: bool,
+}
+
+fn crc32_init() -> u32 {
+    let init: u32 = 0xFFFFFFFF;
+    init
+}
+
+fn crc32_byte(crc: u32, byte: i32) -> u32 {
+    let poly: u32 = 0xEDB88320;
+    let one: u32 = 1;
+    let zero: u32 = 0;
+    let mask8: u32 = 0xFF;
+    let mut c: u32 = crc ^ ((byte as u32) & mask8);
+    for _ in 0..8 {
+        if (c & one) != zero { c = (c >> one) ^ poly; } else { c = c >> one; }
+    }
+    c
+}
+
+fn crc32_finish(crc: u32) -> u32 {
+    let mask: u32 = 0xFFFFFFFF;
+    crc ^ mask
+}
+
+fn crc32_str(s: str) -> u32 {
+    let mut c = crc32_init();
+    for i in 0..str_len(s) { c = crc32_byte(c, str_byte(s, i)); }
+    crc32_finish(c)
+}
+
+fn crc32_buf_range(b: Buf, start: i32, end: i32) -> u32 {
+    let mut c = crc32_init();
+    for i in start..end { c = crc32_byte(c, b.get(i)); }
+    crc32_finish(c)
+}
+
+fn push_u16_le(b: Buf, v: i32) -> Result<(), i32> {
+    if b.push(v & 0xFF) < 0 { return Err(4); }
+    if b.push((v >> 8) & 0xFF) < 0 { return Err(4); }
+    Ok(())
+}
+
+fn push_u32_le(b: Buf, v: u32) -> Result<(), i32> {
+    let mask: u32 = 0xFF;
+    let s8: u32 = 8;
+    let s16: u32 = 16;
+    let s24: u32 = 24;
+    if b.push((v & mask) as i32) < 0 { return Err(4); }
+    if b.push(((v >> s8) & mask) as i32) < 0 { return Err(4); }
+    if b.push(((v >> s16) & mask) as i32) < 0 { return Err(4); }
+    if b.push(((v >> s24) & mask) as i32) < 0 { return Err(4); }
+    Ok(())
+}
+
+fn append_rec(wal: Buf, op: i32, key: str, val: i64) -> Result<(), i32> {
+    let kl = str_len(key);
+    if kl <= 0 || kl > 64 { return Err(2); }
+    if op != 1 && op != 2 { return Err(2); }
+    let vl = if op == 1 { 8 } else { 0 };
+    let start = wal.len();
+    let magic: u32 = 0x57414C31; // "WAL1" LE
+    push_u32_le(wal, magic)?;
+    if wal.push(op) < 0 { return Err(4); }
+    push_u16_le(wal, kl)?;
+    push_u16_le(wal, vl)?;
+    for i in 0..kl {
+        let kb = str_byte(key, i);
+        if kb == 0 { return Err(2); }
+        if wal.push(kb) < 0 { return Err(4); }
+    }
+    if op == 1 {
+        let bits = val as u64;
+        let lo = (bits & (0xFFFFFFFF as u64)) as u32;
+        let hi = ((bits >> (32 as u64)) & (0xFFFFFFFF as u64)) as u32;
+        push_u32_le(wal, lo)?;
+        push_u32_le(wal, hi)?;
+    }
+    let crc = crc32_buf_range(wal, start, wal.len());
+    push_u32_le(wal, crc)?;
+    Ok(())
+}
+
+fn magic_byte(i: i32) -> i32 {
+    if i == 0 { 0x31 }
+    else if i == 1 { 0x4C }
+    else if i == 2 { 0x41 }
+    else { 0x57 }
+}
+
+fn replay_wal(wal: Buf, vals: &mut Map<str, i64>, alive: &mut Map<str, i32>) -> Result<WalSummary, i32> {
+    let n = wal.len();
+    let mut pos = 0;
+    let mut puts = 0;
+    let mut dels = 0;
+    let mut trunc = false;
+    while pos < n {
+        let rem = n - pos;
+        if rem < 4 {
+            for j in 0..rem {
+                if wal.get(pos + j) != magic_byte(j) { return Err(1); }
+            }
+            trunc = true;
+            break;
+        }
+        for j in 0..4 {
+            if wal.get(pos + j) != magic_byte(j) { return Err(1); }
+        }
+        if rem < 13 {
+            trunc = true;
+            break;
+        }
+        let op = wal.get(pos + 4);
+        let kl = buf_u16_le(wal, pos + 5) as i32;
+        let vl = buf_u16_le(wal, pos + 7) as i32;
+        if op != 1 && op != 2 { return Err(2); }
+        if kl <= 0 || kl > 64 { return Err(2); }
+        if op == 1 && vl != 8 { return Err(2); }
+        if op == 2 && vl != 0 { return Err(2); }
+        let rec_len = 13 + kl + vl;
+        if rem < rec_len {
+            trunc = true;
+            break;
+        }
+        let crc_off = pos + 9 + kl + vl;
+        let want_crc = buf_u32_le(wal, crc_off) as u32;
+        let got_crc = crc32_buf_range(wal, pos, crc_off);
+        if got_crc != want_crc { return Err(3); }
+
+        let mut key = String::new();
+        for i in 0..kl {
+            let kb = wal.get(pos + 9 + i);
+            if kb == 0 { return Err(2); }
+            key.push_byte(kb);
+        }
+        if op == 1 {
+            let voff = pos + 9 + kl;
+            let lo = (buf_u32_le(wal, voff) as u64) & (0xFFFFFFFF as u64);
+            let hi = (buf_u32_le(wal, voff + 4) as u64) & (0xFFFFFFFF as u64);
+            let v = ((hi << (32 as u64)) | lo) as i64;
+            vals.insert(key.as_str(), v);
+            alive.insert(key.as_str(), 1);
+            puts += 1;
+        } else {
+            alive.insert(key.as_str(), 0);
+            dels += 1;
+        }
+        pos += rec_len;
+    }
+    Ok(WalSummary {
+        puts: puts,
+        dels: dels,
+        applied: puts + dels,
+        valid_end: pos,
+        truncated_tail: trunc,
+    })
+}
+
+fn sum_err(r: Result<WalSummary, i32>) -> i32 {
+    match r { Ok(_) => 0, Err(e) => e }
+}
+
+fn must_sum(r: Result<WalSummary, i32>) -> WalSummary {
+    assert(r.is_ok());
+    r.unwrap_or(WalSummary { puts: 0, dels: 0, applied: 0, valid_end: 0, truncated_tail: false })
+}
+
+fn copy_prefix(src: Buf, len: i32) -> Buf {
+    let dst = buf_new(len + 16);
+    for i in 0..len { assert(dst.push(src.get(i)) >= 0); }
+    dst
+}
+
+fn main() -> i32 {
+    // Canonical IEEE CRC-32 self-check.
+    let canon: u32 = 0xCBF43926;
+    let zero_u: u32 = 0;
+    assert(crc32_str("") == zero_u);
+    assert(crc32_str("123456789") == canon);
+
+    // Build real WAL with overwrite, negative i64, i64::MAX, DEL, and follow-up PUT.
+    let max_i64: i64 = (922337203685477580 as i64) * (10 as i64) + (7 as i64);
+    let wal = buf_new(512);
+    defer { wal.free(); }
+    assert(append_rec(wal, 1, "a", 100 as i64).is_ok());
+    assert(append_rec(wal, 1, "b", -42 as i64).is_ok());
+    assert(append_rec(wal, 1, "a", 250 as i64).is_ok());
+    assert(append_rec(wal, 1, "max", max_i64).is_ok());
+    assert(append_rec(wal, 2, "b", 0 as i64).is_ok());
+    let prefix_len = wal.len();
+    assert(append_rec(wal, 1, "c", 7 as i64).is_ok());
+    let full_len = wal.len();
+
+    // Full replay check.
+    let mut vals = Map::new::<str, i64>();
+    let mut alive = Map::new::<str, i32>();
+    let sm = must_sum(replay_wal(wal, &mut vals, &mut alive));
+    assert(sm.puts == 5 && sm.dels == 1 && sm.applied == 6);
+    assert(!sm.truncated_tail);
+    assert(sm.valid_end == full_len);
+    assert(vals.get("a").unwrap_or(0 as i64) == (250 as i64));
+    assert(vals.get("max").unwrap_or(0 as i64) == max_i64);
+    assert(vals.get("c").unwrap_or(0 as i64) == (7 as i64));
+    assert(alive.get_or("a", -1) == 1 && alive.get_or("b", -1) == 0 && alive.get_or("c", -1) == 1);
+
+    // Partial-tail crash recovery at 4 cut points inside final record.
+    let cuts = [full_len - 1, full_len - 6, prefix_len + 6, prefix_len + 2];
+    for i in 0..4 {
+        let p = copy_prefix(wal, cuts[i]);
+        defer { p.free(); }
+        let mut pv = Map::new::<str, i64>();
+        let mut pa = Map::new::<str, i32>();
+        let ps = must_sum(replay_wal(p, &mut pv, &mut pa));
+        assert(ps.truncated_tail);
+        assert(ps.valid_end == prefix_len && ps.applied == 5);
+        assert(pa.get_or("c", -1) == -1);
+    }
+
+    // Tampered record checks: magic (Err 1), op/len (Err 2), key/val/CRC (Err 3), atomic state.
+    let tm = copy_prefix(wal, full_len);
+    defer { tm.free(); }
+    assert(tm.set(prefix_len, 0xFF) >= 0);
+    let mut tv = Map::new::<str, i64>();
+    let mut ta = Map::new::<str, i32>();
+    assert(sum_err(replay_wal(tm, &mut tv, &mut ta)) == 1);
+    assert(ta.get_or("c", -1) == -1);
+
+    assert(tm.set(prefix_len, 0x31) >= 0);
+    assert(tm.set(prefix_len + 4, 9) >= 0);
+    assert(sum_err(replay_wal(tm, &mut tv, &mut ta)) == 2);
+    assert(tm.set(prefix_len + 4, 1) >= 0);
+    assert(tm.set(prefix_len + 5, 0) >= 0); // kl == 0
+    assert(sum_err(replay_wal(tm, &mut tv, &mut ta)) == 2);
+    assert(tm.set(prefix_len + 5, 1) >= 0);
+    assert(tm.set(prefix_len + 7, 4) >= 0); // PUT vl != 8
+    assert(sum_err(replay_wal(tm, &mut tv, &mut ta)) == 2);
+    assert(tm.set(prefix_len + 7, 8) >= 0);
+
+    let mut tv2 = Map::new::<str, i64>();
+    let mut ta2 = Map::new::<str, i32>();
+    assert(tm.set(prefix_len + 9, 100) >= 0); // flip key 'c' -> 'd'
+    assert(sum_err(replay_wal(tm, &mut tv2, &mut ta2)) == 3);
+    assert(ta2.get_or("c", -1) == -1 && ta2.get_or("d", -1) == -1);
+    assert(tm.set(prefix_len + 9, 99) >= 0);
+    assert(tm.set(prefix_len + 10, 99) >= 0); // flip value byte
+    assert(sum_err(replay_wal(tm, &mut tv2, &mut ta2)) == 3);
+    assert(tm.set(prefix_len + 10, 7) >= 0);
+    assert(tm.set(full_len - 1, tm.get(full_len - 1) ^ 1) >= 0); // flip CRC byte
+    assert(sum_err(replay_wal(tm, &mut tv2, &mut ta2)) == 3);
+    assert(ta2.get_or("c", -1) == -1);
+
+    // Embedded NUL key rejected even with valid CRC (Err 2).
+    let nul_wal = buf_new(64);
+    defer { nul_wal.free(); }
+    assert(push_u32_le(nul_wal, 0x57414C31 as u32).is_ok());
+    assert(nul_wal.push(2) >= 0); // DEL
+    assert(push_u16_le(nul_wal, 2).is_ok());
+    assert(push_u16_le(nul_wal, 0).is_ok());
+    assert(nul_wal.push(97) >= 0 && nul_wal.push(0) >= 0); // "a\0"
+    let nul_crc = crc32_buf_range(nul_wal, 0, nul_wal.len());
+    assert(push_u32_le(nul_wal, nul_crc).is_ok());
+    let mut nv = Map::new::<str, i64>();
+    let mut na = Map::new::<str, i32>();
+    assert(sum_err(replay_wal(nul_wal, &mut nv, &mut na)) == 2);
+
+    // 100-iter stress loop (> STING_BUF_MAX=64).
+    for i in 0..100 {
+        let b = buf_new(128);
+        defer { b.free(); }
+        assert(append_rec(b, 1, "k", (i as i64) * (-3 as i64)).is_ok());
+        let mut sv = Map::new::<str, i64>();
+        let mut sa = Map::new::<str, i32>();
+        let ss = must_sum(replay_wal(b, &mut sv, &mut sa));
+        assert(ss.applied == 1);
+        assert(!ss.truncated_tail);
+        assert(sv.get("k").unwrap_or(0 as i64) == (i as i64) * (-3 as i64));
+    }
+
+    print_str("KV_WAL PASS\n");
+    0
+}

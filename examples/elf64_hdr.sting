@@ -1,0 +1,195 @@
+// examples/elf64_hdr.sting
+// Offline defensive ELF64 little-endian header validator over `Buf`.
+// Exercises: `Buf` (`buf_new`, `buf_u16_le`, `buf_u32_le`, `buf_put_u16_le`,
+// `buf_put_u32_le`, `b.get`, `b.set`, `b.push`, `b.len`), `defer { b.free(); }`,
+// `copy struct Elf64Hdr`, `Result<Elf64Hdr, i32>`, exhaustive negative tests,
+// and a 100-iter stress loop confirming zero `Buf` handle leaks (`STING_BUF_MAX=64`).
+// Error codes: 1 = truncated (< 64B), 2 = bad magic, 3 = bad class (!= ELFCLASS64),
+//   4 = bad endian (!= ELFDATA2LSB), 5 = bad EI_VERSION, 6 = bad e_type,
+//   7 = unsupported e_machine, 8 = bad e_version, 9 = bad e_ehsize,
+//   10 = bad e_phentsize/e_shentsize, 11 = e_shstrndx >= e_shnum,
+//   12 = program header table overlaps ELF header (phoff < 64).
+
+copy struct Elf64Hdr {
+    e_type: i32,
+    e_machine: i32,
+    e_version: i64,
+    e_entry_lo: i64,
+    e_entry_hi: i64,
+    e_phoff_lo: i64,
+    e_phoff_hi: i64,
+    e_ehsize: i32,
+    e_phentsize: i32,
+    e_phnum: i32,
+    e_shentsize: i32,
+    e_shnum: i32,
+    e_shstrndx: i32,
+}
+
+fn hdr_err(r: Result<Elf64Hdr, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn must_hdr(r: Result<Elf64Hdr, i32>) -> Elf64Hdr {
+    assert(r.is_ok());
+    r.unwrap_or(Elf64Hdr {
+        e_type: 0, e_machine: 0, e_version: 0,
+        e_entry_lo: 0, e_entry_hi: 0, e_phoff_lo: 0, e_phoff_hi: 0,
+        e_ehsize: 0, e_phentsize: 0, e_phnum: 0,
+        e_shentsize: 0, e_shnum: 0, e_shstrndx: 0,
+    })
+}
+
+fn parse_elf64(b: Buf) -> Result<Elf64Hdr, i32> {
+    if b.len() < 64 { return Err(1); }
+    if b.get(0) != 0x7F || b.get(1) != 69 || b.get(2) != 76 || b.get(3) != 70 {
+        return Err(2);
+    }
+    if b.get(4) != 2 { return Err(3); }
+    if b.get(5) != 1 { return Err(4); }
+    if b.get(6) != 1 { return Err(5); }
+
+    let e_type = buf_u16_le(b, 16) as i32;
+    if e_type < 1 || e_type > 4 { return Err(6); }
+    let e_machine = buf_u16_le(b, 18) as i32;
+    if e_machine != 62 && e_machine != 183 && e_machine != 243 { return Err(7); }
+    let e_version = buf_u32_le(b, 20);
+    if e_version != (1 as i64) { return Err(8); }
+
+    let e_entry_lo = buf_u32_le(b, 24);
+    let e_entry_hi = buf_u32_le(b, 28);
+    let e_phoff_lo = buf_u32_le(b, 32);
+    let e_phoff_hi = buf_u32_le(b, 36);
+    let e_ehsize = buf_u16_le(b, 52) as i32;
+    let e_phentsize = buf_u16_le(b, 54) as i32;
+    let e_phnum = buf_u16_le(b, 56) as i32;
+    let e_shentsize = buf_u16_le(b, 58) as i32;
+    let e_shnum = buf_u16_le(b, 60) as i32;
+    let e_shstrndx = buf_u16_le(b, 62) as i32;
+
+    if e_ehsize != 64 { return Err(9); }
+    if e_phnum > 0 && e_phentsize != 56 { return Err(10); }
+    if e_shnum > 0 && e_shentsize != 64 { return Err(10); }
+    if e_shnum > 0 && e_shstrndx >= e_shnum { return Err(11); }
+    if e_phnum > 0 && e_phoff_hi == (0 as i64) && e_phoff_lo < (64 as i64) { return Err(12); }
+
+    Ok(Elf64Hdr {
+        e_type: e_type,
+        e_machine: e_machine,
+        e_version: e_version,
+        e_entry_lo: e_entry_lo,
+        e_entry_hi: e_entry_hi,
+        e_phoff_lo: e_phoff_lo,
+        e_phoff_hi: e_phoff_hi,
+        e_ehsize: e_ehsize,
+        e_phentsize: e_phentsize,
+        e_phnum: e_phnum,
+        e_shentsize: e_shentsize,
+        e_shnum: e_shnum,
+        e_shstrndx: e_shstrndx,
+    })
+}
+
+fn fill_elf64(b: Buf, e_type: u32, e_machine: u32, phnum: u32, shnum: u32, shstrndx: u32) {
+    for _ in 0..64 { assert(b.push(0) >= 0); }
+    assert(b.set(0, 0x7F) >= 0);
+    assert(b.set(1, 69) >= 0); // 'E'
+    assert(b.set(2, 76) >= 0); // 'L'
+    assert(b.set(3, 70) >= 0); // 'F'
+    assert(b.set(4, 2) >= 0);  // ELFCLASS64
+    assert(b.set(5, 1) >= 0);  // ELFDATA2LSB
+    assert(b.set(6, 1) >= 0);  // EV_CURRENT
+    assert(buf_put_u16_le(b, 16, e_type) >= 0);
+    assert(buf_put_u16_le(b, 18, e_machine) >= 0);
+    assert(buf_put_u32_le(b, 20, 1 as u32) >= 0);
+    assert(buf_put_u32_le(b, 24, 0x401000 as u32) >= 0);
+    assert(buf_put_u32_le(b, 32, if phnum > (0 as u32) { 64 as u32 } else { 0 as u32 }) >= 0);
+    assert(buf_put_u16_le(b, 52, 64 as u32) >= 0);
+    assert(buf_put_u16_le(b, 54, if phnum > (0 as u32) { 56 as u32 } else { 0 as u32 }) >= 0);
+    assert(buf_put_u16_le(b, 56, phnum) >= 0);
+    assert(buf_put_u16_le(b, 58, if shnum > (0 as u32) { 64 as u32 } else { 0 as u32 }) >= 0);
+    assert(buf_put_u16_le(b, 60, shnum) >= 0);
+    assert(buf_put_u16_le(b, 62, shstrndx) >= 0);
+}
+
+fn check_mutated(off: i32, val: i32, want_err: i32) {
+    let b = buf_new(64);
+    defer { b.free(); }
+    fill_elf64(b, 3 as u32, 62 as u32, 2 as u32, 13 as u32, 12 as u32);
+    assert(b.set(off, val) >= 0);
+    assert(hdr_err(parse_elf64(b)) == want_err);
+}
+
+fn test_valid() {
+    let b1 = buf_new(128);
+    defer { b1.free(); }
+    fill_elf64(b1, 3 as u32, 62 as u32, 2 as u32, 13 as u32, 12 as u32);
+    for _ in 0..64 { assert(b1.push(0) >= 0); } // trailing payload bytes allowed
+    let h1 = must_hdr(parse_elf64(b1));
+    assert(h1.e_type == 3 && h1.e_machine == 62);
+    assert(h1.e_version == (1 as i64) && h1.e_entry_lo == (0x401000 as i64));
+    assert(h1.e_phoff_lo == (64 as i64) && h1.e_phnum == 2 && h1.e_shnum == 13 && h1.e_shstrndx == 12);
+
+    let b2 = buf_new(64);
+    defer { b2.free(); }
+    fill_elf64(b2, 2 as u32, 183 as u32, 1 as u32, 5 as u32, 4 as u32);
+    let h2 = must_hdr(parse_elf64(b2));
+    assert(h2.e_type == 2 && h2.e_machine == 183);
+
+    let b3 = buf_new(64);
+    defer { b3.free(); }
+    fill_elf64(b3, 1 as u32, 243 as u32, 0 as u32, 0 as u32, 0 as u32);
+    let h3 = must_hdr(parse_elf64(b3));
+    assert(h3.e_type == 1 && h3.e_machine == 243 && h3.e_phnum == 0 && h3.e_shnum == 0);
+}
+
+fn test_invalid() {
+    let empty = buf_new(16);
+    defer { empty.free(); }
+    assert(hdr_err(parse_elf64(empty)) == 1);
+
+    let short = buf_new(64);
+    defer { short.free(); }
+    for _ in 0..63 { assert(short.push(0) >= 0); }
+    assert(hdr_err(parse_elf64(short)) == 1);
+
+    check_mutated(0, 0x7E, 2);
+    check_mutated(1, 88, 2);
+    check_mutated(2, 88, 2);
+    check_mutated(3, 88, 2);
+    check_mutated(4, 1, 3);   // ELF32
+    check_mutated(5, 2, 4);   // big-endian
+    check_mutated(6, 0, 5);   // bad EI_VERSION
+    check_mutated(16, 5, 6);  // bad e_type
+    check_mutated(18, 3, 7);  // x86-32 unsupported
+    check_mutated(20, 2, 8);  // bad e_version
+    check_mutated(52, 52, 9); // bad e_ehsize
+    check_mutated(54, 32, 10); // bad e_phentsize
+    check_mutated(58, 40, 10); // bad e_shentsize
+    check_mutated(62, 13, 11); // shstrndx == shnum
+
+    let overlap = buf_new(64);
+    defer { overlap.free(); }
+    fill_elf64(overlap, 3 as u32, 62 as u32, 2 as u32, 13 as u32, 12 as u32);
+    assert(buf_put_u32_le(overlap, 32, 32 as u32) >= 0);
+    assert(hdr_err(parse_elf64(overlap)) == 12);
+}
+
+fn main() -> i32 {
+    test_valid();
+    test_invalid();
+    // 100-iter stress loop (> STING_BUF_MAX=64) proving defer { b.free(); } reclaims.
+    for i in 0..100 {
+        let b = buf_new(64);
+        defer { b.free(); }
+        let mach = if i % 3 == 0 { 62 as u32 } else if i % 3 == 1 { 183 as u32 } else { 243 as u32 };
+        fill_elf64(b, 3 as u32, mach, 1 as u32, 4 as u32, 3 as u32);
+        let h = must_hdr(parse_elf64(b));
+        assert(h.e_machine == (mach as i32));
+    }
+    print_str("ELF64_HDR PASS\n");
+    0
+}

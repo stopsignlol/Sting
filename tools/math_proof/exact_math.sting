@@ -1,0 +1,1479 @@
+//! Pure-Sting Exact Mathematical Computation Engine & Self-Test Suite.
+//!
+//! Zero external dependencies; uses only the currently compiled Sting subset
+//! (`i32`, `str`, `Buf`, `struct`, `&T`/`&mut T`, `%`, `break`/`continue`).
+//!
+//! Components:
+//!   1. Overflow-safe checked `i32` arithmetic (`ck_add`, `ck_sub`, `ck_mul`,
+//!      `ck_div`, `ck_neg`, `ck_abs`, `ck_gcd`) returning status structs -- never
+//!      wraps or traps on `i32::MIN` / `i32::MAX` boundaries.
+//!   2. Exact normalized rational arithmetic (`Rat { num: i32, den: i32 }`)
+//!      with positive denominator, GCD normalization, checked `+`, `-`, `*`,
+//!      `/`, `neg`, `abs`, `==`, and exact `<` / `cmp`.
+//!   3. Exact sparse univariate/bivariate polynomial engine over `i32` stored
+//!      in bounded `Buf` (12 bytes/term: `ex`, `ey`, `coeff` as lossless LE
+//!      `i32`). Supports `add`, `sub`, `neg`, `mul`, `normalize`, `eq`,
+//!      `deriv_x`, `deriv_y`, exact univariate Horner evaluation, and exact
+//!      bivariate evaluation.
+//!   4. Exact symbolic simplifier over bounded expression ASTs in `Buf`
+//!      (16 bytes/node). Applies constant folding, `x + 0 -> x`, `0 + x -> x`,
+//!      `x - 0 -> x`, `0 - x -> -x`, `x * 1 -> x`, `1 * x -> x`, `x * 0 -> 0`,
+//!      `0 * x -> 0`, `x - x -> 0`, `--x -> x`, and canonical like-term
+//!      collection via polynomial normalization.
+//!   5. Exact modular arithmetic & number theory: `mod_norm`, overflow-free
+//!      `mod_mul`, `mod_pow`, `is_prime`, `extended_gcd` (Bezout invariant
+//!      verified), and `mod_inv` (verified with `a * inv % m == 1`).
+//!
+//! Status codes (all result structs):
+//!   0   ok
+//!  -1   overflow / invalid range (`i32` boundary)
+//!  -2   division by zero / invalid modulus / non-invertible
+//!  -3   capacity or `Buf` handle error
+//!  -4   structural mismatch (e.g. non-univariate Horner input)
+//!
+//! Run `exact_math` binary -- exits 0 iff every self-test passes.
+
+extern "C" fn putchar(c: i32) -> i32;
+
+// ---------------------------------------------------------------------------
+// Section 1: Constants & Checked i32 Arithmetic
+// ---------------------------------------------------------------------------
+
+pub fn i32_min() -> i32 {
+    return -2147483647 - 1;
+}
+
+pub fn i32_max() -> i32 {
+    return 2147483647;
+}
+
+pub struct I32Res {
+    status: i32,
+    val: i32,
+}
+
+fn ok_i32(v: i32) -> I32Res {
+    return I32Res { status: 0, val: v };
+}
+
+fn err_i32(code: i32) -> I32Res {
+    return I32Res { status: code, val: 0 };
+}
+
+pub fn ck_neg(a: i32) -> I32Res {
+    if a == i32_min() {
+        return err_i32(-1);
+    }
+    return ok_i32(-a);
+}
+
+pub fn ck_abs(a: i32) -> I32Res {
+    if a == i32_min() {
+        return err_i32(-1);
+    }
+    if a < 0 {
+        return ok_i32(-a);
+    }
+    return ok_i32(a);
+}
+
+pub fn ck_add(a: i32, b: i32) -> I32Res {
+    if b > 0 && a > i32_max() - b {
+        return err_i32(-1);
+    }
+    if b < 0 && a < i32_min() - b {
+        return err_i32(-1);
+    }
+    return ok_i32(a + b);
+}
+
+pub fn ck_sub(a: i32, b: i32) -> I32Res {
+    if b < 0 && a > i32_max() + b {
+        return err_i32(-1);
+    }
+    if b > 0 && a < i32_min() + b {
+        return err_i32(-1);
+    }
+    return ok_i32(a - b);
+}
+
+pub fn ck_mul(a: i32, b: i32) -> I32Res {
+    if a == 0 || b == 0 {
+        return ok_i32(0);
+    }
+    if a > 0 {
+        if b > 0 {
+            if a > i32_max() / b {
+                return err_i32(-1);
+            }
+        } else {
+            if b < i32_min() / a {
+                return err_i32(-1);
+            }
+        }
+    } else {
+        if b > 0 {
+            if a < i32_min() / b {
+                return err_i32(-1);
+            }
+        } else {
+            if a < i32_max() / b {
+                return err_i32(-1);
+            }
+        }
+    }
+    return ok_i32(a * b);
+}
+
+pub fn ck_div(a: i32, b: i32) -> I32Res {
+    if b == 0 {
+        return err_i32(-2);
+    }
+    if a == i32_min() && b == -1 {
+        return err_i32(-1);
+    }
+    return ok_i32(a / b);
+}
+
+/// Checked non-negative GCD of two `i32` values.
+/// Returns status -1 if `gcd(i32_min, 0)` or `gcd(i32_min, i32_min)` exceeds `i32::MAX`.
+pub fn ck_gcd(a: i32, b: i32) -> I32Res {
+    if a == 0 && b == 0 {
+        return ok_i32(0);
+    }
+    if a == 0 {
+        return ck_abs(b);
+    }
+    if b == 0 {
+        return ck_abs(a);
+    }
+    // Use negative magnitudes internally so `i32::MIN` never overflows during remainder steps.
+    let mut x: i32 = a;
+    if x > 0 {
+        x = -x;
+    }
+    let mut y: i32 = b;
+    if y > 0 {
+        y = -y;
+    }
+    while y != 0 {
+        // Both x and y are strictly negative here, so x % y is in (y, 0].
+        let r: i32 = x % y;
+        x = y;
+        y = r;
+    }
+    if x == i32_min() {
+        return err_i32(-1);
+    }
+    return ok_i32(-x);
+}
+
+// ---------------------------------------------------------------------------
+// Section 2: Lossless Little-Endian i32 Codec over Byte `Buf`
+// ---------------------------------------------------------------------------
+
+fn buf_push_i32(b: Buf, v: i32) -> i32 {
+    let mut b0: i32 = 0;
+    let mut b1: i32 = 0;
+    let mut b2: i32 = 0;
+    let mut b3: i32 = 0;
+    if v >= 0 {
+        b0 = v % 256;
+        let q1: i32 = v / 256;
+        b1 = q1 % 256;
+        let q2: i32 = q1 / 256;
+        b2 = q2 % 256;
+        b3 = q2 / 256;
+    } else if v == i32_min() {
+        b3 = 128;
+    } else {
+        // Shift into [0, 2^31 - 2] without overflow, then add 1 with carry and set sign bit.
+        let u: i32 = v + i32_max();
+        let s0: i32 = (u % 256) + 1;
+        b0 = s0 % 256;
+        let c0: i32 = s0 / 256;
+        let q1: i32 = u / 256;
+        let s1: i32 = (q1 % 256) + c0;
+        b1 = s1 % 256;
+        let c1: i32 = s1 / 256;
+        let q2: i32 = q1 / 256;
+        let s2: i32 = (q2 % 256) + c1;
+        b2 = s2 % 256;
+        let c2: i32 = s2 / 256;
+        b3 = (q2 / 256) + c2 + 128;
+    }
+    if buf_push(b, b0) != 0 { return -3; }
+    if buf_push(b, b1) != 0 { return -3; }
+    if buf_push(b, b2) != 0 { return -3; }
+    if buf_push(b, b3) != 0 { return -3; }
+    return 0;
+}
+
+fn buf_set_i32(b: Buf, off: i32, v: i32) -> i32 {
+    let mut b0: i32 = 0;
+    let mut b1: i32 = 0;
+    let mut b2: i32 = 0;
+    let mut b3: i32 = 0;
+    if v >= 0 {
+        b0 = v % 256;
+        let q1: i32 = v / 256;
+        b1 = q1 % 256;
+        let q2: i32 = q1 / 256;
+        b2 = q2 % 256;
+        b3 = q2 / 256;
+    } else if v == i32_min() {
+        b3 = 128;
+    } else {
+        let u: i32 = v + i32_max();
+        let s0: i32 = (u % 256) + 1;
+        b0 = s0 % 256;
+        let c0: i32 = s0 / 256;
+        let q1: i32 = u / 256;
+        let s1: i32 = (q1 % 256) + c0;
+        b1 = s1 % 256;
+        let c1: i32 = s1 / 256;
+        let q2: i32 = q1 / 256;
+        let s2: i32 = (q2 % 256) + c1;
+        b2 = s2 % 256;
+        let c2: i32 = s2 / 256;
+        b3 = (q2 / 256) + c2 + 128;
+    }
+    if buf_set(b, off, b0) != 0 { return -3; }
+    if buf_set(b, off + 1, b1) != 0 { return -3; }
+    if buf_set(b, off + 2, b2) != 0 { return -3; }
+    if buf_set(b, off + 3, b3) != 0 { return -3; }
+    return 0;
+}
+
+fn buf_get_i32(b: Buf, off: i32) -> I32Res {
+    let b0: i32 = buf_get(b, off);
+    let b1: i32 = buf_get(b, off + 1);
+    let b2: i32 = buf_get(b, off + 2);
+    let b3: i32 = buf_get(b, off + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 {
+        return err_i32(-3);
+    }
+    if b3 < 128 {
+        return ok_i32(((b3 * 256 + b2) * 256 + b1) * 256 + b0);
+    }
+    if b3 == 128 && b2 == 0 && b1 == 0 && b0 == 0 {
+        return ok_i32(i32_min());
+    }
+    let hi: i32 = ((b3 - 128) * 256 + b2) * 256 + b1;
+    let mut u: i32 = 0;
+    if b0 == 0 {
+        u = (hi - 1) * 256 + 255;
+    } else {
+        u = hi * 256 + (b0 - 1);
+    }
+    return ok_i32(u - i32_max());
+}
+
+// ---------------------------------------------------------------------------
+// Section 3: Exact Checked Rational Arithmetic
+// ---------------------------------------------------------------------------
+
+pub struct Rat {
+    num: i32,
+    den: i32,
+}
+
+pub struct RatRes {
+    status: i32,
+    val: Rat,
+}
+
+fn ok_rat(n: i32, d: i32) -> RatRes {
+    return RatRes { status: 0, val: Rat { num: n, den: d } };
+}
+
+fn err_rat(code: i32) -> RatRes {
+    return RatRes { status: code, val: Rat { num: 0, den: 1 } };
+}
+
+/// Construct a normalized rational `num / den` with `den > 0` and `gcd(|num|, den) == 1`.
+pub fn rat_new(num: i32, den: i32) -> RatRes {
+    if den == 0 {
+        return err_rat(-2);
+    }
+    if num == 0 {
+        return ok_rat(0, 1);
+    }
+    let mut n: i32 = num;
+    let mut d: i32 = den;
+    if d < 0 {
+        if n == i32_min() || d == i32_min() {
+            // Special case: gcd might still bring both into range if even.
+            if d == i32_min() && n == i32_min() {
+                return ok_rat(1, 1);
+            }
+            return err_rat(-1);
+        }
+        n = -n;
+        d = -d;
+    }
+    let gr: I32Res = ck_gcd(n, d);
+    if gr.status != 0 {
+        return err_rat(gr.status);
+    }
+    let g: i32 = gr.val;
+    return ok_rat(n / g, d / g);
+}
+
+pub fn rat_from_i32(n: i32) -> Rat {
+    return Rat { num: n, den: 1 };
+}
+
+pub fn rat_neg(a: Rat) -> RatRes {
+    let nr: I32Res = ck_neg(a.num);
+    if nr.status != 0 {
+        return err_rat(nr.status);
+    }
+    return ok_rat(nr.val, a.den);
+}
+
+pub fn rat_abs(a: Rat) -> RatRes {
+    let ar: I32Res = ck_abs(a.num);
+    if ar.status != 0 {
+        return err_rat(ar.status);
+    }
+    return ok_rat(ar.val, a.den);
+}
+
+pub fn rat_add(a: Rat, b: Rat) -> RatRes {
+    if a.den <= 0 || b.den <= 0 {
+        return err_rat(-2);
+    }
+    let gr: I32Res = ck_gcd(a.den, b.den);
+    if gr.status != 0 {
+        return err_rat(gr.status);
+    }
+    let g: i32 = gr.val;
+    let da: i32 = a.den / g;
+    let db: i32 = b.den / g;
+    let p1: I32Res = ck_mul(a.num, db);
+    if p1.status != 0 { return err_rat(p1.status); }
+    let p2: I32Res = ck_mul(b.num, da);
+    if p2.status != 0 { return err_rat(p2.status); }
+    let nr: I32Res = ck_add(p1.val, p2.val);
+    if nr.status != 0 { return err_rat(nr.status); }
+    let dr: I32Res = ck_mul(da, b.den);
+    if dr.status != 0 { return err_rat(dr.status); }
+    return rat_new(nr.val, dr.val);
+}
+
+pub fn rat_sub(a: Rat, b: Rat) -> RatRes {
+    let nb: RatRes = rat_neg(b);
+    if nb.status != 0 {
+        return err_rat(nb.status);
+    }
+    return rat_add(a, nb.val);
+}
+
+pub fn rat_mul(a: Rat, b: Rat) -> RatRes {
+    if a.den <= 0 || b.den <= 0 {
+        return err_rat(-2);
+    }
+    if a.num == 0 || b.num == 0 {
+        return ok_rat(0, 1);
+    }
+    // Cross-reduce before multiplying to minimize intermediate overflow.
+    let g1r: I32Res = ck_gcd(a.num, b.den);
+    if g1r.status != 0 { return err_rat(g1r.status); }
+    let g2r: I32Res = ck_gcd(b.num, a.den);
+    if g2r.status != 0 { return err_rat(g2r.status); }
+    let g1: i32 = g1r.val;
+    let g2: i32 = g2r.val;
+    let nr: I32Res = ck_mul(a.num / g1, b.num / g2);
+    if nr.status != 0 { return err_rat(nr.status); }
+    let dr: I32Res = ck_mul(a.den / g2, b.den / g1);
+    if dr.status != 0 { return err_rat(dr.status); }
+    return rat_new(nr.val, dr.val);
+}
+
+pub fn rat_div(a: Rat, b: Rat) -> RatRes {
+    if b.num == 0 {
+        return err_rat(-2);
+    }
+    let inv: RatRes = rat_new(b.den, b.num);
+    if inv.status != 0 {
+        return err_rat(inv.status);
+    }
+    return rat_mul(a, inv.val);
+}
+
+pub fn rat_eq(a: Rat, b: Rat) -> I32Res {
+    let ra: RatRes = rat_new(a.num, a.den);
+    if ra.status != 0 { return err_i32(ra.status); }
+    let rb: RatRes = rat_new(b.num, b.den);
+    if rb.status != 0 { return err_i32(rb.status); }
+    if ra.val.num == rb.val.num && ra.val.den == rb.val.den {
+        return ok_i32(1);
+    }
+    return ok_i32(0);
+}
+
+/// Compare two normalized rationals. Returns -1 (`a < b`), 0 (`a == b`), 1 (`a > b`).
+/// Falls back to exact sign comparison or checked subtraction on large magnitudes.
+pub fn rat_cmp(a: Rat, b: Rat) -> I32Res {
+    let ra: RatRes = rat_new(a.num, a.den);
+    if ra.status != 0 { return err_i32(ra.status); }
+    let rb: RatRes = rat_new(b.num, b.den);
+    if rb.status != 0 { return err_i32(rb.status); }
+    if ra.val.num == rb.val.num && ra.val.den == rb.val.den {
+        return ok_i32(0);
+    }
+    if ra.val.num < 0 && rb.val.num >= 0 {
+        return ok_i32(-1);
+    }
+    if ra.val.num >= 0 && rb.val.num < 0 {
+        return ok_i32(1);
+    }
+    // Same sign: try reduced cross multiplication first.
+    let g1r: I32Res = ck_gcd(ra.val.num, rb.val.num);
+    let g2r: I32Res = ck_gcd(ra.val.den, rb.val.den);
+    if g1r.status == 0 && g2r.status == 0 && g1r.val > 0 && g2r.val > 0 {
+        let lhs: I32Res = ck_mul(ra.val.num / g1r.val, rb.val.den / g2r.val);
+        let rhs: I32Res = ck_mul(rb.val.num / g1r.val, ra.val.den / g2r.val);
+        if lhs.status == 0 && rhs.status == 0 {
+            if lhs.val < rhs.val { return ok_i32(-1); }
+            if lhs.val > rhs.val { return ok_i32(1); }
+            return ok_i32(0);
+        }
+    }
+    // Fallback: exact continued-fraction step comparison (zero overflow!).
+    let mut sign: i32 = 1;
+    let mut an: i32 = ra.val.num;
+    let mut ad: i32 = ra.val.den;
+    let mut bn: i32 = rb.val.num;
+    let mut bd: i32 = rb.val.den;
+    if an < 0 {
+        // Both negative: flip order and compare positive magnitudes.
+        if an == i32_min() || bn == i32_min() {
+            return err_i32(-1);
+        }
+        an = -an;
+        bn = -bn;
+        sign = -1;
+    }
+    let mut iters: i32 = 0;
+    while iters < 64 {
+        let qa: i32 = an / ad;
+        let qb: i32 = bn / bd;
+        if qa < qb { return ok_i32(-sign); }
+        if qa > qb { return ok_i32(sign); }
+        let ra_rem: i32 = an % ad;
+        let rb_rem: i32 = bn % bd;
+        if ra_rem == 0 && rb_rem == 0 { return ok_i32(0); }
+        if ra_rem == 0 { return ok_i32(-sign); }
+        if rb_rem == 0 { return ok_i32(sign); }
+        // Compare 1 / (ad / ra_rem) vs 1 / (bd / rb_rem) -> swap & flip sign.
+        let old_ad: i32 = ad;
+        let old_bd: i32 = bd;
+        an = old_bd;
+        ad = rb_rem;
+        bn = old_ad;
+        bd = ra_rem;
+        iters = iters + 1;
+    }
+    return err_i32(-1);
+}
+
+pub fn rat_lt(a: Rat, b: Rat) -> I32Res {
+    let cr: I32Res = rat_cmp(a, b);
+    if cr.status != 0 { return err_i32(cr.status); }
+    if cr.val < 0 { return ok_i32(1); }
+    return ok_i32(0);
+}
+
+// ---------------------------------------------------------------------------
+// Section 4: Exact Univariate/Bivariate Polynomials in Bounded `Buf`
+// ---------------------------------------------------------------------------
+// Layout: sequence of 12-byte records `(ex: i32, ey: i32, coeff: i32)`.
+// Normalized invariant:
+//   - strictly ascending lexicographic order by `(ex, ey)`
+//   - all `ex >= 0`, `ey >= 0`
+//   - all `coeff != 0`
+
+pub fn poly_new(max_terms: i32) -> Buf {
+    return buf_new(max_terms * 12);
+}
+
+pub fn poly_term_count(p: Buf) -> i32 {
+    let n: i32 = buf_len(p);
+    if n < 0 { return -3; }
+    return n / 12;
+}
+
+fn poly_get_ex(p: Buf, i: i32) -> I32Res { return buf_get_i32(p, i * 12); }
+fn poly_get_ey(p: Buf, i: i32) -> I32Res { return buf_get_i32(p, i * 12 + 4); }
+fn poly_get_c(p: Buf, i: i32) -> I32Res { return buf_get_i32(p, i * 12 + 8); }
+
+fn poly_set_term(p: Buf, i: i32, ex: i32, ey: i32, c: i32) -> i32 {
+    if buf_set_i32(p, i * 12, ex) != 0 { return -3; }
+    if buf_set_i32(p, i * 12 + 4, ey) != 0 { return -3; }
+    if buf_set_i32(p, i * 12 + 8, c) != 0 { return -3; }
+    return 0;
+}
+
+pub fn poly_push_term(p: Buf, ex: i32, ey: i32, c: i32) -> i32 {
+    if ex < 0 || ey < 0 { return -1; }
+    if c == 0 { return 0; }
+    if buf_push_i32(p, ex) != 0 { return -3; }
+    if buf_push_i32(p, ey) != 0 { return -3; }
+    if buf_push_i32(p, c) != 0 { return -3; }
+    return 0;
+}
+
+fn mono_cmp(ex1: i32, ey1: i32, ex2: i32, ey2: i32) -> i32 {
+    if ex1 < ex2 { return -1; }
+    if ex1 > ex2 { return 1; }
+    if ey1 < ey2 { return -1; }
+    if ey1 > ey2 { return 1; }
+    return 0;
+}
+
+/// Sort terms by `(ex, ey)`, merge duplicate monomials with checked addition,
+/// and drop zero terms in-place.
+pub fn poly_normalize(p: Buf) -> i32 {
+    let n: i32 = poly_term_count(p);
+    if n < 0 { return -3; }
+    if n == 0 { return 0; }
+    // Insertion sort by (ex, ey) ascending.
+    let mut i: i32 = 1;
+    while i < n {
+        let kx: I32Res = poly_get_ex(p, i);
+        let ky: I32Res = poly_get_ey(p, i);
+        let kc: I32Res = poly_get_c(p, i);
+        if kx.status != 0 || ky.status != 0 || kc.status != 0 { return -3; }
+        let mut j: i32 = i - 1;
+        while j >= 0 {
+            let jx: I32Res = poly_get_ex(p, j);
+            let jy: I32Res = poly_get_ey(p, j);
+            let jc: I32Res = poly_get_c(p, j);
+            if jx.status != 0 || jy.status != 0 || jc.status != 0 { return -3; }
+            if mono_cmp(jx.val, jy.val, kx.val, ky.val) > 0 {
+                if poly_set_term(p, j + 1, jx.val, jy.val, jc.val) != 0 { return -3; }
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        if poly_set_term(p, j + 1, kx.val, ky.val, kc.val) != 0 { return -3; }
+        i = i + 1;
+    }
+    // Compact & merge like terms into a scratch buffer.
+    let tmp: Buf = poly_new(n);
+    if buf_len(tmp) < 0 { return -3; }
+    let mut cur_x: i32 = 0;
+    let mut cur_y: i32 = 0;
+    let mut cur_c: i32 = 0;
+    let mut have: i32 = 0;
+    i = 0;
+    while i < n {
+        let tx: I32Res = poly_get_ex(p, i);
+        let ty: I32Res = poly_get_ey(p, i);
+        let tc: I32Res = poly_get_c(p, i);
+        if tx.status != 0 || ty.status != 0 || tc.status != 0 {
+            let d_1: i32 = buf_free(tmp);
+            return -3;
+        }
+        if have == 0 {
+            cur_x = tx.val; cur_y = ty.val; cur_c = tc.val; have = 1;
+        } else if cur_x == tx.val && cur_y == ty.val {
+            let sum: I32Res = ck_add(cur_c, tc.val);
+            if sum.status != 0 {
+                let d_2: i32 = buf_free(tmp);
+                return -1;
+            }
+            cur_c = sum.val;
+        } else {
+            if cur_c != 0 {
+                let rc: i32 = poly_push_term(tmp, cur_x, cur_y, cur_c);
+                if rc != 0 {
+                    let d_3: i32 = buf_free(tmp);
+                    return rc;
+                }
+            }
+            cur_x = tx.val; cur_y = ty.val; cur_c = tc.val;
+        }
+        i = i + 1;
+    }
+    if have == 1 && cur_c != 0 {
+        let rc: i32 = poly_push_term(tmp, cur_x, cur_y, cur_c);
+        if rc != 0 {
+            let d_4: i32 = buf_free(tmp);
+            return rc;
+        }
+    }
+    let d_5: i32 = buf_clear(p);
+    let m: i32 = poly_term_count(tmp);
+    i = 0;
+    while i < m {
+        let tx: I32Res = poly_get_ex(tmp, i);
+        let ty: I32Res = poly_get_ey(tmp, i);
+        let tc: I32Res = poly_get_c(tmp, i);
+        let rc: i32 = poly_push_term(p, tx.val, ty.val, tc.val);
+        if rc != 0 {
+            let d_6: i32 = buf_free(tmp);
+            return rc;
+        }
+        i = i + 1;
+    }
+    let d_7: i32 = buf_free(tmp);
+    return 0;
+}
+
+pub fn poly_add(a: Buf, b: Buf, out: Buf) -> i32 {
+    let na: i32 = poly_term_count(a);
+    let nb: i32 = poly_term_count(b);
+    if na < 0 || nb < 0 { return -3; }
+    if buf_clear(out) != 0 { return -3; }
+    let mut i: i32 = 0;
+    while i < na {
+        let rc: i32 = poly_push_term(out, poly_get_ex(a, i).val, poly_get_ey(a, i).val, poly_get_c(a, i).val);
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < nb {
+        let rc: i32 = poly_push_term(out, poly_get_ex(b, i).val, poly_get_ey(b, i).val, poly_get_c(b, i).val);
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    return poly_normalize(out);
+}
+
+pub fn poly_neg(a: Buf, out: Buf) -> i32 {
+    let na: i32 = poly_term_count(a);
+    if na < 0 { return -3; }
+    if buf_clear(out) != 0 { return -3; }
+    let mut i: i32 = 0;
+    while i < na {
+        let c: I32Res = ck_neg(poly_get_c(a, i).val);
+        if c.status != 0 { return c.status; }
+        let rc: i32 = poly_push_term(out, poly_get_ex(a, i).val, poly_get_ey(a, i).val, c.val);
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    return poly_normalize(out);
+}
+
+pub fn poly_sub(a: Buf, b: Buf, out: Buf) -> i32 {
+    let na: i32 = poly_term_count(a);
+    let nb: i32 = poly_term_count(b);
+    if na < 0 || nb < 0 { return -3; }
+    if buf_clear(out) != 0 { return -3; }
+    let mut i: i32 = 0;
+    while i < na {
+        let rc: i32 = poly_push_term(out, poly_get_ex(a, i).val, poly_get_ey(a, i).val, poly_get_c(a, i).val);
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < nb {
+        let nc: I32Res = ck_neg(poly_get_c(b, i).val);
+        if nc.status != 0 { return nc.status; }
+        let rc: i32 = poly_push_term(out, poly_get_ex(b, i).val, poly_get_ey(b, i).val, nc.val);
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    return poly_normalize(out);
+}
+
+pub fn poly_mul(a: Buf, b: Buf, out: Buf) -> i32 {
+    let na: i32 = poly_term_count(a);
+    let nb: i32 = poly_term_count(b);
+    if na < 0 || nb < 0 { return -3; }
+    if buf_clear(out) != 0 { return -3; }
+    let mut i: i32 = 0;
+    while i < na {
+        let ax: i32 = poly_get_ex(a, i).val;
+        let ay: i32 = poly_get_ey(a, i).val;
+        let ac: i32 = poly_get_c(a, i).val;
+        let mut j: i32 = 0;
+        while j < nb {
+            let bx: i32 = poly_get_ex(b, j).val;
+            let by: i32 = poly_get_ey(b, j).val;
+            let bc: i32 = poly_get_c(b, j).val;
+            let sx: I32Res = ck_add(ax, bx);
+            let sy: I32Res = ck_add(ay, by);
+            let sc: I32Res = ck_mul(ac, bc);
+            if sx.status != 0 || sy.status != 0 || sc.status != 0 { return -1; }
+            let rc: i32 = poly_push_term(out, sx.val, sy.val, sc.val);
+            if rc != 0 { return rc; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return poly_normalize(out);
+}
+
+pub fn poly_eq(a: Buf, b: Buf) -> i32 {
+    let na: i32 = poly_term_count(a);
+    let nb: i32 = poly_term_count(b);
+    if na < 0 || nb < 0 { return -3; }
+    if na != nb { return 0; }
+    let mut i: i32 = 0;
+    while i < na {
+        if poly_get_ex(a, i).val != poly_get_ex(b, i).val { return 0; }
+        if poly_get_ey(a, i).val != poly_get_ey(b, i).val { return 0; }
+        if poly_get_c(a, i).val != poly_get_c(b, i).val { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+/// Exact partial derivative `d/dx` (equals ordinary derivative for univariate polynomials).
+pub fn poly_deriv_x(a: Buf, out: Buf) -> i32 {
+    let na: i32 = poly_term_count(a);
+    if na < 0 { return -3; }
+    if buf_clear(out) != 0 { return -3; }
+    let mut i: i32 = 0;
+    while i < na {
+        let ex: i32 = poly_get_ex(a, i).val;
+        let ey: i32 = poly_get_ey(a, i).val;
+        let c: i32 = poly_get_c(a, i).val;
+        if ex > 0 {
+            let nc: I32Res = ck_mul(c, ex);
+            if nc.status != 0 { return nc.status; }
+            let rc: i32 = poly_push_term(out, ex - 1, ey, nc.val);
+            if rc != 0 { return rc; }
+        }
+        i = i + 1;
+    }
+    return poly_normalize(out);
+}
+
+/// Exact partial derivative `d/dy`.
+pub fn poly_deriv_y(a: Buf, out: Buf) -> i32 {
+    let na: i32 = poly_term_count(a);
+    if na < 0 { return -3; }
+    if buf_clear(out) != 0 { return -3; }
+    let mut i: i32 = 0;
+    while i < na {
+        let ex: i32 = poly_get_ex(a, i).val;
+        let ey: i32 = poly_get_ey(a, i).val;
+        let c: i32 = poly_get_c(a, i).val;
+        if ey > 0 {
+            let nc: I32Res = ck_mul(c, ey);
+            if nc.status != 0 { return nc.status; }
+            let rc: i32 = poly_push_term(out, ex, ey - 1, nc.val);
+            if rc != 0 { return rc; }
+        }
+        i = i + 1;
+    }
+    return poly_normalize(out);
+}
+
+/// Exact checked univariate Horner evaluation at `x` (assumes `a` is normalized).
+/// Returns status `-4` if any term has `ey != 0`.
+pub fn poly_eval_horner(a: Buf, x: i32) -> I32Res {
+    let n: i32 = poly_term_count(a);
+    if n < 0 { return err_i32(-3); }
+    if n == 0 { return ok_i32(0); }
+    let mut max_deg: i32 = 0;
+    let mut i: i32 = 0;
+    while i < n {
+        if poly_get_ey(a, i).val != 0 { return err_i32(-4); }
+        let ex: i32 = poly_get_ex(a, i).val;
+        if ex > max_deg { max_deg = ex; }
+        i = i + 1;
+    }
+    let mut acc: i32 = 0;
+    let mut d: i32 = max_deg;
+    let mut idx: i32 = n - 1;
+    while d >= 0 {
+        let m: I32Res = ck_mul(acc, x);
+        if m.status != 0 { return err_i32(m.status); }
+        acc = m.val;
+        if idx >= 0 && poly_get_ex(a, idx).val == d {
+            let ad: I32Res = ck_add(acc, poly_get_c(a, idx).val);
+            if ad.status != 0 { return err_i32(ad.status); }
+            acc = ad.val;
+            idx = idx - 1;
+        }
+        if d == 0 { break; }
+        d = d - 1;
+    }
+    return ok_i32(acc);
+}
+
+fn ck_pow_i32(base: i32, exp: i32) -> I32Res {
+    if exp < 0 { return err_i32(-1); }
+    let mut res: i32 = 1;
+    let mut b: i32 = base;
+    let mut e: i32 = exp;
+    while e > 0 {
+        if e % 2 == 1 {
+            let mr: I32Res = ck_mul(res, b);
+            if mr.status != 0 { return err_i32(mr.status); }
+            res = mr.val;
+        }
+        e = e / 2;
+        if e > 0 {
+            let br: I32Res = ck_mul(b, b);
+            if br.status != 0 { return err_i32(br.status); }
+            b = br.val;
+        }
+    }
+    return ok_i32(res);
+}
+
+/// Exact checked bivariate evaluation at `(x, y)`.
+pub fn poly_eval_xy(a: Buf, x: i32, y: i32) -> I32Res {
+    let n: i32 = poly_term_count(a);
+    if n < 0 { return err_i32(-3); }
+    let mut total: i32 = 0;
+    let mut i: i32 = 0;
+    while i < n {
+        let px: I32Res = ck_pow_i32(x, poly_get_ex(a, i).val);
+        if px.status != 0 { return err_i32(px.status); }
+        let py: I32Res = ck_pow_i32(y, poly_get_ey(a, i).val);
+        if py.status != 0 { return err_i32(py.status); }
+        let pxy: I32Res = ck_mul(px.val, py.val);
+        if pxy.status != 0 { return err_i32(pxy.status); }
+        let term: I32Res = ck_mul(poly_get_c(a, i).val, pxy.val);
+        if term.status != 0 { return err_i32(term.status); }
+        let s: I32Res = ck_add(total, term.val);
+        if s.status != 0 { return err_i32(s.status); }
+        total = s.val;
+        i = i + 1;
+    }
+    return ok_i32(total);
+}
+
+// ---------------------------------------------------------------------------
+// Section 5: Exact Symbolic Simplifier over Bounded Expression AST (`Buf`)
+// ---------------------------------------------------------------------------
+// Node layout: 16 bytes = `(tag, a, b, val)`
+//   0 = Const(val)
+//   1 = Var(val)      (0 = x, 1 = y)
+//   2 = Neg(a)
+//   3 = Add(a, b)
+//   4 = Sub(a, b)
+//   5 = Mul(a, b)
+
+pub fn expr_new_pool(max_nodes: i32) -> Buf {
+    return buf_new(max_nodes * 16);
+}
+
+pub fn expr_count(pool: Buf) -> i32 {
+    let n: i32 = buf_len(pool);
+    if n < 0 { return -3; }
+    return n / 16;
+}
+
+fn expr_push(pool: Buf, tag: i32, a: i32, b: i32, val: i32) -> I32Res {
+    let id: i32 = expr_count(pool);
+    if id < 0 { return err_i32(-3); }
+    if buf_push_i32(pool, tag) != 0 { return err_i32(-3); }
+    if buf_push_i32(pool, a) != 0 { return err_i32(-3); }
+    if buf_push_i32(pool, b) != 0 { return err_i32(-3); }
+    if buf_push_i32(pool, val) != 0 { return err_i32(-3); }
+    return ok_i32(id);
+}
+
+fn expr_tag(pool: Buf, id: i32) -> i32 { return buf_get_i32(pool, id * 16).val; }
+fn expr_a(pool: Buf, id: i32) -> i32 { return buf_get_i32(pool, id * 16 + 4).val; }
+fn expr_b(pool: Buf, id: i32) -> i32 { return buf_get_i32(pool, id * 16 + 8).val; }
+fn expr_val(pool: Buf, id: i32) -> i32 { return buf_get_i32(pool, id * 16 + 12).val; }
+
+pub fn expr_const(pool: Buf, v: i32) -> I32Res { return expr_push(pool, 0, -1, -1, v); }
+pub fn expr_var(pool: Buf, vid: i32) -> I32Res { return expr_push(pool, 1, -1, -1, vid); }
+pub fn expr_neg(pool: Buf, a: i32) -> I32Res { return expr_push(pool, 2, a, -1, 0); }
+pub fn expr_add(pool: Buf, a: i32, b: i32) -> I32Res { return expr_push(pool, 3, a, b, 0); }
+pub fn expr_sub(pool: Buf, a: i32, b: i32) -> I32Res { return expr_push(pool, 4, a, b, 0); }
+pub fn expr_mul(pool: Buf, a: i32, b: i32) -> I32Res { return expr_push(pool, 5, a, b, 0); }
+
+pub fn expr_eq(pool: Buf, i: i32, j: i32) -> i32 {
+    if i == j { return 1; }
+    let ti: i32 = expr_tag(pool, i);
+    let tj: i32 = expr_tag(pool, j);
+    if ti != tj { return 0; }
+    if ti == 0 || ti == 1 {
+        if expr_val(pool, i) == expr_val(pool, j) { return 1; }
+        return 0;
+    }
+    if ti == 2 {
+        return expr_eq(pool, expr_a(pool, i), expr_a(pool, j));
+    }
+    if expr_eq(pool, expr_a(pool, i), expr_a(pool, j)) == 1 && expr_eq(pool, expr_b(pool, i), expr_b(pool, j)) == 1 {
+        return 1;
+    }
+    return 0;
+}
+
+/// Apply local algebraic rewrite rules + checked constant folding bottom-up.
+/// Rules:
+///   - constant folding for `-c`, `c1 + c2`, `c1 - c2`, `c1 * c2`
+///   - `--x -> x`
+///   - `x + 0 -> x`, `0 + x -> x`
+///   - `x - 0 -> x`, `0 - x -> -x`
+///   - `x - x -> 0`
+///   - `x * 0 -> 0`, `0 * x -> 0`
+///   - `x * 1 -> x`, `1 * x -> x`
+///   - `x * -1 -> -x`, `-1 * x -> -x`
+pub fn expr_simplify(pool: Buf, id: i32) -> I32Res {
+    let t: i32 = expr_tag(pool, id);
+    if t == 0 || t == 1 {
+        return ok_i32(id);
+    }
+    if t == 2 {
+        let sa: I32Res = expr_simplify(pool, expr_a(pool, id));
+        if sa.status != 0 { return err_i32(sa.status); }
+        let at: i32 = expr_tag(pool, sa.val);
+        if at == 0 {
+            let nr: I32Res = ck_neg(expr_val(pool, sa.val));
+            if nr.status != 0 { return err_i32(nr.status); }
+            return expr_const(pool, nr.val);
+        }
+        if at == 2 {
+            // --x -> x
+            return ok_i32(expr_a(pool, sa.val));
+        }
+        return expr_neg(pool, sa.val);
+    }
+    let sa: I32Res = expr_simplify(pool, expr_a(pool, id));
+    if sa.status != 0 { return err_i32(sa.status); }
+    let sb: I32Res = expr_simplify(pool, expr_b(pool, id));
+    if sb.status != 0 { return err_i32(sb.status); }
+    let a: i32 = sa.val;
+    let b: i32 = sb.val;
+    let at: i32 = expr_tag(pool, a);
+    let bt: i32 = expr_tag(pool, b);
+    let av: i32 = expr_val(pool, a);
+    let bv: i32 = expr_val(pool, b);
+
+    if t == 3 {
+        // Add
+        if at == 0 && bt == 0 {
+            let sr: I32Res = ck_add(av, bv);
+            if sr.status != 0 { return err_i32(sr.status); }
+            return expr_const(pool, sr.val);
+        }
+        if bt == 0 && bv == 0 { return ok_i32(a); }
+        if at == 0 && av == 0 { return ok_i32(b); }
+        return expr_add(pool, a, b);
+    }
+    if t == 4 {
+        // Sub
+        if at == 0 && bt == 0 {
+            let sr: I32Res = ck_sub(av, bv);
+            if sr.status != 0 { return err_i32(sr.status); }
+            return expr_const(pool, sr.val);
+        }
+        if bt == 0 && bv == 0 { return ok_i32(a); }
+        if expr_eq(pool, a, b) == 1 { return expr_const(pool, 0); }
+        if at == 0 && av == 0 {
+            if bt == 2 { return ok_i32(expr_a(pool, b)); }
+            return expr_neg(pool, b);
+        }
+        return expr_sub(pool, a, b);
+    }
+    if t == 5 {
+        // Mul
+        if at == 0 && bt == 0 {
+            let mr: I32Res = ck_mul(av, bv);
+            if mr.status != 0 { return err_i32(mr.status); }
+            return expr_const(pool, mr.val);
+        }
+        if (at == 0 && av == 0) || (bt == 0 && bv == 0) {
+            return expr_const(pool, 0);
+        }
+        if bt == 0 && bv == 1 { return ok_i32(a); }
+        if at == 0 && av == 1 { return ok_i32(b); }
+        if bt == 0 && bv == -1 {
+            if at == 2 { return ok_i32(expr_a(pool, a)); }
+            return expr_neg(pool, a);
+        }
+        if at == 0 && av == -1 {
+            if bt == 2 { return ok_i32(expr_a(pool, b)); }
+            return expr_neg(pool, b);
+        }
+        return expr_mul(pool, a, b);
+    }
+    return err_i32(-4);
+}
+
+/// Convert an expression AST (variables 0=x, 1=y) to a normalized polynomial
+/// to collect like terms across arbitrary additions, subtractions, and products.
+pub fn expr_to_poly(pool: Buf, id: i32, out: Buf) -> i32 {
+    let t: i32 = expr_tag(pool, id);
+    if buf_clear(out) != 0 { return -3; }
+    if t == 0 {
+        return poly_push_term(out, 0, 0, expr_val(pool, id));
+    }
+    if t == 1 {
+        let vid: i32 = expr_val(pool, id);
+        if vid == 0 { return poly_push_term(out, 1, 0, 1); }
+        if vid == 1 { return poly_push_term(out, 0, 1, 1); }
+        return -4;
+    }
+    let pa: Buf = poly_new(64);
+    let pb: Buf = poly_new(64);
+    if buf_len(pa) < 0 || buf_len(pb) < 0 {
+        let d_8: i32 = buf_free(pa);
+        let d_9: i32 = buf_free(pb);
+        return -3;
+    }
+    let mut rc: i32 = expr_to_poly(pool, expr_a(pool, id), pa);
+    if rc == 0 && t == 2 {
+        rc = poly_neg(pa, out);
+    } else if rc == 0 {
+        rc = expr_to_poly(pool, expr_b(pool, id), pb);
+        if rc == 0 && t == 3 { rc = poly_add(pa, pb, out); }
+        else if rc == 0 && t == 4 { rc = poly_sub(pa, pb, out); }
+        else if rc == 0 && t == 5 { rc = poly_mul(pa, pb, out); }
+    }
+    let d_10: i32 = buf_free(pa);
+    let d_11: i32 = buf_free(pb);
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// Section 6: Exact Modular Arithmetic & Number Theory
+// ---------------------------------------------------------------------------
+
+/// Always returns canonical residue in `[0, m - 1]` for `m > 0`.
+pub fn mod_norm(a: i32, m: i32) -> I32Res {
+    if m <= 0 {
+        return err_i32(-2);
+    }
+    let r: i32 = a % m;
+    if r < 0 {
+        return ok_i32(r + m);
+    }
+    return ok_i32(r);
+}
+
+/// Overflow-free modular multiplication `(a * b) mod m` for ALL `m` in `1..=i32::MAX`.
+pub fn mod_mul(a: i32, b: i32, m: i32) -> I32Res {
+    if m <= 0 {
+        return err_i32(-2);
+    }
+    let ar: I32Res = mod_norm(a, m);
+    let br: I32Res = mod_norm(b, m);
+    let mut x: i32 = ar.val;
+    let mut y: i32 = br.val;
+    let mut res: i32 = 0;
+    while y > 0 {
+        if y % 2 == 1 {
+            // Compute (res + x) % m without overflow: res < m and x < m.
+            if res >= m - x {
+                res = res - (m - x);
+            } else {
+                res = res + x;
+            }
+        }
+        y = y / 2;
+        if y > 0 {
+            if x >= m - x {
+                x = x - (m - x);
+            } else {
+                x = x + x;
+            }
+        }
+    }
+    return ok_i32(res);
+}
+
+/// Overflow-free modular exponentiation `(base ^ exp) mod m` for `exp >= 0`, `m > 0`.
+pub fn mod_pow(base: i32, exp: i32, m: i32) -> I32Res {
+    if m <= 0 || exp < 0 {
+        return err_i32(-2);
+    }
+    if m == 1 {
+        return ok_i32(0);
+    }
+    let br: I32Res = mod_norm(base, m);
+    let mut b: i32 = br.val;
+    let mut e: i32 = exp;
+    let mut res: i32 = 1;
+    while e > 0 {
+        if e % 2 == 1 {
+            let mr: I32Res = mod_mul(res, b, m);
+            if mr.status != 0 { return err_i32(mr.status); }
+            res = mr.val;
+        }
+        e = e / 2;
+        if e > 0 {
+            let sq: I32Res = mod_mul(b, b, m);
+            if sq.status != 0 { return err_i32(sq.status); }
+            b = sq.val;
+        }
+    }
+    return ok_i32(res);
+}
+
+/// Exact deterministic primality test for `i32` using `6k +/- 1` trial division.
+/// Uses `i <= n / i` so `i * i` never overflows even for `n = 2147483647`.
+pub fn is_prime(n: i32) -> i32 {
+    if n < 2 { return 0; }
+    if n == 2 || n == 3 { return 1; }
+    if n % 2 == 0 || n % 3 == 0 { return 0; }
+    let mut i: i32 = 5;
+    while i <= n / i {
+        if n % i == 0 || n % (i + 2) == 0 {
+            return 0;
+        }
+        if i > i32_max() - 6 {
+            break;
+        }
+        i = i + 6;
+    }
+    return 1;
+}
+
+pub struct ExtGcd {
+    status: i32,
+    g: i32,
+    x: i32,
+    y: i32,
+}
+
+/// Extended Euclidean algorithm: returns `(g, x, y)` satisfying `a * x + b * y == g`
+/// with `g >= 0`. Checks every intermediate step for `i32` overflow.
+pub fn extended_gcd(a: i32, b: i32) -> ExtGcd {
+    if a == 0 && b == 0 {
+        return ExtGcd { status: 0, g: 0, x: 0, y: 0 };
+    }
+    let mut old_r: i32 = a;
+    let mut r: i32 = b;
+    let mut old_s: i32 = 1;
+    let mut s: i32 = 0;
+    let mut old_t: i32 = 0;
+    let mut t: i32 = 1;
+    while r != 0 {
+        if old_r == i32_min() && r == -1 {
+            return ExtGcd { status: -1, g: 0, x: 0, y: 0 };
+        }
+        let q: i32 = old_r / r;
+        let nr: i32 = old_r - q * r;
+        let qs: I32Res = ck_mul(q, s);
+        let qt: I32Res = ck_mul(q, t);
+        if qs.status != 0 || qt.status != 0 {
+            return ExtGcd { status: -1, g: 0, x: 0, y: 0 };
+        }
+        let ns: I32Res = ck_sub(old_s, qs.val);
+        let nt: I32Res = ck_sub(old_t, qt.val);
+        if ns.status != 0 || nt.status != 0 {
+            return ExtGcd { status: -1, g: 0, x: 0, y: 0 };
+        }
+        old_r = r;
+        r = nr;
+        old_s = s;
+        s = ns.val;
+        old_t = t;
+        t = nt.val;
+    }
+    if old_r < 0 {
+        let g: I32Res = ck_neg(old_r);
+        let x: I32Res = ck_neg(old_s);
+        let y: I32Res = ck_neg(old_t);
+        if g.status != 0 || x.status != 0 || y.status != 0 {
+            return ExtGcd { status: -1, g: 0, x: 0, y: 0 };
+        }
+        return ExtGcd { status: 0, g: g.val, x: x.val, y: y.val };
+    }
+    return ExtGcd { status: 0, g: old_r, x: old_s, y: old_t };
+}
+
+/// Exact modular multiplicative inverse `inv` such that `(a * inv) mod m == 1`.
+/// Returns status `-2` if `m <= 1` or `gcd(a, m) != 1`.
+pub fn mod_inv(a: i32, m: i32) -> I32Res {
+    if m <= 1 {
+        return err_i32(-2);
+    }
+    let an: I32Res = mod_norm(a, m);
+    if an.status != 0 { return err_i32(an.status); }
+    let eg: ExtGcd = extended_gcd(an.val, m);
+    if eg.status != 0 { return err_i32(eg.status); }
+    if eg.g != 1 {
+        return err_i32(-2);
+    }
+    return mod_norm(eg.x, m);
+}
+
+// ---------------------------------------------------------------------------
+// Section 7: Self-Test Suite
+// ---------------------------------------------------------------------------
+
+fn check_eq(code: i32, got: i32, want: i32) -> i32 {
+    if got != want {
+        let d_12: i32 = print_str("FAIL code=");
+        let d_13: i32 = print_i32(code);
+        let d_14: i32 = print_str(" got=");
+        let d_15: i32 = print_i32(got);
+        let d_16: i32 = print_str(" want=");
+        let d_17: i32 = print_i32(want);
+        let d_18: i32 = putchar(10);
+        return code;
+    }
+    return 0;
+}
+
+fn test_checked_i32() -> i32 {
+    let mut rc: i32 = 0;
+    let mx: i32 = i32_max();
+    let mn: i32 = i32_min();
+
+    // Overflow & boundary checks.
+    rc = check_eq(101, ck_add(mx, 1).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(102, ck_add(mn, -1).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(103, ck_sub(mn, 1).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(104, ck_sub(mx, -1).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(105, ck_neg(mn).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(106, ck_abs(mn).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(107, ck_div(mn, -1).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(108, ck_div(5, 0).status, -2); if rc != 0 { return rc; }
+    rc = check_eq(109, ck_mul(46341, 46341).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(110, ck_mul(46340, 46340).val, 2147395600); if rc != 0 { return rc; }
+    rc = check_eq(111, ck_mul(mn, -1).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(112, ck_mul(-1, mn).status, -1); if rc != 0 { return rc; }
+    rc = check_eq(113, ck_mul(mn, 1).val, mn); if rc != 0 { return rc; }
+    rc = check_eq(114, ck_gcd(48, -18).val, 6); if rc != 0 { return rc; }
+    rc = check_eq(115, ck_gcd(mn, 2).val, 2); if rc != 0 { return rc; }
+    rc = check_eq(116, ck_gcd(mn, 0).status, -1); if rc != 0 { return rc; }
+
+    // Buf LE i32 lossless round-trip at all boundaries.
+    let b: Buf = buf_new(32);
+    rc = check_eq(120, buf_push_i32(b, 0), 0); if rc != 0 { let d_19: i32 = buf_free(b); return rc; }
+    rc = check_eq(121, buf_push_i32(b, -1), 0); if rc != 0 { let d_20: i32 = buf_free(b); return rc; }
+    rc = check_eq(122, buf_push_i32(b, -256), 0); if rc != 0 { let d_21: i32 = buf_free(b); return rc; }
+    rc = check_eq(123, buf_push_i32(b, mx), 0); if rc != 0 { let d_22: i32 = buf_free(b); return rc; }
+    rc = check_eq(124, buf_push_i32(b, mn), 0); if rc != 0 { let d_23: i32 = buf_free(b); return rc; }
+    rc = check_eq(125, buf_push_i32(b, mn + 1), 0); if rc != 0 { let d_24: i32 = buf_free(b); return rc; }
+    rc = check_eq(126, buf_get_i32(b, 0).val, 0); if rc != 0 { let d_25: i32 = buf_free(b); return rc; }
+    rc = check_eq(127, buf_get_i32(b, 4).val, -1); if rc != 0 { let d_26: i32 = buf_free(b); return rc; }
+    rc = check_eq(128, buf_get_i32(b, 8).val, -256); if rc != 0 { let d_27: i32 = buf_free(b); return rc; }
+    rc = check_eq(129, buf_get_i32(b, 12).val, mx); if rc != 0 { let d_28: i32 = buf_free(b); return rc; }
+    rc = check_eq(130, buf_get_i32(b, 16).val, mn); if rc != 0 { let d_29: i32 = buf_free(b); return rc; }
+    rc = check_eq(131, buf_get_i32(b, 20).val, mn + 1); if rc != 0 { let d_30: i32 = buf_free(b); return rc; }
+    let d_31: i32 = buf_free(b);
+    return 0;
+}
+
+fn test_rationals() -> i32 {
+    let mut rc: i32 = 0;
+    // Normalization & negative denominator.
+    let r1: RatRes = rat_new(6, -9);
+    rc = check_eq(201, r1.status, 0); if rc != 0 { return rc; }
+    rc = check_eq(202, r1.val.num, -2); if rc != 0 { return rc; }
+    rc = check_eq(203, r1.val.den, 3); if rc != 0 { return rc; }
+    rc = check_eq(204, rat_new(1, 0).status, -2); if rc != 0 { return rc; }
+    rc = check_eq(205, rat_new(0, -7).val.den, 1); if rc != 0 { return rc; }
+
+    // 1/6 + 1/3 == 1/2
+    let a: Rat = rat_new(1, 6).val;
+    let b: Rat = rat_new(1, 3).val;
+    let s: RatRes = rat_add(a, b);
+    rc = check_eq(210, s.val.num, 1); if rc != 0 { return rc; }
+    rc = check_eq(211, s.val.den, 2); if rc != 0 { return rc; }
+
+    // -2/3 * 9/4 == -3/2
+    let m: RatRes = rat_mul(r1.val, rat_new(9, 4).val);
+    rc = check_eq(212, m.val.num, -3); if rc != 0 { return rc; }
+    rc = check_eq(213, m.val.den, 2); if rc != 0 { return rc; }
+
+    // (-3/2) / (3/4) == -2/1
+    let d: RatRes = rat_div(m.val, rat_new(3, 4).val);
+    rc = check_eq(214, d.val.num, -2); if rc != 0 { return rc; }
+    rc = check_eq(215, d.val.den, 1); if rc != 0 { return rc; }
+    rc = check_eq(216, rat_div(rat_new(1, 6).val, rat_from_i32(0)).status, -2); if rc != 0 { return rc; }
+
+    // Ordering & equality.
+    rc = check_eq(220, rat_lt(rat_new(-1, 2).val, rat_new(-1, 3).val).val, 1); if rc != 0 { return rc; }
+    rc = check_eq(221, rat_lt(rat_new(2, 3).val, rat_new(5, 7).val).val, 1); if rc != 0 { return rc; }
+    rc = check_eq(222, rat_eq(rat_new(4, 6).val, rat_new(2, 3).val).val, 1); if rc != 0 { return rc; }
+    rc = check_eq(223, rat_abs(rat_new(-7, 5).val).val.num, 7); if rc != 0 { return rc; }
+
+    // Large cross-reduced multiply must succeed without spurious overflow:
+    // (1000000000 / 7) * (7 / 1000000000) == 1/1
+    let big1: Rat = rat_new(1000000000, 7).val;
+    let big2: Rat = rat_new(7, 1000000000).val;
+    let bm: RatRes = rat_mul(big1, big2);
+    rc = check_eq(230, bm.status, 0); if rc != 0 { return rc; }
+    rc = check_eq(231, bm.val.num, 1); if rc != 0 { return rc; }
+    rc = check_eq(232, bm.val.den, 1); if rc != 0 { return rc; }
+
+    // True overflow returns status -1 (never wraps).
+    let ov: RatRes = rat_mul(rat_new(100000, 1).val, rat_new(100000, 1).val);
+    rc = check_eq(233, ov.status, -1); if rc != 0 { return rc; }
+    return 0;
+}
+
+fn test_polynomials() -> i32 {
+    let mut rc: i32 = 0;
+    let p1: Buf = poly_new(16); // x + y
+    let p2: Buf = poly_new(16); // x - y
+    let prod: Buf = poly_new(16); // (x + y)(x - y) = x^2 - y^2
+    let want: Buf = poly_new(16); // x^2 - y^2
+    let diff: Buf = poly_new(16);
+    let dp: Buf = poly_new(16);
+
+    let d_32: i32 = poly_push_term(p1, 1, 0, 1);
+    let d_33: i32 = poly_push_term(p1, 0, 1, 1);
+    let d_34: i32 = poly_push_term(p2, 1, 0, 1);
+    let d_35: i32 = poly_push_term(p2, 0, 1, -1);
+    let d_36: i32 = poly_push_term(want, 2, 0, 1);
+    let d_37: i32 = poly_push_term(want, 0, 2, -1);
+    let d_38: i32 = poly_normalize(want);
+
+    rc = check_eq(301, poly_mul(p1, p2, prod), 0);
+    if rc == 0 { rc = check_eq(302, poly_eq(prod, want), 1); }
+    if rc == 0 { rc = check_eq(303, poly_sub(prod, want, diff), 0); }
+    if rc == 0 { rc = check_eq(304, poly_term_count(diff), 0); }
+    // Bivariate evaluation at (5, -3): 25 - 9 = 16
+    if rc == 0 { rc = check_eq(305, poly_eval_xy(prod, 5, -3).val, 16); }
+    // Partial derivative d/dx(x^2 - y^2) = 2x -> at (7, 99) = 14
+    if rc == 0 { rc = check_eq(306, poly_deriv_x(prod, dp), 0); }
+    if rc == 0 { rc = check_eq(307, poly_eval_xy(dp, 7, 99).val, 14); }
+    // Partial derivative d/dy(x^2 - y^2) = -2y -> at (99, 6) = -12
+    if rc == 0 { rc = check_eq(308, poly_deriv_y(prod, dp), 0); }
+    if rc == 0 { rc = check_eq(309, poly_eval_xy(dp, 99, 6).val, -12); }
+
+    let d_39: i32 = buf_free(p1);
+    let d_40: i32 = buf_free(p2);
+    let d_41: i32 = buf_free(prod);
+    let d_42: i32 = buf_free(want);
+    let d_43: i32 = buf_free(diff);
+    let d_44: i32 = buf_free(dp);
+    if rc != 0 { return rc; }
+
+    // Univariate Horner evaluation & derivative:
+    // f(x) = 3x^3 - 2x^2 + 5x - 7
+    let f: Buf = poly_new(16);
+    let df: Buf = poly_new(16);
+    let d_45: i32 = poly_push_term(f, 0, 0, -7);
+    let d_46: i32 = poly_push_term(f, 3, 0, 3);
+    let d_47: i32 = poly_push_term(f, 1, 0, 5);
+    let d_48: i32 = poly_push_term(f, 2, 0, -2);
+    let d_49: i32 = poly_normalize(f);
+    // f(2) = 24 - 8 + 10 - 7 = 19; f(-2) = -24 - 8 - 10 - 7 = -49
+    rc = check_eq(320, poly_eval_horner(f, 2).val, 19);
+    if rc == 0 { rc = check_eq(321, poly_eval_horner(f, -2).val, -49); }
+    // f'(x) = 9x^2 - 4x + 5 -> f'(2) = 36 - 8 + 5 = 33
+    if rc == 0 { rc = check_eq(322, poly_deriv_x(f, df), 0); }
+    if rc == 0 { rc = check_eq(323, poly_eval_horner(df, 2).val, 33); }
+    // Overflow detection on large x: 3 * 1000^3 = 3e9 > i32::MAX
+    if rc == 0 { rc = check_eq(324, poly_eval_horner(f, 1000).status, -1); }
+    let d_50: i32 = buf_free(f);
+    let d_51: i32 = buf_free(df);
+    return rc;
+}
+
+fn test_simplifier() -> i32 {
+    let mut rc: i32 = 0;
+    let pool: Buf = expr_new_pool(128);
+    let x: i32 = expr_var(pool, 0).val;
+    let y: i32 = expr_var(pool, 1).val;
+    let z0: i32 = expr_const(pool, 0).val;
+    let c1: i32 = expr_const(pool, 1).val;
+
+    // x + 0 -> x
+    let s1: I32Res = expr_simplify(pool, expr_add(pool, x, z0).val);
+    rc = check_eq(401, expr_eq(pool, s1.val, x), 1);
+    // x * 1 -> x
+    if rc == 0 {
+        let s2: I32Res = expr_simplify(pool, expr_mul(pool, x, c1).val);
+        rc = check_eq(402, expr_eq(pool, s2.val, x), 1);
+    }
+    // (x + 0) * 0 -> 0
+    if rc == 0 {
+        let s3: I32Res = expr_simplify(pool, expr_mul(pool, expr_add(pool, x, z0).val, z0).val);
+        rc = check_eq(403, expr_eq(pool, s3.val, z0), 1);
+    }
+    // (x + y) - (x + y) -> 0
+    if rc == 0 {
+        let xy: i32 = expr_add(pool, x, y).val;
+        let s4: I32Res = expr_simplify(pool, expr_sub(pool, xy, xy).val);
+        rc = check_eq(404, expr_eq(pool, s4.val, z0), 1);
+    }
+    // Constant folding with negative boundary: (-7 + 12) * -3 = -15
+    if rc == 0 {
+        let e: i32 = expr_mul(pool, expr_add(pool, expr_const(pool, -7).val, expr_const(pool, 12).val).val, expr_const(pool, -3).val).val;
+        let s5: I32Res = expr_simplify(pool, e);
+        rc = check_eq(405, expr_val(pool, s5.val), -15);
+    }
+    // Constant folding overflow check: i32_max + 1 -> status -1
+    if rc == 0 {
+        let eov: i32 = expr_add(pool, expr_const(pool, i32_max()).val, c1).val;
+        rc = check_eq(406, expr_simplify(pool, eov).status, -1);
+    }
+    // Collecting like terms: (2*x + 3) + (5*x - 3) == 7*x
+    if rc == 0 {
+        let t1: i32 = expr_add(pool, expr_mul(pool, expr_const(pool, 2).val, x).val, expr_const(pool, 3).val).val;
+        let t2: i32 = expr_sub(pool, expr_mul(pool, expr_const(pool, 5).val, x).val, expr_const(pool, 3).val).val;
+        let sum_e: i32 = expr_add(pool, t1, t2).val;
+        let p_got: Buf = poly_new(16);
+        let p_want: Buf = poly_new(16);
+        rc = check_eq(407, expr_to_poly(pool, sum_e, p_got), 0);
+        if rc == 0 {
+            let d_52: i32 = poly_push_term(p_want, 1, 0, 7);
+            let d_53: i32 = poly_normalize(p_want);
+            rc = check_eq(408, poly_eq(p_got, p_want), 1);
+        }
+        let d_54: i32 = buf_free(p_got);
+        let d_55: i32 = buf_free(p_want);
+    }
+    let d_56: i32 = buf_free(pool);
+    return rc;
+}
+
+fn test_number_theory() -> i32 {
+    let mut rc: i32 = 0;
+    // mod_norm negative inputs.
+    rc = check_eq(501, mod_norm(-1, 7).val, 6); if rc != 0 { return rc; }
+    rc = check_eq(502, mod_norm(-15, 7).val, 6); if rc != 0 { return rc; }
+    rc = check_eq(503, mod_norm(1, 0).status, -2); if rc != 0 { return rc; }
+
+    // Overflow-free mod_mul near i32::MAX (Mersenne prime 2^31 - 1).
+    let p31: i32 = i32_max();
+    rc = check_eq(504, mod_mul(p31 - 1, p31 - 1, p31).val, 1); if rc != 0 { return rc; }
+    // Fermat's Little Theorem: 3^(p31 - 1) mod p31 == 1
+    rc = check_eq(505, mod_pow(3, p31 - 1, p31).val, 1); if rc != 0 { return rc; }
+    // Classic mod_pow: 2^10 mod 1000 == 24
+    rc = check_eq(506, mod_pow(2, 10, 1000).val, 24); if rc != 0 { return rc; }
+
+    // Primality tests including large i32::MAX Mersenne prime & Carmichael 561.
+    rc = check_eq(510, is_prime(1), 0); if rc != 0 { return rc; }
+    rc = check_eq(511, is_prime(2), 1); if rc != 0 { return rc; }
+    rc = check_eq(512, is_prime(561), 0); if rc != 0 { return rc; }
+    rc = check_eq(513, is_prime(1000000007), 1); if rc != 0 { return rc; }
+    rc = check_eq(514, is_prime(p31), 1); if rc != 0 { return rc; }
+    rc = check_eq(515, is_prime(p31 - 1), 0); if rc != 0 { return rc; }
+
+    // Extended GCD & Bezout verification: a*x + b*y == g.
+    let eg: ExtGcd = extended_gcd(240, 46);
+    rc = check_eq(520, eg.status, 0); if rc != 0 { return rc; }
+    rc = check_eq(521, eg.g, 2); if rc != 0 { return rc; }
+    rc = check_eq(522, 240 * eg.x + 46 * eg.y, eg.g); if rc != 0 { return rc; }
+
+    // Modular inverse verified with mod_mul(a, inv, m) == 1.
+    let inv1: I32Res = mod_inv(17, 1000000007);
+    rc = check_eq(530, inv1.status, 0); if rc != 0 { return rc; }
+    rc = check_eq(531, mod_mul(17, inv1.val, 1000000007).val, 1); if rc != 0 { return rc; }
+    let inv2: I32Res = mod_inv(-3, 11);
+    rc = check_eq(532, inv2.status, 0); if rc != 0 { return rc; }
+    rc = check_eq(533, mod_mul(-3, inv2.val, 11).val, 1); if rc != 0 { return rc; }
+    // Non-coprime has no inverse -> status -2.
+    rc = check_eq(534, mod_inv(6, 9).status, -2); if rc != 0 { return rc; }
+    return 0;
+}
+
+pub fn main() -> i32 {
+    let mut rc: i32 = 0;
+    rc = test_checked_i32();
+    if rc != 0 { return rc; }
+    rc = test_rationals();
+    if rc != 0 { return rc; }
+    rc = test_polynomials();
+    if rc != 0 { return rc; }
+    rc = test_simplifier();
+    if rc != 0 { return rc; }
+    rc = test_number_theory();
+    if rc != 0 { return rc; }
+    let d_57: i32 = println("exact_math: PASS (checked_i32, rationals, polynomials, simplifier, number_theory)");
+    return 0;
+}

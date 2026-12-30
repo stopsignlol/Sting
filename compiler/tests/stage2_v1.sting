@@ -1,0 +1,23 @@
+fn pair(x: i32) -> (i32,i32) { return (x, x+1); }
+fn positive(x: i32) -> bool { return x > 0; }
+fn main() -> i32 {
+    let a = pair(3);
+    let (mut b, c) = a;
+    loop { b += 1; break; }
+    assert(b == c);
+    assert(a.1 == 4);
+    assert(a == pair(3));
+    let text = i32_to_str(b);
+    assert(str_contains(text.as_str(),"4"));
+    let n = str_parse_i32(text.as_str()).unwrap();
+    let v: i64 = str_parse_i64("-100").unwrap();
+    let neg = i64_to_str(v);
+    let u: u64 = 12;
+    let pos = u64_to_str(u);
+    assert(str_eq(neg.as_str(),"-100") == 1);
+    assert(str_eq(pos.as_str(),"12") == 1);
+    let label = f"{{{n}:{neg}:{u}}}";
+    assert(str_eq(label.as_str(),"{4:-100:12}") == 1);
+    let r = match text.as_str() { "4" => positive(n), _ => false };
+    return match r { true => 0, false => 1 };
+}

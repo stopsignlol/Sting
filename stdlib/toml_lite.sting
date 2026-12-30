@@ -1,0 +1,399 @@
+// stdlib/toml_lite.sting
+// Pure-Sting strict TOML-subset parser (building block for `sting.toml` manifests).
+// Zero dependencies. Pure M80/M81 baseline (no M83 builtins required).
+// Supports: [section] / [a.b] headers, bare keys ([A-Za-z0-9_-]+), quoted basic
+// strings with escapes (\" \\ \n \r \t \b \f), signed i64 integers (strict:
+// no leading zeros, exact i64::MIN..=i64::MAX), booleans (true/false), and '#'
+// comments. CRLF and LF line endings accepted; bare CR and CTL bytes rejected.
+// `parse_toml` validates the entire document before mutating `doc` (atomic on error).
+//
+// Error codes (`Result<i32, i32>`):
+//    1 = ERR_NULL_INPUT       (NULL input pointer)
+//    2 = ERR_INVALID_SECTION  (unclosed '[', empty '[]', bad section segment)
+//    3 = ERR_EXPECTED_EQ      (missing '=' on key/value line)
+//    4 = ERR_INVALID_KEY      (empty or invalid bare key)
+//    5 = ERR_DUPLICATE_KEY    (duplicate section header or duplicate key in section)
+//    6 = ERR_INVALID_STRING   (unterminated string, raw HTAB, or invalid escape)
+//    7 = ERR_TRAILING_GARBAGE (unexpected content after ']' or value)
+//    8 = ERR_INVALID_INT      (leading zero, sign-only, or i64 overflow)
+//    9 = ERR_INVALID_VALUE    (missing or unsupported value token)
+//   10 = ERR_INVALID_CHAR     (raw CTL < 0x20, DEL 0x7F, or bare '\r')
+
+pub fn err_null_input() -> i32 { 1 }
+pub fn err_invalid_section() -> i32 { 2 }
+pub fn err_expected_eq() -> i32 { 3 }
+pub fn err_invalid_key() -> i32 { 4 }
+pub fn err_duplicate_key() -> i32 { 5 }
+pub fn err_invalid_string() -> i32 { 6 }
+pub fn err_trailing_garbage() -> i32 { 7 }
+pub fn err_invalid_int() -> i32 { 8 }
+pub fn err_invalid_value() -> i32 { 9 }
+pub fn err_invalid_char() -> i32 { 10 }
+
+// Value kind tags stored in `TomlDoc.kinds`: 1 = str, 2 = i64, 3 = bool.
+pub struct TomlDoc {
+    index: Map<str, i32>,
+    kinds: Vec<i32>,
+    ints: Vec<i64>,
+    bools: Vec<i32>,
+    str_offs: Vec<i32>,
+    str_lens: Vec<i32>,
+    str_data: String,
+    count: i32,
+}
+
+impl TomlDoc {
+    pub fn new() -> TomlDoc {
+        TomlDoc {
+            index: Map::new::<str, i32>(),
+            kinds: Vec::new::<i32>(),
+            ints: Vec::new::<i64>(),
+            bools: Vec::new::<i32>(),
+            str_offs: Vec::new::<i32>(),
+            str_lens: Vec::new::<i32>(),
+            str_data: String::new(),
+            count: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.index.clear();
+        self.kinds.clear();
+        self.ints.clear();
+        self.bools.clear();
+        self.str_offs.clear();
+        self.str_lens.clear();
+        self.str_data.clear();
+        self.count = 0;
+    }
+
+    pub fn len(&self) -> i32 { self.count }
+
+    pub fn has_key(&self, key: str) -> bool {
+        self.index.contains(key)
+    }
+
+    // Copies the string value for `key` into `out` and returns true if present & str.
+    pub fn get_str(&self, key: str, out: &mut String) -> bool {
+        let idx = self.index.get_or(key, -1);
+        if idx < 0 || self.kinds[idx] != 1 { return false; }
+        let off = self.str_offs[idx];
+        let ln = self.str_lens[idx];
+        let s = self.str_data.as_str();
+        out.clear();
+        for i in 0..ln {
+            out.push_byte(str_byte(s, off + i));
+        }
+        true
+    }
+
+    pub fn get_i64(&self, key: str) -> Option<i64> {
+        let idx = self.index.get_or(key, -1);
+        if idx < 0 || self.kinds[idx] != 2 { return None; }
+        Some(self.ints[idx])
+    }
+
+    pub fn get_bool(&self, key: str) -> Option<bool> {
+        let idx = self.index.get_or(key, -1);
+        if idx < 0 || self.kinds[idx] != 3 { return None; }
+        if self.bools[idx] == 1 { Some(true) } else { Some(false) }
+    }
+}
+
+fn is_ws(b: i32) -> i32 {
+    if b == 32 || b == 9 { 1 } else { 0 }
+}
+
+fn is_key_char(b: i32) -> i32 {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+        return 1;
+    }
+    if b == 95 || b == 45 { 1 } else { 0 } // '_', '-'
+}
+
+fn is_digit(b: i32) -> i32 {
+    if b >= 48 && b <= 57 { 1 } else { 0 }
+}
+
+fn skip_ws(src: str, pos: i32, end: i32) -> i32 {
+    let mut i = pos;
+    while i < end && (is_ws(str_byte(src, i)) != 0) { i += 1; }
+    i
+}
+
+fn check_trailing(src: str, pos: i32, end: i32) -> Result<(), i32> {
+    let i = skip_ws(src, pos, end);
+    if i < end && str_byte(src, i) != 35 { // '#'
+        return Err(7);
+    }
+    Ok(())
+}
+
+// Validates section name in (start, end) and writes normalized text to `out`.
+fn parse_section_name(src: str, start: i32, end: i32, out: &mut String) -> Result<(), i32> {
+    let mut i = skip_ws(src, start, end);
+    let mut e = end;
+    while e > i && (is_ws(str_byte(src, e - 1)) != 0) { e -= 1; }
+    if i >= e { return Err(2); }
+
+    let mut seg_len = 0;
+    out.clear();
+    while i < e {
+        let b = str_byte(src, i);
+        if b == 46 { // '.'
+            if seg_len == 0 { return Err(2); }
+            seg_len = 0;
+            out.push_byte(46);
+            i += 1;
+        } else if is_key_char(b) {
+            seg_len += 1;
+            out.push_byte(b);
+            i += 1;
+        } else {
+            return Err(2);
+        }
+    }
+    if seg_len == 0 { return Err(2); }
+    Ok(())
+}
+
+// Parses a basic quoted string starting at `pos` (`src[pos] == '"'`).
+// Appends decoded bytes to `out` and returns the index immediately after closing '"'.
+fn parse_basic_string(src: str, pos: i32, end: i32, out: &mut String) -> Result<i32, i32> {
+    let mut i = pos + 1;
+    while i < end {
+        let b = str_byte(src, i);
+        if b == 34 { // closing '"'
+            return Ok(i + 1);
+        }
+        if b < 32 || b == 127 {
+            return Err(6);
+        }
+        if b == 92 { // '\'
+            i += 1;
+            if i >= end { return Err(6); }
+            let esc = str_byte(src, i);
+            if esc == 34 { out.push_byte(34); }       // \"
+            else if esc == 92 { out.push_byte(92); }  // \\
+            else if esc == 110 { out.push_byte(10); } // \n
+            else if esc == 114 { out.push_byte(13); } // \r
+            else if esc == 116 { out.push_byte(9); }  // \t
+            else if esc == 98 { out.push_byte(8); }   // \b
+            else if esc == 102 { out.push_byte(12); } // \f
+            else { return Err(6); }
+            i += 1;
+        } else {
+            out.push_byte(b);
+            i += 1;
+        }
+    }
+    Err(6)
+}
+
+fn parse_i64_token(src: str, start: i32, end: i32) -> Result<i64, i32> {
+    if start >= end { return Err(8); }
+    let mut i = start;
+    let mut neg = 0;
+    let c0 = str_byte(src, i);
+    if c0 == 45 { // '-'
+        neg = 1;
+        i += 1;
+    } else if c0 == 43 { // '+'
+        i += 1;
+    }
+    if i >= end { return Err(8); }
+    let d0 = str_byte(src, i);
+    if !is_digit(d0) { return Err(8); }
+    if d0 == 48 && i + 1 < end { return Err(8); } // no leading zero
+
+    let max_div10: i64 = 922337203685477580;
+    let min_div10: i64 = -922337203685477580;
+    let max_last: i64 = 7;
+    let min_last: i64 = 8;
+    let ten: i64 = 10;
+    let mut acc: i64 = 0;
+    while i < end {
+        let c = str_byte(src, i);
+        if !is_digit(c) { return Err(8); }
+        let d = (c - 48) as i64;
+        if neg == 1 {
+            if acc < min_div10 || (acc == min_div10 && d > min_last) { return Err(8); }
+            acc = acc * ten - d;
+        } else {
+            if acc > max_div10 || (acc == max_div10 && d > max_last) { return Err(8); }
+            acc = acc * ten + d;
+        }
+        i += 1;
+    }
+    Ok(acc)
+}
+
+fn match_token(src: str, start: i32, end: i32, lit: str) -> bool {
+    let n = str_len(lit);
+    if end - start != n { return false; }
+    for i in 0..n {
+        if str_byte(src, start + i) != str_byte(lit, i) { return false; }
+    }
+    true
+}
+
+fn build_full_key(section: str, key: str, out: &mut String) {
+    out.clear();
+    if str_len(section) > 0 {
+        out.push_str(section);
+        out.push_byte(46); // '.'
+    }
+    out.push_str(key);
+}
+
+// Pass 1 (commit == 0) validates atomically; Pass 2 (commit == 1) populates `doc`.
+fn run_parse(src: str, doc: &mut TomlDoc, commit: i32) -> Result<i32, i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(1); }
+
+    let mut seen_secs = Map::new::<str, i32>();
+    let mut seen_keys = Map::new::<str, i32>();
+    let mut cur_sec = String::new();
+    let mut tmp_key = String::new();
+    let mut full_key = String::new();
+    let mut tmp_val = String::new();
+    let mut count = 0;
+
+    let mut pos = 0;
+    while pos < n {
+        let mut line_end = pos;
+        while line_end < n {
+            let b = str_byte(src, line_end);
+            if b == 10 { break; } // '\n'
+            if b == 13 { // '\r' must be followed by '\n'
+                if line_end + 1 >= n || str_byte(src, line_end + 1) != 10 {
+                    return Err(10);
+                }
+                break;
+            }
+            if b < 32 && b != 9 { return Err(10); }
+            if b == 127 { return Err(10); }
+            line_end += 1;
+        }
+        let next_pos = if line_end < n && str_byte(src, line_end) == 13 {
+            line_end + 2
+        } else if line_end < n {
+            line_end + 1
+        } else {
+            n
+        };
+
+        let i = skip_ws(src, pos, line_end);
+        if i >= line_end || str_byte(src, i) == 35 { // blank or '#'
+            pos = next_pos;
+            continue;
+        }
+
+        if str_byte(src, i) == 91 { // '[' section header
+            let mut close = -1;
+            for j in (i + 1)..line_end {
+                if str_byte(src, j) == 93 { // ']'
+                    close = j;
+                    break;
+                }
+            }
+            if close < 0 { return Err(2); }
+            parse_section_name(src, i + 1, close, &mut cur_sec)?;
+            check_trailing(src, close + 1, line_end)?;
+            if seen_secs.contains(cur_sec.as_str()) { return Err(5); }
+            seen_secs.insert(cur_sec.as_str(), 1);
+            pos = next_pos;
+            continue;
+        }
+
+        // Bare key = value
+        let mut k = i;
+        while k < line_end && is_key_char(str_byte(src, k)) != 0 { k += 1; }
+        if k == i { return Err(4); }
+        tmp_key.clear();
+        for j in i..k {
+            tmp_key.push_byte(str_byte(src, j));
+        }
+        let after_k = skip_ws(src, k, line_end);
+        if after_k >= line_end || str_byte(src, after_k) != 61 { // '='
+            return Err(3);
+        }
+        build_full_key(cur_sec.as_str(), tmp_key.as_str(), &mut full_key);
+        if seen_keys.contains(full_key.as_str()) { return Err(5); }
+        seen_keys.insert(full_key.as_str(), 1);
+
+        let vstart = skip_ws(src, after_k + 1, line_end);
+        if vstart >= line_end || str_byte(src, vstart) == 35 { return Err(9); }
+
+        let vb = str_byte(src, vstart);
+        if vb == 34 { // quoted string
+            tmp_val.clear();
+            let after_v = parse_basic_string(src, vstart, line_end, &mut tmp_val)?;
+            check_trailing(src, after_v, line_end)?;
+            if commit == 1 {
+                let off = doc.str_data.len();
+                let ln = tmp_val.len();
+                doc.str_data.push_str(tmp_val.as_str());
+                doc.index.insert(full_key.as_str(), count);
+                doc.kinds.push(1);
+                doc.ints.push(0 as i64);
+                doc.bools.push(0);
+                doc.str_offs.push(off);
+                doc.str_lens.push(ln);
+            }
+        } else {
+            let mut vend = vstart;
+            while vend < line_end {
+                let c = str_byte(src, vend);
+                if is_ws(c) != 0 || c == 35 { break; }
+                vend += 1;
+            }
+            check_trailing(src, vend, line_end)?;
+            if match_token(src, vstart, vend, "true") {
+                if commit == 1 {
+                    doc.index.insert(full_key.as_str(), count);
+                    doc.kinds.push(3);
+                    doc.ints.push(0 as i64);
+                    doc.bools.push(1);
+                    doc.str_offs.push(0);
+                    doc.str_lens.push(0);
+                }
+            } else if match_token(src, vstart, vend, "false") {
+                if commit == 1 {
+                    doc.index.insert(full_key.as_str(), count);
+                    doc.kinds.push(3);
+                    doc.ints.push(0 as i64);
+                    doc.bools.push(0);
+                    doc.str_offs.push(0);
+                    doc.str_lens.push(0);
+                }
+            } else if vb == 45 || vb == 43 || (is_digit(vb) != 0) {
+                let iv = parse_i64_token(src, vstart, vend)?;
+                if commit == 1 {
+                    doc.index.insert(full_key.as_str(), count);
+                    doc.kinds.push(2);
+                    doc.ints.push(iv);
+                    doc.bools.push(0);
+                    doc.str_offs.push(0);
+                    doc.str_lens.push(0);
+                }
+            } else {
+                return Err(9);
+            }
+        }
+        count += 1;
+        pos = next_pos;
+    }
+    if commit == 1 {
+        doc.count = count;
+    }
+    Ok(count)
+}
+
+// Strictly parses `src` into `doc` atomically (`doc` untouched on any error).
+// Returns the number of parsed key/value entries.
+pub fn parse_toml(src: str, doc: &mut TomlDoc) -> Result<i32, i32> {
+    let _ = run_parse(src, doc, 0)?;
+    doc.clear();
+    run_parse(src, doc, 1)
+}

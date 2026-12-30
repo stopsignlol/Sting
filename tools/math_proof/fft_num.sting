@@ -1,0 +1,397 @@
+// tools/math_proof/fft_num.sting
+// Pure-Sting iterative Radix-2 Cooley-Tukey FFT & inverse IFFT over `Vec<f64>`
+// real/imaginary arrays, with power-of-2 guards via `Result`, exact O(N^2) DFT
+// oracle, Parseval energy helper, linear & circular convolution, and NaN-safe
+// `f64_abs` epsilon comparisons (zero structural `==` on floats).
+//
+// Zero external dependencies. Pure M80/M81 baseline (no M83 builtins required).
+// Zero `Buf` handles (uses `Vec<f64>` with automatic `Drop`).
+//
+// Conventions:
+//   Forward DFT: X[k] = sum_{n=0}^{N-1} x[n] * exp(-i * 2*pi * k * n / N)
+//   Inverse DFT: x[n] = (1/N) * sum_{k=0}^{N-1} X[k] * exp(+i * 2*pi * k * n / N)
+//   Parseval:    sum_{n=0}^{N-1} |x[n]|^2 == (1/N) * sum_{k=0}^{N-1} |X[k]|^2
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_LEN_MISMATCH (re.len() != im.len(), or vector lengths disagree)
+//   2 = ERR_NOT_POW2     (length <= 0 or not a power of 2 for Radix-2 FFT/IFFT)
+//   3 = ERR_INVALID_ARG  (empty input, negative size/eps, OOB index, or size overflow)
+
+pub fn err_len_mismatch() -> i32 { 1 }
+pub fn err_not_pow2() -> i32 { 2 }
+pub fn err_invalid_arg() -> i32 { 3 }
+
+fn pi() -> f64 {
+    3.14159265358979323846
+}
+
+pub fn is_pow2(n: i32) -> bool {
+    if n <= 0 { return false; }
+    if (n & (n - 1)) == 0 { true } else { false }
+}
+
+pub fn next_pow2(n: i32) -> Result<i32, i32> {
+    if n < 0 { return Err(3); }
+    if n <= 1 { return Ok(1); }
+    let mut p = 1;
+    while p < n {
+        if p > 536870912 { return Err(3); } // avoid i32 overflow before p * 2
+        p = p * 2;
+    }
+    Ok(p)
+}
+
+pub struct ComplexVec {
+    re: Vec<f64>,
+    im: Vec<f64>,
+}
+
+fn cv_new() -> ComplexVec {
+    ComplexVec {
+        re: Vec::new::<f64>(),
+        im: Vec::new::<f64>(),
+    }
+}
+
+fn cv_zeros(n: i32) -> Result<ComplexVec, i32> {
+    if n < 0 { return Err(3); }
+    let mut re = Vec::new::<f64>();
+    let mut im = Vec::new::<f64>();
+    for _ in 0..n {
+        re.push(0.0);
+        im.push(0.0);
+    }
+    Ok(ComplexVec { re, im })
+}
+
+impl ComplexVec {
+    pub fn new() -> ComplexVec {
+        cv_new()
+    }
+
+    pub fn zeros(n: i32) -> Result<ComplexVec, i32> {
+        cv_zeros(n)
+    }
+
+    pub fn from_vecs(re: Vec<f64>, im: Vec<f64>) -> Result<ComplexVec, i32> {
+        if re.len() != im.len() { return Err(1); }
+        Ok(ComplexVec { re, im })
+    }
+
+    pub fn from_real(src: &Vec<f64>) -> ComplexVec {
+        let n = src.len();
+        let mut re = Vec::new::<f64>();
+        let mut im = Vec::new::<f64>();
+        for i in 0..n {
+            re.push(src[i]);
+            im.push(0.0);
+        }
+        ComplexVec { re, im }
+    }
+
+    pub fn clone_cv(&self) -> ComplexVec {
+        let n = self.re.len();
+        let mut re = Vec::new::<f64>();
+        let mut im = Vec::new::<f64>();
+        for i in 0..n {
+            re.push(self.re[i]);
+            im.push(self.im[i]);
+        }
+        ComplexVec { re, im }
+    }
+
+    pub fn len(&self) -> i32 {
+        self.re.len()
+    }
+
+    pub fn push(&mut self, r: f64, i: f64) {
+        self.re.push(r);
+        self.im.push(i);
+    }
+
+    pub fn re_at(&self, idx: i32) -> Result<f64, i32> {
+        if idx < 0 || idx >= self.re.len() { return Err(3); }
+        Ok(self.re[idx])
+    }
+
+    pub fn im_at(&self, idx: i32) -> Result<f64, i32> {
+        if idx < 0 || idx >= self.im.len() { return Err(3); }
+        Ok(self.im[idx])
+    }
+
+    pub fn set(&mut self, idx: i32, r: f64, i: f64) -> Result<(), i32> {
+        if self.re.len() != self.im.len() { return Err(1); }
+        if idx < 0 || idx >= self.re.len() { return Err(3); }
+        self.re[idx] = r;
+        self.im[idx] = i;
+        Ok(())
+    }
+
+    // Total squared Euclidean energy: sum(re[i]^2 + im[i]^2).
+    pub fn energy(&self) -> f64 {
+        let n = self.re.len();
+        let mut acc = 0.0;
+        for i in 0..n {
+            let r = self.re[i];
+            let im = self.im[i];
+            acc = acc + r * r + im * im;
+        }
+        acc
+    }
+
+    // NaN-safe componentwise epsilon check using `f64_abs`.
+    pub fn approx_eq(&self, other: &ComplexVec, eps: f64) -> bool {
+        if eps < 0.0 { return false; }
+        let n = self.re.len();
+        if n != self.im.len() || n != other.re.len() || n != other.im.len() {
+            return false;
+        }
+        for i in 0..n {
+            let dr = f64_abs(self.re[i] - other.re[i]);
+            let di = f64_abs(self.im[i] - other.im[i]);
+            if dr <= eps { } else { return false; }
+            if di <= eps { } else { return false; }
+        }
+        true
+    }
+
+    pub fn max_err(&self, other: &ComplexVec) -> Result<f64, i32> {
+        let n = self.re.len();
+        if n != self.im.len() || n != other.re.len() || n != other.im.len() {
+            return Err(1);
+        }
+        let mut mx = 0.0;
+        for i in 0..n {
+            let dr = f64_abs(self.re[i] - other.re[i]);
+            let di = f64_abs(self.im[i] - other.im[i]);
+            if dr > mx { mx = dr; }
+            if di > mx { mx = di; }
+        }
+        Ok(mx)
+    }
+
+    // Iterative in-place Radix-2 Cooley-Tukey FFT (`inverse == false`) or
+    // inverse IFFT (`inverse == true`). Guarded for equal lengths and power-of-2 size.
+    pub fn fft_in_place(&mut self, inverse: bool) -> Result<(), i32> {
+        let n = self.re.len();
+        if n != self.im.len() { return Err(1); }
+        if !is_pow2(n) { return Err(2); }
+        if n == 1 { return Ok(()); }
+
+        // Bit-reversal permutation.
+        let mut j = 0;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while (j & bit) != 0 {
+                j = j ^ bit;
+                bit = bit >> 1;
+            }
+            j = j ^ bit;
+            if i < j {
+                let tr = self.re[i];
+                let ti = self.im[i];
+                self.re[i] = self.re[j];
+                self.im[i] = self.im[j];
+                self.re[j] = tr;
+                self.im[j] = ti;
+            }
+        }
+
+        // Iterative butterfly stages. Twiddle factors are computed directly
+        // via `f64_cos`/`f64_sin` per `k` to avoid compounding recurrence drift.
+        let sign = if inverse { 1.0 } else { -1.0 };
+        let two_pi = 2.0 * pi();
+        let mut stage_len = 2;
+        while stage_len <= n {
+            let half = stage_len / 2;
+            let ang = sign * two_pi / (stage_len as f64);
+            for k in 0..half {
+                let theta = ang * (k as f64);
+                let wr = f64_cos(theta);
+                let wi = f64_sin(theta);
+                let mut start = 0;
+                while start < n {
+                    let i0 = start + k;
+                    let i1 = i0 + half;
+                    let ur = self.re[i0];
+                    let ui = self.im[i0];
+                    let rr = self.re[i1];
+                    let ri = self.im[i1];
+                    let vr = rr * wr - ri * wi;
+                    let vi = rr * wi + ri * wr;
+                    self.re[i0] = ur + vr;
+                    self.im[i0] = ui + vi;
+                    self.re[i1] = ur - vr;
+                    self.im[i1] = ui - vi;
+                    start = start + stage_len;
+                }
+            }
+            if stage_len > n / 2 { break; }
+            stage_len = stage_len * 2;
+        }
+
+        if inverse {
+            let inv_n = 1.0 / (n as f64);
+            for i in 0..n {
+                self.re[i] = self.re[i] * inv_n;
+                self.im[i] = self.im[i] * inv_n;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn fft(x: &ComplexVec) -> Result<ComplexVec, i32> {
+    if x.re.len() != x.im.len() { return Err(1); }
+    if !is_pow2(x.re.len()) { return Err(2); }
+    let mut out = x.clone_cv();
+    out.fft_in_place(false)?;
+    Ok(out)
+}
+
+pub fn ifft(x: &ComplexVec) -> Result<ComplexVec, i32> {
+    if x.re.len() != x.im.len() { return Err(1); }
+    if !is_pow2(x.re.len()) { return Err(2); }
+    let mut out = x.clone_cv();
+    out.fft_in_place(true)?;
+    Ok(out)
+}
+
+pub fn fft_vecs(re: &Vec<f64>, im: &Vec<f64>) -> Result<ComplexVec, i32> {
+    let n = re.len();
+    if n != im.len() { return Err(1); }
+    if !is_pow2(n) { return Err(2); }
+    let mut out = cv_new();
+    for i in 0..n {
+        out.push(re[i], im[i]);
+    }
+    out.fft_in_place(false)?;
+    Ok(out)
+}
+
+pub fn ifft_vecs(re: &Vec<f64>, im: &Vec<f64>) -> Result<ComplexVec, i32> {
+    let n = re.len();
+    if n != im.len() { return Err(1); }
+    if !is_pow2(n) { return Err(2); }
+    let mut out = cv_new();
+    for i in 0..n {
+        out.push(re[i], im[i]);
+    }
+    out.fft_in_place(true)?;
+    Ok(out)
+}
+
+// Pointwise complex multiplication: out[k] = a[k] * b[k].
+pub fn pointwise_mul(a: &ComplexVec, b: &ComplexVec) -> Result<ComplexVec, i32> {
+    let n = a.re.len();
+    if n != a.im.len() || n != b.re.len() || n != b.im.len() {
+        return Err(1);
+    }
+    let mut out = cv_new();
+    for k in 0..n {
+        let ar = a.re[k];
+        let ai = a.im[k];
+        let br = b.re[k];
+        let bi = b.im[k];
+        out.push(ar * br - ai * bi, ar * bi + ai * br);
+    }
+    Ok(out)
+}
+
+// Direct O(N^2) DFT oracle for independent verification (works for any n >= 1).
+pub fn dft_naive(x: &ComplexVec, inverse: bool) -> Result<ComplexVec, i32> {
+    let n = x.re.len();
+    if n != x.im.len() { return Err(1); }
+    if n <= 0 { return Err(3); }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let base = sign * 2.0 * pi() / (n as f64);
+    let scale = if inverse { 1.0 / (n as f64) } else { 1.0 };
+    let mut out = cv_new();
+    for k in 0..n {
+        let mut sr = 0.0;
+        let mut si = 0.0;
+        let fk = k as f64;
+        for t in 0..n {
+            let theta = base * fk * (t as f64);
+            let wr = f64_cos(theta);
+            let wi = f64_sin(theta);
+            let xr = x.re[t];
+            let xi = x.im[t];
+            sr = sr + (xr * wr - xi * wi);
+            si = si + (xr * wi + xi * wr);
+        }
+        out.push(sr * scale, si * scale);
+    }
+    Ok(out)
+}
+
+// Naive linear convolution of two non-empty real signals.
+pub fn convolve_naive(a: &Vec<f64>, b: &Vec<f64>) -> Result<Vec<f64>, i32> {
+    let na = a.len();
+    let nb = b.len();
+    if na <= 0 || nb <= 0 { return Err(3); }
+    if na > 536870912 - nb { return Err(3); }
+    let out_len = na + nb - 1;
+    let mut cv = cv_zeros(out_len)?;
+    for i in 0..na {
+        for j in 0..nb {
+            let idx = i + j;
+            cv.re[idx] = cv.re[idx] + a[i] * b[j];
+        }
+    }
+    Ok(cv.re)
+}
+
+// Linear convolution via zero-padded Radix-2 FFT: IFFT(FFT(a_pad) * FFT(b_pad)).
+pub fn convolve_fft(a: &Vec<f64>, b: &Vec<f64>) -> Result<Vec<f64>, i32> {
+    let na = a.len();
+    let nb = b.len();
+    if na <= 0 || nb <= 0 { return Err(3); }
+    if na > 536870912 - nb { return Err(3); }
+    let out_len = na + nb - 1;
+    let m = next_pow2(out_len)?;
+    let mut pa = cv_zeros(m)?;
+    let mut pb = cv_zeros(m)?;
+    for i in 0..na {
+        pa.re[i] = a[i];
+    }
+    for j in 0..nb {
+        pb.re[j] = b[j];
+    }
+    pa.fft_in_place(false)?;
+    pb.fft_in_place(false)?;
+    let mut prod = pointwise_mul(&pa, &pb)?;
+    prod.fft_in_place(true)?;
+    let mut out = Vec::new::<f64>();
+    for k in 0..out_len {
+        out.push(prod.re[k]);
+    }
+    Ok(out)
+}
+
+// Naive circular convolution of two equal-length non-empty real signals.
+pub fn circular_convolve_naive(a: &Vec<f64>, b: &Vec<f64>) -> Result<Vec<f64>, i32> {
+    let n = a.len();
+    if n != b.len() { return Err(1); }
+    if n <= 0 { return Err(3); }
+    let mut cv = cv_zeros(n)?;
+    for i in 0..n {
+        for j in 0..n {
+            let idx = (i + j) % n;
+            cv.re[idx] = cv.re[idx] + a[i] * b[j];
+        }
+    }
+    Ok(cv.re)
+}
+
+// NaN-safe epsilon equality helper for real `Vec<f64>` outputs.
+pub fn vec_approx_eq(a: &Vec<f64>, b: &Vec<f64>, eps: f64) -> bool {
+    if eps < 0.0 { return false; }
+    let n = a.len();
+    if n != b.len() { return false; }
+    for i in 0..n {
+        let d = f64_abs(a[i] - b[i]);
+        if d <= eps { } else { return false; }
+    }
+    true
+}

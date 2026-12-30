@@ -1,0 +1,119 @@
+// stdlib/sql_lite_test.sting
+// Test suite for stdlib/sql_lite.sting (schema, PK uniqueness, injection-proof
+// bound parameters, BEGIN/COMMIT/ROLLBACK incl. text pool rewind, equality/range
+// scans, sorted projection).
+
+mod sql_lite;
+
+fn assert_unit_err(r: Result<(), i32>, want: i32) {
+    match r {
+        Ok(_) => { assert(0 == 1); }
+        Err(e) => { assert(e == want); }
+    }
+}
+
+fn main() -> i32 {
+    // Reject invalid schema
+    assert(sql_lite::table_new(2, 64).is_err());
+
+    let mut tbl: sql_lite::Table = sql_lite::table_new(3, 4096).unwrap();
+    let pks: Buf = buf_new(1024);
+
+    // Type check mismatch rejected
+    assert_unit_err(
+        sql_lite::insert(&mut tbl, 1, sql_lite::param_text("bad"), sql_lite::param_text("x"), sql_lite::param_bool(true)),
+        sql_lite::SQL_ERR_TYPE
+    );
+
+    // Insert 4 rows including an SQL-injection payload stored verbatim
+    let inj: str = "'; DROP TABLE users; --";
+    assert(sql_lite::insert(&mut tbl, 10, sql_lite::param_int(400), sql_lite::param_text("alice"), sql_lite::param_bool(true)).is_ok());
+    assert(sql_lite::insert(&mut tbl, 20, sql_lite::param_int(100), sql_lite::param_text(inj), sql_lite::param_bool(false)).is_ok());
+    assert(sql_lite::insert(&mut tbl, 30, sql_lite::param_int(250), sql_lite::param_text("carol"), sql_lite::param_bool(true)).is_ok());
+    assert(sql_lite::insert(&mut tbl, 40, sql_lite::param_int(250), sql_lite::param_text("dave"), sql_lite::param_bool(true)).is_ok());
+    assert(tbl.live_count == 4);
+
+    // Unique PK constraint
+    assert_unit_err(
+        sql_lite::insert(&mut tbl, 10, sql_lite::param_int(1), sql_lite::param_text("dup"), sql_lite::param_bool(false)),
+        sql_lite::SQL_ERR_DUP_PK
+    );
+
+    // Injection-proof parameterized equality scan finds ONLY row 20
+    assert(sql_lite::scan_eq(&tbl, sql_lite::param_text(inj), pks) == 1);
+    assert(sql_lite::pk_out_get(pks, 0) == 20);
+    assert(tbl.live_count == 4);
+
+    // Equality scan on bool column
+    assert(sql_lite::scan_eq(&tbl, sql_lite::param_bool(true), pks) == 3);
+
+    // Range scan on int column [150, 300]
+    assert(sql_lite::scan_range_int(&tbl, sql_lite::param_int(150), sql_lite::param_int(300), pks).unwrap() == 2);
+    assert(sql_lite::pk_out_get(pks, 0) == 30 && sql_lite::pk_out_get(pks, 1) == 40);
+
+    // Sorted projection by int asc (tie-broken by pk): 20(100), 30(250), 40(250), 10(400)
+    assert(sql_lite::sort_by_int_asc(&tbl, pks) == 4);
+    assert(sql_lite::pk_out_get(pks, 0) == 20);
+    assert(sql_lite::pk_out_get(pks, 1) == 30);
+    assert(sql_lite::pk_out_get(pks, 2) == 40);
+    assert(sql_lite::pk_out_get(pks, 3) == 10);
+
+    // Transaction lifecycle errors
+    assert_unit_err(sql_lite::commit(&mut tbl), sql_lite::SQL_ERR_NO_TX);
+    assert_unit_err(sql_lite::rollback(&mut tbl), sql_lite::SQL_ERR_NO_TX);
+
+    // Multi-op atomic ROLLBACK across insert + update + delete (and text pool rewind!)
+    let pool_before: i32 = buf_len(tbl.pool);
+    assert(sql_lite::begin(&mut tbl).is_ok());
+    assert_unit_err(sql_lite::begin(&mut tbl), sql_lite::SQL_ERR_TX_ACTIVE);
+    assert(sql_lite::insert(&mut tbl, 50, sql_lite::param_int(999), sql_lite::param_text("temp"), sql_lite::param_bool(false)).is_ok());
+    assert(sql_lite::update_by_pk(&mut tbl, 10, sql_lite::param_int(777), sql_lite::param_text("alice2"), sql_lite::param_bool(false)).is_ok());
+    assert(sql_lite::delete_by_pk(&mut tbl, 30).is_ok());
+    assert(tbl.live_count == 4);
+    assert(sql_lite::get_by_pk(&tbl, 30).is_none());
+    assert(sql_lite::get_by_pk(&tbl, 50).is_some());
+
+    assert(sql_lite::rollback(&mut tbl).is_ok());
+    assert(buf_len(tbl.pool) == pool_before);
+    assert(tbl.live_count == 4);
+    assert(sql_lite::get_by_pk(&tbl, 50).is_none());
+    let r10: sql_lite::Row = sql_lite::get_by_pk(&tbl, 10).unwrap();
+    assert(r10.c_int == 400 && r10.c_bool == 1 && sql_lite::row_text_eq(&tbl, r10, "alice") == 1);
+    let r30: sql_lite::Row = sql_lite::get_by_pk(&tbl, 30).unwrap();
+    assert(r30.c_int == 250 && sql_lite::row_text_eq(&tbl, r30, "carol") == 1);
+
+    // Committed transaction persists
+    assert(sql_lite::begin(&mut tbl).is_ok());
+    assert(sql_lite::update_by_pk(&mut tbl, 10, sql_lite::param_int(500), sql_lite::param_text("alice_committed"), sql_lite::param_bool(true)).is_ok());
+    assert(sql_lite::delete_by_pk(&mut tbl, 40).is_ok());
+    assert(sql_lite::commit(&mut tbl).is_ok());
+    assert(tbl.live_count == 3);
+    assert(sql_lite::get_by_pk(&tbl, 40).is_none());
+    let r10b: sql_lite::Row = sql_lite::get_by_pk(&tbl, 10).unwrap();
+    let mut s10b: String = sql_lite::row_text(&tbl, r10b);
+    assert(r10b.c_int == 500 && str_eq(s10b.as_str(), "alice_committed") == 1);
+    s10b.free();
+
+    buf_free(pks);
+    assert(sql_lite::table_free(&mut tbl) == 0);
+
+    // Capacity atomicity: filling all 256 PK slots leaves rows & pool untouched on 257th insert.
+    let mut full: sql_lite::Table = sql_lite::table_new(3, 4096).unwrap();
+    let mut fi: i32 = 0;
+    while fi < 256 {
+        assert(sql_lite::insert(&mut full, fi as i64, sql_lite::param_int(fi as i64), sql_lite::param_text("ok"), sql_lite::param_bool(true)).is_ok());
+        fi = fi + 1;
+    }
+    let rows_len_full: i32 = buf_len(full.rows);
+    let pool_len_full: i32 = buf_len(full.pool);
+    assert_unit_err(
+        sql_lite::insert(&mut full, 9999, sql_lite::param_int(0), sql_lite::param_text("overflow"), sql_lite::param_bool(false)),
+        sql_lite::SQL_ERR_BUF
+    );
+    assert(full.row_count == 256 && full.live_count == 256);
+    assert(buf_len(full.rows) == rows_len_full && buf_len(full.pool) == pool_len_full);
+    assert(sql_lite::table_free(&mut full) == 0);
+
+    println("SQL_LITE_TEST PASS (schema, pk_index, param_injection_safe, begin/commit/rollback, pool_rewind, pk_atomicity, scans, sort)");
+    return 0;
+}

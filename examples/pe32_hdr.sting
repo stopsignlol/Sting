@@ -1,0 +1,274 @@
+// examples/pe32_hdr.sting
+// Offline defensive PE32 / PE32+ COFF header validator over `Buf`.
+// Exercises: `Buf` (`buf_new`, `buf_u16_le`, `buf_u32_le`, `buf_put_u16_le`,
+// `buf_put_u32_le`, `b.get`, `b.set`, `b.push`, `b.len`), `defer { b.free(); }`,
+// `copy struct PeInfo`, checked `e_lfanew`/section-bounds arithmetic (`i64`),
+// `u32` W+X flag detection, and a 100-iter stress loop (> `STING_BUF_MAX=64`).
+// Error codes: 1 = truncated DOS header (< 64B), 2 = bad MZ magic,
+//   3 = invalid/overflow/OOB e_lfanew, 4 = bad PE\0\0 signature,
+//   5 = unsupported machine, 6 = bad num_sections or truncated section table,
+//   7 = bad opt-header magic/size/machine mismatch,
+//   8 = section raw data overlaps headers or exceeds file length,
+//   9 = forbidden W+X section (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE).
+
+copy struct PeInfo {
+    machine: i32,
+    opt_magic: i32,
+    is_pe32_plus: bool,
+    num_sections: i32,
+    e_lfanew: i32,
+    size_of_headers: i64,
+}
+
+fn pe_err(r: Result<PeInfo, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn must_pe(r: Result<PeInfo, i32>) -> PeInfo {
+    assert(r.is_ok());
+    r.unwrap_or(PeInfo {
+        machine: 0, opt_magic: 0, is_pe32_plus: false,
+        num_sections: 0, e_lfanew: 0, size_of_headers: 0,
+    })
+}
+
+fn parse_pe(b: Buf) -> Result<PeInfo, i32> {
+    let n = b.len();
+    if n < 64 { return Err(1); }
+    if b.get(0) != 0x4D || b.get(1) != 0x5A { return Err(2); } // 'M', 'Z'
+
+    let lfanew64 = buf_u32_le(b, 60);
+    let n64 = n as i64;
+    if lfanew64 < (64 as i64) || lfanew64 > n64 - (24 as i64) { return Err(3); }
+    let pe = lfanew64 as i32;
+
+    if b.get(pe) != 0x50 || b.get(pe + 1) != 0x45 || b.get(pe + 2) != 0 || b.get(pe + 3) != 0 {
+        return Err(4); // "PE\0\0"
+    }
+
+    let machine = buf_u16_le(b, pe + 4) as i32;
+    if machine != 0x014C && machine != 0x8664 && machine != 0xAA64 { return Err(5); }
+    let num_sections = buf_u16_le(b, pe + 6) as i32;
+    if num_sections < 1 || num_sections > 96 { return Err(6); }
+    let size_of_opt = buf_u16_le(b, pe + 20) as i32;
+
+    let opt = pe + 24;
+    if (opt as i64) + (size_of_opt as i64) > n64 { return Err(7); }
+    if size_of_opt < 2 { return Err(7); }
+    let opt_magic = buf_u16_le(b, opt) as i32;
+    let is_plus = if opt_magic == 0x20B { true } else { false };
+    if opt_magic != 0x10B && opt_magic != 0x20B { return Err(7); }
+    if is_plus { if size_of_opt < 112 { return Err(7); } }
+    if !is_plus { if size_of_opt < 96 { return Err(7); } }
+    if machine == 0x014C { if is_plus { return Err(7); } }
+    if machine == 0x8664 || machine == 0xAA64 { if !is_plus { return Err(7); } }
+
+    let sec_off = opt + size_of_opt;
+    let sec_bytes = (num_sections as i64) * (40 as i64);
+    if (sec_off as i64) + sec_bytes > n64 { return Err(6); }
+
+    let size_of_headers = buf_u32_le(b, opt + 60);
+    if size_of_headers < (sec_off as i64) + sec_bytes || size_of_headers > n64 { return Err(8); }
+
+    let mem_write: u32 = 0x80000000;
+    let mem_exec: u32 = 0x20000000;
+    let zero_u: u32 = 0;
+    for i in 0..num_sections {
+        let s = sec_off + i * 40;
+        let raw_size = buf_u32_le(b, s + 16);
+        let raw_ptr = buf_u32_le(b, s + 20);
+        let chars = buf_u32_le(b, s + 36) as u32;
+        if (chars & mem_write) != zero_u && (chars & mem_exec) != zero_u {
+            return Err(9);
+        }
+        if raw_size > (0 as i64) {
+            if raw_ptr < size_of_headers { return Err(8); }
+            if raw_ptr > n64 - raw_size { return Err(8); }
+        }
+    }
+
+    Ok(PeInfo {
+        machine: machine,
+        opt_magic: opt_magic,
+        is_pe32_plus: is_plus,
+        num_sections: num_sections,
+        e_lfanew: pe,
+        size_of_headers: size_of_headers,
+    })
+}
+
+fn fill_pe(b: Buf, total_len: i32, machine: u32, opt_magic: u32, opt_size: u32, sec_chars0: u32, sec_chars1: u32) {
+    for _ in 0..total_len { assert(b.push(0) >= 0); }
+    assert(b.set(0, 0x4D) >= 0); // 'M'
+    assert(b.set(1, 0x5A) >= 0); // 'Z'
+    assert(buf_put_u32_le(b, 60, 0x80 as u32) >= 0); // e_lfanew = 128
+
+    let pe = 128;
+    assert(b.set(pe, 0x50) >= 0); // 'P'
+    assert(b.set(pe + 1, 0x45) >= 0); // 'E'
+    assert(buf_put_u16_le(b, pe + 4, machine) >= 0);
+    assert(buf_put_u16_le(b, pe + 6, 2 as u32) >= 0); // 2 sections
+    assert(buf_put_u16_le(b, pe + 20, opt_size) >= 0);
+
+    let opt = pe + 24;
+    assert(buf_put_u16_le(b, opt, opt_magic) >= 0);
+    assert(buf_put_u32_le(b, opt + 60, 512 as u32) >= 0); // SizeOfHeaders = 512
+
+    let s0 = opt + (opt_size as i32);
+    assert(buf_put_u32_le(b, s0 + 16, 256 as u32) >= 0); // RawSize
+    assert(buf_put_u32_le(b, s0 + 20, 512 as u32) >= 0); // RawPtr
+    assert(buf_put_u32_le(b, s0 + 36, sec_chars0) >= 0);
+
+    let s1 = s0 + 40;
+    assert(buf_put_u32_le(b, s1 + 16, 256 as u32) >= 0);
+    assert(buf_put_u32_le(b, s1 + 20, 768 as u32) >= 0);
+    assert(buf_put_u32_le(b, s1 + 36, sec_chars1) >= 0);
+}
+
+fn test_valid() {
+    let rx: u32 = 0x60000020; // READ | EXEC | CODE
+    let rw: u32 = 0xC0000040; // READ | WRITE | INIT_DATA
+
+    let b64 = buf_new(1024);
+    defer { b64.free(); }
+    fill_pe(b64, 1024, 0x8664 as u32, 0x20B as u32, 240 as u32, rx, rw);
+    let p64 = must_pe(parse_pe(b64));
+    assert(p64.machine == 0x8664 && p64.opt_magic == 0x20B);
+    assert(p64.is_pe32_plus);
+    assert(p64.num_sections == 2 && p64.e_lfanew == 128 && p64.size_of_headers == (512 as i64));
+
+    let b32 = buf_new(1024);
+    defer { b32.free(); }
+    fill_pe(b32, 1024, 0x014C as u32, 0x10B as u32, 224 as u32, rx, rw);
+    let p32 = must_pe(parse_pe(b32));
+    assert(p32.machine == 0x014C);
+    assert(!p32.is_pe32_plus);
+
+    let ba = buf_new(1024);
+    defer { ba.free(); }
+    fill_pe(ba, 1024, 0xAA64 as u32, 0x20B as u32, 240 as u32, rx, rw);
+    let pa = must_pe(parse_pe(ba));
+    assert(pa.machine == 0xAA64);
+    assert(pa.is_pe32_plus);
+}
+
+fn test_invalid() {
+    let rx: u32 = 0x60000020;
+    let rw: u32 = 0xC0000040;
+    let wx: u32 = 0xE0000020;
+
+    // Truncated DOS header.
+    let e = buf_new(64);
+    defer { e.free(); }
+    assert(pe_err(parse_pe(e)) == 1);
+    for _ in 0..63 { assert(e.push(0) >= 0); }
+    assert(pe_err(parse_pe(e)) == 1);
+
+    // Bad MZ magic.
+    let bm = buf_new(1024);
+    defer { bm.free(); }
+    fill_pe(bm, 1024, 0x8664 as u32, 0x20B as u32, 240 as u32, rx, rw);
+    assert(bm.set(0, 0x58) >= 0);
+    assert(pe_err(parse_pe(bm)) == 2);
+
+    // Invalid / overflowing / OOB e_lfanew.
+    assert(bm.set(0, 0x4D) >= 0);
+    assert(buf_put_u32_le(bm, 60, 32 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 3);
+    assert(buf_put_u32_le(bm, 60, 0xFFFFFFF0 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 3);
+    assert(buf_put_u32_le(bm, 60, 1010 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 3);
+
+    // Bad PE\0\0 signature.
+    assert(buf_put_u32_le(bm, 60, 128 as u32) >= 0);
+    assert(bm.set(130, 1) >= 0);
+    assert(pe_err(parse_pe(bm)) == 4);
+    assert(bm.set(130, 0) >= 0);
+
+    // Unsupported machine, bad num_sections.
+    assert(buf_put_u16_le(bm, 132, 0x0200 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 5);
+    assert(buf_put_u16_le(bm, 132, 0x8664 as u32) >= 0);
+    assert(buf_put_u16_le(bm, 134, 0 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 6);
+    assert(buf_put_u16_le(bm, 134, 97 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 6);
+    assert(buf_put_u16_le(bm, 134, 2 as u32) >= 0);
+
+    // Bad optional header magic / mismatch / too small.
+    assert(buf_put_u16_le(bm, 152, 0x10B as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 7);
+    assert(buf_put_u16_le(bm, 152, 0x9999 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 7);
+    assert(buf_put_u16_le(bm, 152, 0x20B as u32) >= 0);
+    assert(buf_put_u16_le(bm, 148, 80 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 7);
+    assert(buf_put_u16_le(bm, 148, 240 as u32) >= 0);
+
+    // Truncated section table (Err 6): 2 sections need 152 + 240 + 80 = 472 bytes.
+    let trunc_sec = buf_new(471);
+    defer { trunc_sec.free(); }
+    for _ in 0..471 { assert(trunc_sec.push(0) >= 0); }
+    assert(trunc_sec.set(0, 0x4D) >= 0);
+    assert(trunc_sec.set(1, 0x5A) >= 0);
+    assert(buf_put_u32_le(trunc_sec, 60, 128 as u32) >= 0);
+    assert(trunc_sec.set(128, 0x50) >= 0);
+    assert(trunc_sec.set(129, 0x45) >= 0);
+    assert(buf_put_u16_le(trunc_sec, 132, 0x8664 as u32) >= 0);
+    assert(buf_put_u16_le(trunc_sec, 134, 2 as u32) >= 0);
+    assert(buf_put_u16_le(trunc_sec, 148, 240 as u32) >= 0);
+    assert(buf_put_u16_le(trunc_sec, 152, 0x20B as u32) >= 0);
+    assert(buf_put_u32_le(trunc_sec, 212, 472 as u32) >= 0);
+    assert(pe_err(parse_pe(trunc_sec)) == 6);
+
+    // SizeOfHeaders < sec_off + sec_bytes (0 and 1 byte short), even if raw_ptr == 0.
+    let s0 = 152 + 240;
+    assert(buf_put_u32_le(bm, 152 + 60, 0 as u32) >= 0);
+    assert(buf_put_u32_le(bm, s0 + 20, 0 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 8);
+    assert(buf_put_u32_le(bm, 152 + 60, 471 as u32) >= 0);
+    assert(buf_put_u32_le(bm, s0 + 20, 471 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 8);
+    assert(buf_put_u32_le(bm, 152 + 60, 512 as u32) >= 0);
+
+    // Section raw bounds: overlap headers, past EOF (ptr & size), u32 overflow.
+    assert(buf_put_u32_le(bm, s0 + 20, 256 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 8);
+    assert(buf_put_u32_le(bm, s0 + 20, 900 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 8);
+    assert(buf_put_u32_le(bm, s0 + 20, 512 as u32) >= 0);
+    assert(buf_put_u32_le(bm, s0 + 16, 600 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 8);
+    assert(buf_put_u32_le(bm, s0 + 16, 256 as u32) >= 0);
+    assert(buf_put_u32_le(bm, s0 + 20, 0xFFFFFFF0 as u32) >= 0);
+    assert(pe_err(parse_pe(bm)) == 8);
+    assert(buf_put_u32_le(bm, s0 + 20, 512 as u32) >= 0);
+
+    // W+X section forbidden.
+    assert(buf_put_u32_le(bm, s0 + 36, wx) >= 0);
+    assert(pe_err(parse_pe(bm)) == 9);
+}
+
+fn main() -> i32 {
+    test_valid();
+    test_invalid();
+    let rx: u32 = 0x60000020;
+    let rw: u32 = 0xC0000040;
+    for i in 0..100 {
+        let b = buf_new(1024);
+        defer { b.free(); }
+        if i % 2 == 0 {
+            fill_pe(b, 1024, 0x8664 as u32, 0x20B as u32, 240 as u32, rx, rw);
+            assert(must_pe(parse_pe(b)).is_pe32_plus);
+        } else {
+            fill_pe(b, 1024, 0x014C as u32, 0x10B as u32, 224 as u32, rx, rw);
+            assert(!must_pe(parse_pe(b)).is_pe32_plus);
+        }
+    }
+    print_str("PE32_HDR PASS\n");
+    0
+}

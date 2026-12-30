@@ -1,3 +1,4 @@
+#![cfg(feature = "cranelift")]
 //! Cranelift unit and payload enums with match. C remains the default.
 
 use std::path::{Path, PathBuf};

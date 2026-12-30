@@ -1,0 +1,9 @@
+[package]
+name = "d2-packet"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "D2 hand parsers. Not a Sting compiler, and not a packet implementation."
+
+[lib]
+path = "src/lib.rs"

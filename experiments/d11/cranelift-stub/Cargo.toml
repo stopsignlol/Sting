@@ -1,0 +1,20 @@
+[package]
+name = "d11-cranelift-stub"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "D11 size stub. Not the Sting compiler."
+
+[[bin]]
+name = "d11-cranelift-stub"
+path = "src/main.rs"
+
+[dependencies]
+# Host ISA only (cranelift-codegen default features include host-arch).
+# Pinned to the Wasmtime 51.0.2 Cranelift line so the API matches the
+# published jit-minimal example.
+cranelift-codegen = { version = "=0.138.2", default-features = true }
+cranelift-frontend = "=0.138.2"
+cranelift-module = "=0.138.2"
+cranelift-native = "=0.138.2"
+cranelift-object = "=0.138.2"

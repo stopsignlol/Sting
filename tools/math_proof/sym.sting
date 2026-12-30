@@ -1,0 +1,2393 @@
+//! Pure-Sting Symbolic Algebra & Exact Differentiation Engine (`sym.sting`).
+//!
+//! Zero external dependencies; zero floating point; all constants are exact
+//! `i64` values with checked arithmetic (no silent overflow or truncation).
+//! Rational evaluation and autodiff cross-checks use exact checked `i64`
+//! rationals (`Rat { num: i64, den: i64 }`, positive `den`, GCD-reduced).
+//!
+//! AST pool layout (`SymPool`, 24 bytes/node in bounded `Buf`, cap <= 16384):
+//!   0..4    tag  (0=CONST, 1=VAR, 2=NEG, 3=ADD, 4=SUB, 5=MUL, 6=DIV, 7=POW)
+//!   4..8    a    child 0 index (-1 if none)
+//!   8..12   b    child 1 index (-1 if none)
+//!  12..20   val  i64 constant (CONST), variable id 0=x/1=y/2=z (VAR), or
+//!                integer exponent (POW)
+//!  20..24   rsv  reserved (0)
+//!
+//! Soundness guarantees:
+//!   - Checked `i64` folding: overflowing constant ops stay unfolded rather
+//!     than wrapping silently.
+//!   - Exact integer division only: `c1 / c2` folds iff `c2 != 0 && c1 % c2 == 0`
+//!     and `c1 / c2` does not overflow (`i64::MIN / -1`).
+//!   - `0 / e -> 0` and `e / e -> 1` fire ONLY when `e` is a provably nonzero
+//!     constant (never `0 / x -> 0` or `x / x -> 1`).
+//!   - `0 * e -> 0`, `e - e -> 0`, and `e^0 -> 1` fire only when `e` is
+//!     provably always defined (no variable division or variable negative power).
+//!   - `0^n -> 0` fires only for `n > 0` (never for `n < 0`).
+//!   - Fixed-point simplification with bounded iteration cap and
+//!     distributive/associative like-term flattening for linear expressions.
+//!
+//! Status codes:
+//!    0  ok
+//!   -1  overflow / invalid index / invalid var / invalid capacity
+//!   -2  division by zero (including `0^n` for `n < 0`)
+//!   -3  pool capacity or `Buf` handle error
+//!   -4  non-exact integer division / unsupported node
+//!
+//! Memory note:
+//!   Sting's runtime has `STING_BUF_MAX = 64` live `Buf` handles. Callers must
+//!   free every owned `SymPool` via `sym_pool_free`. All internal scratch
+//!   buffers are freed before returning.
+//!
+//! Run the compiled `sym` binary -- exits 0 iff every self-test passes.
+
+extern "C" fn putchar(c: i32) -> i32;
+
+// ---------------------------------------------------------------------------
+// Section 1: Checked i64 Arithmetic, Lossless Codecs & Exact Rational (`Rat`)
+// ---------------------------------------------------------------------------
+
+pub fn i64_min() -> i64 { return -9223372036854775807 - 1; }
+pub fn i64_max() -> i64 { return 9223372036854775807; }
+
+pub struct I32Res {
+    status: i32,
+    val: i32,
+}
+
+pub struct I64Res {
+    status: i32,
+    val: i64,
+}
+
+fn ok_i32(v: i32) -> I32Res { return I32Res { status: 0, val: v }; }
+fn err_i32(code: i32) -> I32Res { return I32Res { status: code, val: 0 }; }
+fn ok_i64(v: i64) -> I64Res { return I64Res { status: 0, val: v }; }
+fn err_i64(code: i32) -> I64Res { return I64Res { status: code, val: 0 }; }
+
+pub fn ck64_neg(a: i64) -> I64Res {
+    if a == i64_min() { return err_i64(-1); }
+    return ok_i64(-a);
+}
+
+pub fn ck64_abs(a: i64) -> I64Res {
+    if a == i64_min() { return err_i64(-1); }
+    if a < 0 { return ok_i64(-a); }
+    return ok_i64(a);
+}
+
+pub fn ck64_add(a: i64, b: i64) -> I64Res {
+    if b > 0 && a > i64_max() - b { return err_i64(-1); }
+    if b < 0 && a < i64_min() - b { return err_i64(-1); }
+    return ok_i64(a + b);
+}
+
+pub fn ck64_sub(a: i64, b: i64) -> I64Res {
+    if b < 0 && a > i64_max() + b { return err_i64(-1); }
+    if b > 0 && a < i64_min() + b { return err_i64(-1); }
+    return ok_i64(a - b);
+}
+
+pub fn ck64_mul(a: i64, b: i64) -> I64Res {
+    if a == 0 || b == 0 { return ok_i64(0); }
+    if a > 0 {
+        if b > 0 {
+            if a > i64_max() / b { return err_i64(-1); }
+        } else {
+            if b < i64_min() / a { return err_i64(-1); }
+        }
+    } else {
+        if b > 0 {
+            if a < i64_min() / b { return err_i64(-1); }
+        } else {
+            if a < i64_max() / b { return err_i64(-1); }
+        }
+    }
+    return ok_i64(a * b);
+}
+
+pub fn ck64_div(a: i64, b: i64) -> I64Res {
+    if b == 0 { return err_i64(-2); }
+    if a == i64_min() && b == -1 { return err_i64(-1); }
+    return ok_i64(a / b);
+}
+
+pub fn ck64_div_exact(a: i64, b: i64) -> I64Res {
+    if b == 0 { return err_i64(-2); }
+    if a == i64_min() && b == -1 { return err_i64(-1); }
+    if a % b != 0 { return err_i64(-4); }
+    return ok_i64(a / b);
+}
+
+pub fn ck64_pow(base: i64, exp: i64) -> I64Res {
+    if exp < 0 { return err_i64(-1); }
+    if exp == 0 { return ok_i64(1); }
+    if base == 0 { return ok_i64(0); }
+    if base == 1 { return ok_i64(1); }
+    if base == -1 {
+        if exp % 2 == 0 { return ok_i64(1); }
+        return ok_i64(-1);
+    }
+    let mut res: i64 = 1;
+    let mut b: i64 = base;
+    let mut e: i64 = exp;
+    while e > 0 {
+        if e % 2 == 1 {
+            let mr: I64Res = ck64_mul(res, b);
+            if mr.status != 0 { return mr; }
+            res = mr.val;
+        }
+        e = e / 2;
+        if e > 0 {
+            let sq: I64Res = ck64_mul(b, b);
+            if sq.status != 0 { return sq; }
+            b = sq.val;
+        }
+    }
+    return ok_i64(res);
+}
+
+pub fn ck64_gcd(a: i64, b: i64) -> I64Res {
+    if a == 0 && b == 0 { return ok_i64(0); }
+    if a == 0 { return ck64_abs(b); }
+    if b == 0 { return ck64_abs(a); }
+    let mut x: i64 = a;
+    if x > 0 { x = -x; }
+    let mut y: i64 = b;
+    if y > 0 { y = -y; }
+    while y != 0 {
+        let r: i64 = x % y;
+        x = y;
+        y = r;
+    }
+    if x == i64_min() { return err_i64(-1); }
+    return ok_i64(-x);
+}
+
+fn buf_set_i32_le(buf: Buf, off: i32, v: i32) -> i32 {
+    let mut b0: i32 = 0;
+    let mut b1: i32 = 0;
+    let mut b2: i32 = 0;
+    let mut b3: i32 = 0;
+    if v >= 0 {
+        let mut u: i32 = v;
+        b0 = u % 256; u = u / 256;
+        b1 = u % 256; u = u / 256;
+        b2 = u % 256; b3 = u / 256;
+    } else if v == -2147483647 - 1 {
+        b3 = 128;
+    } else {
+        let m: i32 = -v;
+        b0 = m % 256; let q1: i32 = m / 256;
+        b1 = q1 % 256; let q2: i32 = q1 / 256;
+        b2 = q2 % 256; b3 = (q2 / 256) + 128;
+    }
+    if buf_set(buf, off, b0) != 0 || buf_set(buf, off + 1, b1) != 0 ||
+       buf_set(buf, off + 2, b2) != 0 || buf_set(buf, off + 3, b3) != 0 {
+        return -3;
+    }
+    return 0;
+}
+
+fn buf_get_i32_le(buf: Buf, off: i32) -> I32Res {
+    let b0: i32 = buf_get(buf, off);
+    let b1: i32 = buf_get(buf, off + 1);
+    let b2: i32 = buf_get(buf, off + 2);
+    let b3: i32 = buf_get(buf, off + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 { return err_i32(-3); }
+    if b3 == 128 && b2 == 0 && b1 == 0 && b0 == 0 { return ok_i32(-2147483647 - 1); }
+    if b3 < 128 {
+        return ok_i32(((b3 * 256 + b2) * 256 + b1) * 256 + b0);
+    }
+    let mag: i32 = (((b3 - 128) * 256 + b2) * 256 + b1) * 256 + b0;
+    return ok_i32(-mag);
+}
+
+fn buf_set_i64_le(buf: Buf, off: i32, v: i64) -> i32 {
+    let mut b0: i32 = 0;
+    let mut b1: i32 = 0;
+    let mut b2: i32 = 0;
+    let mut b3: i32 = 0;
+    let mut b4: i32 = 0;
+    let mut b5: i32 = 0;
+    let mut b6: i32 = 0;
+    let mut b7: i32 = 0;
+    if v == i64_min() {
+        b7 = 128;
+    } else {
+        let mut mag: i64 = v;
+        let mut sign_bit: i32 = 0;
+        if mag < 0 {
+            mag = -mag;
+            sign_bit = 128;
+        }
+        b0 = (mag & 0xff) as i32; mag = mag >> 8;
+        b1 = (mag & 0xff) as i32; mag = mag >> 8;
+        b2 = (mag & 0xff) as i32; mag = mag >> 8;
+        b3 = (mag & 0xff) as i32; mag = mag >> 8;
+        b4 = (mag & 0xff) as i32; mag = mag >> 8;
+        b5 = (mag & 0xff) as i32; mag = mag >> 8;
+        b6 = (mag & 0xff) as i32; mag = mag >> 8;
+        b7 = ((mag & 0xff) as i32) + sign_bit;
+    }
+    if buf_set(buf, off, b0) != 0 || buf_set(buf, off + 1, b1) != 0 ||
+       buf_set(buf, off + 2, b2) != 0 || buf_set(buf, off + 3, b3) != 0 ||
+       buf_set(buf, off + 4, b4) != 0 || buf_set(buf, off + 5, b5) != 0 ||
+       buf_set(buf, off + 6, b6) != 0 || buf_set(buf, off + 7, b7) != 0 {
+        return -3;
+    }
+    return 0;
+}
+
+fn buf_get_i64_le(buf: Buf, off: i32) -> I64Res {
+    let b0: i32 = buf_get(buf, off);
+    let b1: i32 = buf_get(buf, off + 1);
+    let b2: i32 = buf_get(buf, off + 2);
+    let b3: i32 = buf_get(buf, off + 3);
+    let b4: i32 = buf_get(buf, off + 4);
+    let b5: i32 = buf_get(buf, off + 5);
+    let b6: i32 = buf_get(buf, off + 6);
+    let b7: i32 = buf_get(buf, off + 7);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 || b4 < 0 || b5 < 0 || b6 < 0 || b7 < 0 {
+        return err_i64(-3);
+    }
+    if b7 == 128 && b6 == 0 && b5 == 0 && b4 == 0 && b3 == 0 && b2 == 0 && b1 == 0 && b0 == 0 {
+        return ok_i64(i64_min());
+    }
+    let mut neg: i32 = 0;
+    let mut top: i32 = b7;
+    if top >= 128 {
+        neg = 1;
+        top = top - 128;
+    }
+    let mag: i64 = ((top as i64) << 56) | ((b6 as i64) << 48) | ((b5 as i64) << 40) | ((b4 as i64) << 32) |
+                   ((b3 as i64) << 24) | ((b2 as i64) << 16) | ((b1 as i64) << 8) | (b0 as i64);
+    if neg != 0 { return ok_i64(-mag); }
+    return ok_i64(mag);
+}
+
+// Exact checked i64 rational arithmetic.
+pub struct Rat {
+    num: i64,
+    den: i64,
+}
+
+pub struct RatRes {
+    status: i32,
+    val: Rat,
+}
+
+fn ok_rat(n: i64, d: i64) -> RatRes { return RatRes { status: 0, val: Rat { num: n, den: d } }; }
+fn err_rat(code: i32) -> RatRes { return RatRes { status: code, val: Rat { num: 0, den: 1 } }; }
+
+pub fn rat_new(num: i64, den: i64) -> RatRes {
+    if den == 0 { return err_rat(-2); }
+    if num == 0 { return ok_rat(0, 1); }
+    let gr: I64Res = ck64_gcd(num, den);
+    if gr.status != 0 { return err_rat(gr.status); }
+    let mut n: i64 = num / gr.val;
+    let mut d: i64 = den / gr.val;
+    if d < 0 {
+        let nr: I64Res = ck64_neg(n);
+        if nr.status != 0 { return err_rat(nr.status); }
+        let dr: I64Res = ck64_neg(d);
+        if dr.status != 0 { return err_rat(dr.status); }
+        n = nr.val;
+        d = dr.val;
+    }
+    return ok_rat(n, d);
+}
+
+pub fn rat_eq(an: i64, ad: i64, bn: i64, bd: i64) -> i32 {
+    if an == bn && ad == bd { return 1; }
+    return 0;
+}
+
+pub fn rat_neg_v(an: i64, ad: i64) -> RatRes {
+    if an == 0 { return ok_rat(0, 1); }
+    let nr: I64Res = ck64_neg(an);
+    if nr.status != 0 { return err_rat(nr.status); }
+    return ok_rat(nr.val, ad);
+}
+
+pub fn rat_add_v(an: i64, ad: i64, bn: i64, bd: i64) -> RatRes {
+    if an == 0 { return rat_new(bn, bd); }
+    if bn == 0 { return rat_new(an, ad); }
+    let gr: I64Res = ck64_gcd(ad, bd);
+    if gr.status != 0 { return err_rat(gr.status); }
+    let g: i64 = gr.val;
+    let d1: i64 = ad / g;
+    let d2: i64 = bd / g;
+    let t1: I64Res = ck64_mul(an, d2);
+    if t1.status != 0 { return err_rat(t1.status); }
+    let t2: I64Res = ck64_mul(bn, d1);
+    if t2.status != 0 { return err_rat(t2.status); }
+    let nr: I64Res = ck64_add(t1.val, t2.val);
+    if nr.status != 0 { return err_rat(nr.status); }
+    if nr.val == 0 { return ok_rat(0, 1); }
+    let g2r: I64Res = ck64_gcd(nr.val, g);
+    if g2r.status != 0 { return err_rat(g2r.status); }
+    let n_final: i64 = nr.val / g2r.val;
+    let dpr: I64Res = ck64_mul(d1, g / g2r.val);
+    if dpr.status != 0 { return err_rat(dpr.status); }
+    let denr: I64Res = ck64_mul(dpr.val, d2);
+    if denr.status != 0 { return err_rat(denr.status); }
+    return rat_new(n_final, denr.val);
+}
+
+pub fn rat_sub_v(an: i64, ad: i64, bn: i64, bd: i64) -> RatRes {
+    let nb: RatRes = rat_neg_v(bn, bd);
+    if nb.status != 0 { return err_rat(nb.status); }
+    return rat_add_v(an, ad, nb.val.num, nb.val.den);
+}
+
+pub fn rat_mul_v(an: i64, ad: i64, bn: i64, bd: i64) -> RatRes {
+    if an == 0 || bn == 0 { return ok_rat(0, 1); }
+    let g1: I64Res = ck64_gcd(an, bd);
+    if g1.status != 0 { return err_rat(g1.status); }
+    let g2: I64Res = ck64_gcd(bn, ad);
+    if g2.status != 0 { return err_rat(g2.status); }
+    let nr: I64Res = ck64_mul(an / g1.val, bn / g2.val);
+    if nr.status != 0 { return err_rat(nr.status); }
+    let dr: I64Res = ck64_mul(ad / g2.val, bd / g1.val);
+    if dr.status != 0 { return err_rat(dr.status); }
+    return ok_rat(nr.val, dr.val);
+}
+
+pub fn rat_div_v(an: i64, ad: i64, bn: i64, bd: i64) -> RatRes {
+    if bn == 0 { return err_rat(-2); }
+    if an == 0 { return ok_rat(0, 1); }
+    let mut rn: i64 = bd;
+    let mut rd: i64 = bn;
+    if rd < 0 {
+        let nr: I64Res = ck64_neg(rn);
+        if nr.status != 0 { return err_rat(nr.status); }
+        let dr: I64Res = ck64_neg(rd);
+        if dr.status != 0 { return err_rat(dr.status); }
+        rn = nr.val;
+        rd = dr.val;
+    }
+    return rat_mul_v(an, ad, rn, rd);
+}
+
+pub fn rat_pow_i64_v(an: i64, ad: i64, exp: i64) -> RatRes {
+    if exp == 0 { return ok_rat(1, 1); }
+    let mut bn: i64 = an;
+    let mut bd: i64 = ad;
+    let mut e: i64 = exp;
+    if e < 0 {
+        if bn == 0 { return err_rat(-2); }
+        if e == i64_min() { return err_rat(-1); }
+        let mut tn: i64 = bd;
+        let mut td: i64 = bn;
+        if td < 0 {
+            let nr: I64Res = ck64_neg(tn);
+            if nr.status != 0 { return err_rat(nr.status); }
+            let dr: I64Res = ck64_neg(td);
+            if dr.status != 0 { return err_rat(dr.status); }
+            tn = nr.val;
+            td = dr.val;
+        }
+        bn = tn;
+        bd = td;
+        e = -e;
+    }
+    let mut rn: i64 = 1;
+    let mut rd: i64 = 1;
+    while e > 0 {
+        if (e % 2) == 1 {
+            let pr: RatRes = rat_mul_v(rn, rd, bn, bd);
+            if pr.status != 0 { return err_rat(pr.status); }
+            rn = pr.val.num;
+            rd = pr.val.den;
+        }
+        e = e / 2;
+        if e > 0 {
+            let sq: RatRes = rat_mul_v(bn, bd, bn, bd);
+            if sq.status != 0 { return err_rat(sq.status); }
+            bn = sq.val.num;
+            bd = sq.val.den;
+        }
+    }
+    return ok_rat(rn, rd);
+}
+
+// ---------------------------------------------------------------------------
+// Section 2: Expression AST Pool (`SymPool`, 24 bytes/node)
+// ---------------------------------------------------------------------------
+
+fn tag_const() -> i32 { return 0; }
+fn tag_var() -> i32 { return 1; }
+fn tag_neg() -> i32 { return 2; }
+fn tag_add() -> i32 { return 3; }
+fn tag_sub() -> i32 { return 4; }
+fn tag_mul() -> i32 { return 5; }
+fn tag_div() -> i32 { return 6; }
+fn tag_pow() -> i32 { return 7; }
+
+pub fn var_x() -> i32 { return 0; }
+pub fn var_y() -> i32 { return 1; }
+pub fn var_z() -> i32 { return 2; }
+
+fn max_pool_nodes() -> i32 { return 16384; }
+fn max_simp_iters() -> i32 { return 32; }
+fn max_lin_terms() -> i32 { return 64; }
+
+pub struct SymPool {
+    len: i32,
+    cap: i32,
+    data: Buf,
+}
+
+pub struct SymPoolRes {
+    status: i32,
+    val: SymPool,
+}
+
+pub fn sym_pool_free(p: SymPool) -> i32 {
+    return buf_free(p.data);
+}
+
+pub fn sym_pool_new(cap_nodes: i32) -> SymPoolRes {
+    if cap_nodes <= 0 || cap_nodes > max_pool_nodes() {
+        return SymPoolRes { status: -1, val: SymPool { len: 0, cap: 0, data: buf_new(8) } };
+    }
+    let bytes: i32 = cap_nodes * 24;
+    let b: Buf = buf_new(bytes);
+    let mut i: i32 = 0;
+    while i < bytes {
+        if buf_push(b, 0) != 0 {
+            let df: i32 = buf_free(b);
+            return SymPoolRes { status: -3, val: SymPool { len: 0, cap: 0, data: buf_new(8) } };
+        }
+        i = i + 1;
+    }
+    return SymPoolRes { status: 0, val: SymPool { len: 0, cap: cap_nodes, data: b } };
+}
+
+fn node_off(id: i32) -> i32 { return id * 24; }
+
+fn sym_push(p: &mut SymPool, tag: i32, a: i32, b: i32, val: i64) -> I32Res {
+    if p.len >= p.cap { return err_i32(-3); }
+    let id: i32 = p.len;
+    let off: i32 = node_off(id);
+    if buf_set_i32_le(p.data, off, tag) != 0 { return err_i32(-3); }
+    if buf_set_i32_le(p.data, off + 4, a) != 0 { return err_i32(-3); }
+    if buf_set_i32_le(p.data, off + 8, b) != 0 { return err_i32(-3); }
+    if buf_set_i64_le(p.data, off + 12, val) != 0 { return err_i32(-3); }
+    if buf_set_i32_le(p.data, off + 20, 0) != 0 { return err_i32(-3); }
+    p.len = id + 1;
+    return ok_i32(id);
+}
+
+fn valid_id(p: &SymPool, id: i32) -> i32 {
+    if id >= 0 && id < p.len { return 1; }
+    return 0;
+}
+
+fn n_tag(p: &SymPool, id: i32) -> i32 { return buf_get_i32_le(p.data, node_off(id)).val; }
+fn n_a(p: &SymPool, id: i32) -> i32 { return buf_get_i32_le(p.data, node_off(id) + 4).val; }
+fn n_b(p: &SymPool, id: i32) -> i32 { return buf_get_i32_le(p.data, node_off(id) + 8).val; }
+fn n_val(p: &SymPool, id: i32) -> i64 { return buf_get_i64_le(p.data, node_off(id) + 12).val; }
+
+pub fn sym_const(p: &mut SymPool, v: i64) -> I32Res {
+    return sym_push(p, tag_const(), -1, -1, v);
+}
+
+pub fn sym_var(p: &mut SymPool, vid: i32) -> I32Res {
+    if vid < 0 || vid > 2 { return err_i32(-1); }
+    return sym_push(p, tag_var(), -1, -1, vid as i64);
+}
+
+pub fn sym_x(p: &mut SymPool) -> I32Res { return sym_var(p, 0); }
+pub fn sym_y(p: &mut SymPool) -> I32Res { return sym_var(p, 1); }
+pub fn sym_z(p: &mut SymPool) -> I32Res { return sym_var(p, 2); }
+
+pub fn sym_neg(p: &mut SymPool, a: i32) -> I32Res {
+    if a < 0 || a >= p.len { return err_i32(-1); }
+    return sym_push(p, tag_neg(), a, -1, 0);
+}
+
+pub fn sym_add(p: &mut SymPool, a: i32, b: i32) -> I32Res {
+    if a < 0 || a >= p.len || b < 0 || b >= p.len { return err_i32(-1); }
+    return sym_push(p, tag_add(), a, b, 0);
+}
+
+pub fn sym_sub(p: &mut SymPool, a: i32, b: i32) -> I32Res {
+    if a < 0 || a >= p.len || b < 0 || b >= p.len { return err_i32(-1); }
+    return sym_push(p, tag_sub(), a, b, 0);
+}
+
+pub fn sym_mul(p: &mut SymPool, a: i32, b: i32) -> I32Res {
+    if a < 0 || a >= p.len || b < 0 || b >= p.len { return err_i32(-1); }
+    return sym_push(p, tag_mul(), a, b, 0);
+}
+
+pub fn sym_div(p: &mut SymPool, a: i32, b: i32) -> I32Res {
+    if a < 0 || a >= p.len || b < 0 || b >= p.len { return err_i32(-1); }
+    return sym_push(p, tag_div(), a, b, 0);
+}
+
+pub fn sym_pow(p: &mut SymPool, a: i32, exp: i64) -> I32Res {
+    if a < 0 || a >= p.len { return err_i32(-1); }
+    return sym_push(p, tag_pow(), a, -1, exp);
+}
+
+pub fn sym_is_const(p: &SymPool, id: i32) -> i32 {
+    if valid_id(p, id) == 0 { return 0; }
+    if n_tag(p, id) == tag_const() { return 1; }
+    return 0;
+}
+
+pub fn sym_is_const_val(p: &SymPool, id: i32, v: i64) -> i32 {
+    if valid_id(p, id) == 0 { return 0; }
+    if n_tag(p, id) == tag_const() && n_val(p, id) == v { return 1; }
+    return 0;
+}
+
+/// Returns 1 iff `id` is a provably nonzero exact constant.
+pub fn sym_is_nonzero_const(p: &SymPool, id: i32) -> i32 {
+    if valid_id(p, id) == 0 { return 0; }
+    if n_tag(p, id) == tag_const() && n_val(p, id) != 0 { return 1; }
+    return 0;
+}
+
+/// Returns 1 iff `id` cannot divide by zero for any assignment to x, y, z.
+pub fn sym_is_always_defined(p: &SymPool, id: i32) -> i32 {
+    if valid_id(p, id) == 0 { return 0; }
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() || t == tag_var() { return 1; }
+    if t == tag_neg() { return sym_is_always_defined(p, n_a(p, id)); }
+    if t == tag_add() || t == tag_sub() || t == tag_mul() {
+        if sym_is_always_defined(p, n_a(p, id)) == 1 && sym_is_always_defined(p, n_b(p, id)) == 1 {
+            return 1;
+        }
+        return 0;
+    }
+    if t == tag_div() {
+        if sym_is_nonzero_const(p, n_b(p, id)) == 1 && sym_is_always_defined(p, n_a(p, id)) == 1 {
+            return 1;
+        }
+        return 0;
+    }
+    if t == tag_pow() {
+        let e: i64 = n_val(p, id);
+        if e >= 0 { return sym_is_always_defined(p, n_a(p, id)); }
+        if sym_is_nonzero_const(p, n_a(p, id)) == 1 { return 1; }
+        return 0;
+    }
+    return 0;
+}
+
+pub fn sym_eq(p: &SymPool, i: i32, j: i32) -> i32 {
+    if valid_id(p, i) == 0 || valid_id(p, j) == 0 { return 0; }
+    if i == j { return 1; }
+    let ti: i32 = n_tag(p, i);
+    let tj: i32 = n_tag(p, j);
+    if ti != tj { return 0; }
+    if ti == tag_const() || ti == tag_var() {
+        if n_val(p, i) == n_val(p, j) { return 1; }
+        return 0;
+    }
+    if ti == tag_neg() {
+        return sym_eq(p, n_a(p, i), n_a(p, j));
+    }
+    if ti == tag_pow() {
+        if n_val(p, i) == n_val(p, j) && sym_eq(p, n_a(p, i), n_a(p, j)) == 1 {
+            return 1;
+        }
+        return 0;
+    }
+    if sym_eq(p, n_a(p, i), n_a(p, j)) == 1 && sym_eq(p, n_b(p, i), n_b(p, j)) == 1 {
+        return 1;
+    }
+    return 0;
+}
+
+pub fn sym_node_count(p: &SymPool, id: i32) -> i32 {
+    if valid_id(p, id) == 0 { return 0; }
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() || t == tag_var() { return 1; }
+    if t == tag_neg() || t == tag_pow() { return 1 + sym_node_count(p, n_a(p, id)); }
+    return 1 + sym_node_count(p, n_a(p, id)) + sym_node_count(p, n_b(p, id));
+}
+
+fn push_i64_ascii(out: Buf, v: i64) -> i32 {
+    let mut n: i64 = v;
+    if n < 0 {
+        if buf_push(out, 45) != 0 { return -3; }
+        if n == i64_min() {
+            let s: str = "9223372036854775808";
+            let mut k: i32 = 0;
+            while k < str_len(s) {
+                if buf_push(out, str_byte(s, k)) != 0 { return -3; }
+                k = k + 1;
+            }
+            return 0;
+        }
+        n = -n;
+    }
+    let mut div: i64 = 1;
+    while div <= n / 10 { div = div * 10; }
+    let mut rem: i64 = n;
+    while div > 0 {
+        let d: i64 = rem / div;
+        if buf_push(out, 48 + (d as i32)) != 0 { return -3; }
+        rem = rem - d * div;
+        div = div / 10;
+    }
+    return 0;
+}
+
+pub fn sym_to_buf(p: &SymPool, id: i32, out: Buf) -> i32 {
+    if valid_id(p, id) == 0 { return -1; }
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() { return push_i64_ascii(out, n_val(p, id)); }
+    if t == tag_var() {
+        let vid: i32 = n_val(p, id) as i32;
+        if vid == 0 { return buf_push(out, 120); }
+        if vid == 1 { return buf_push(out, 121); }
+        return buf_push(out, 122);
+    }
+    if t == tag_neg() {
+        if buf_push(out, 45) != 0 { return -3; }
+        if buf_push(out, 40) != 0 { return -3; }
+        let r: i32 = sym_to_buf(p, n_a(p, id), out);
+        if r != 0 { return r; }
+        return buf_push(out, 41);
+    }
+    if t == tag_pow() {
+        if buf_push(out, 40) != 0 { return -3; }
+        let r: i32 = sym_to_buf(p, n_a(p, id), out);
+        if r != 0 { return r; }
+        if buf_push(out, 41) != 0 || buf_push(out, 94) != 0 { return -3; }
+        return push_i64_ascii(out, n_val(p, id));
+    }
+    if buf_push(out, 40) != 0 { return -3; }
+    let r1: i32 = sym_to_buf(p, n_a(p, id), out);
+    if r1 != 0 { return r1; }
+    let mut op: i32 = 43;
+    if t == tag_sub() { op = 45; }
+    if t == tag_mul() { op = 42; }
+    if t == tag_div() { op = 47; }
+    if buf_push(out, op) != 0 { return -3; }
+    let r2: i32 = sym_to_buf(p, n_b(p, id), out);
+    if r2 != 0 { return r2; }
+    return buf_push(out, 41);
+}
+
+// ---------------------------------------------------------------------------
+// Section 3: Exact Rational Evaluation & Dual/Jet2 Reference Autodiff
+// ---------------------------------------------------------------------------
+
+pub fn sym_eval_rat(
+    p: &SymPool, id: i32,
+    xn: i64, xd: i64, yn: i64, yd: i64, zn: i64, zd: i64
+) -> RatRes {
+    if valid_id(p, id) == 0 { return err_rat(-1); }
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() { return ok_rat(n_val(p, id), 1); }
+    if t == tag_var() {
+        let vid: i32 = n_val(p, id) as i32;
+        if vid == 0 { return rat_new(xn, xd); }
+        if vid == 1 { return rat_new(yn, yd); }
+        if vid == 2 { return rat_new(zn, zd); }
+        return err_rat(-1);
+    }
+    if t == tag_neg() {
+        let a: RatRes = sym_eval_rat(p, n_a(p, id), xn, xd, yn, yd, zn, zd);
+        if a.status != 0 { return a; }
+        return rat_neg_v(a.val.num, a.val.den);
+    }
+    if t == tag_pow() {
+        let a: RatRes = sym_eval_rat(p, n_a(p, id), xn, xd, yn, yd, zn, zd);
+        if a.status != 0 { return a; }
+        return rat_pow_i64_v(a.val.num, a.val.den, n_val(p, id));
+    }
+    let a: RatRes = sym_eval_rat(p, n_a(p, id), xn, xd, yn, yd, zn, zd);
+    if a.status != 0 { return a; }
+    let b: RatRes = sym_eval_rat(p, n_b(p, id), xn, xd, yn, yd, zn, zd);
+    if b.status != 0 { return b; }
+    if t == tag_add() { return rat_add_v(a.val.num, a.val.den, b.val.num, b.val.den); }
+    if t == tag_sub() { return rat_sub_v(a.val.num, a.val.den, b.val.num, b.val.den); }
+    if t == tag_mul() { return rat_mul_v(a.val.num, a.val.den, b.val.num, b.val.den); }
+    if t == tag_div() { return rat_div_v(a.val.num, a.val.den, b.val.num, b.val.den); }
+    return err_rat(-4);
+}
+
+// Forward-mode 1st-order Dual number (`autodiff.sting` semantics)
+pub struct Dual {
+    val: Rat,
+    deriv: Rat,
+}
+pub struct DualRes {
+    status: i32,
+    val: Dual,
+}
+fn ok_dual(vn: i64, vd: i64, dn: i64, dd: i64) -> DualRes {
+    return DualRes { status: 0, val: Dual { val: Rat { num: vn, den: vd }, deriv: Rat { num: dn, den: dd } } };
+}
+fn err_dual(code: i32) -> DualRes {
+    return DualRes { status: code, val: Dual { val: Rat { num: 0, den: 1 }, deriv: Rat { num: 0, den: 1 } } };
+}
+
+pub fn sym_eval_dual(
+    p: &SymPool, id: i32,
+    xn: i64, xd: i64, yn: i64, yd: i64, zn: i64, zd: i64,
+    sx: i64, sy: i64, sz: i64
+) -> DualRes {
+    if valid_id(p, id) == 0 { return err_dual(-1); }
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() { return ok_dual(n_val(p, id), 1, 0, 1); }
+    if t == tag_var() {
+        let vid: i32 = n_val(p, id) as i32;
+        if vid == 0 {
+            let vr: RatRes = rat_new(xn, xd);
+            if vr.status != 0 { return err_dual(vr.status); }
+            return ok_dual(vr.val.num, vr.val.den, sx, 1);
+        }
+        if vid == 1 {
+            let vr: RatRes = rat_new(yn, yd);
+            if vr.status != 0 { return err_dual(vr.status); }
+            return ok_dual(vr.val.num, vr.val.den, sy, 1);
+        }
+        if vid == 2 {
+            let vr: RatRes = rat_new(zn, zd);
+            if vr.status != 0 { return err_dual(vr.status); }
+            return ok_dual(vr.val.num, vr.val.den, sz, 1);
+        }
+        return err_dual(-1);
+    }
+    if t == tag_neg() {
+        let a: DualRes = sym_eval_dual(p, n_a(p, id), xn, xd, yn, yd, zn, zd, sx, sy, sz);
+        if a.status != 0 { return a; }
+        let nv: RatRes = rat_neg_v(a.val.val.num, a.val.val.den);
+        if nv.status != 0 { return err_dual(nv.status); }
+        let nd: RatRes = rat_neg_v(a.val.deriv.num, a.val.deriv.den);
+        if nd.status != 0 { return err_dual(nd.status); }
+        return ok_dual(nv.val.num, nv.val.den, nd.val.num, nd.val.den);
+    }
+    if t == tag_pow() {
+        let e: i64 = n_val(p, id);
+        if e == 0 { return ok_dual(1, 1, 0, 1); }
+        let a: DualRes = sym_eval_dual(p, n_a(p, id), xn, xd, yn, yd, zn, zd, sx, sy, sz);
+        if a.status != 0 { return a; }
+        let vr: RatRes = rat_pow_i64_v(a.val.val.num, a.val.val.den, e);
+        if vr.status != 0 { return err_dual(vr.status); }
+        if a.val.deriv.num == 0 { return ok_dual(vr.val.num, vr.val.den, 0, 1); }
+        let em1: I64Res = ck64_sub(e, 1);
+        if em1.status != 0 { return err_dual(em1.status); }
+        let pm1: RatRes = rat_pow_i64_v(a.val.val.num, a.val.val.den, em1.val);
+        if pm1.status != 0 { return err_dual(pm1.status); }
+        let c1: RatRes = rat_mul_v(e, 1, pm1.val.num, pm1.val.den);
+        if c1.status != 0 { return err_dual(c1.status); }
+        let dr: RatRes = rat_mul_v(c1.val.num, c1.val.den, a.val.deriv.num, a.val.deriv.den);
+        if dr.status != 0 { return err_dual(dr.status); }
+        return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+    }
+    let a: DualRes = sym_eval_dual(p, n_a(p, id), xn, xd, yn, yd, zn, zd, sx, sy, sz);
+    if a.status != 0 { return a; }
+    let b: DualRes = sym_eval_dual(p, n_b(p, id), xn, xd, yn, yd, zn, zd, sx, sy, sz);
+    if b.status != 0 { return b; }
+    if t == tag_add() {
+        let vr: RatRes = rat_add_v(a.val.val.num, a.val.val.den, b.val.val.num, b.val.val.den);
+        if vr.status != 0 { return err_dual(vr.status); }
+        let dr: RatRes = rat_add_v(a.val.deriv.num, a.val.deriv.den, b.val.deriv.num, b.val.deriv.den);
+        if dr.status != 0 { return err_dual(dr.status); }
+        return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+    }
+    if t == tag_sub() {
+        let vr: RatRes = rat_sub_v(a.val.val.num, a.val.val.den, b.val.val.num, b.val.val.den);
+        if vr.status != 0 { return err_dual(vr.status); }
+        let dr: RatRes = rat_sub_v(a.val.deriv.num, a.val.deriv.den, b.val.deriv.num, b.val.deriv.den);
+        if dr.status != 0 { return err_dual(dr.status); }
+        return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+    }
+    if t == tag_mul() {
+        let vr: RatRes = rat_mul_v(a.val.val.num, a.val.val.den, b.val.val.num, b.val.val.den);
+        if vr.status != 0 { return err_dual(vr.status); }
+        let t1: RatRes = rat_mul_v(a.val.deriv.num, a.val.deriv.den, b.val.val.num, b.val.val.den);
+        if t1.status != 0 { return err_dual(t1.status); }
+        let t2: RatRes = rat_mul_v(a.val.val.num, a.val.val.den, b.val.deriv.num, b.val.deriv.den);
+        if t2.status != 0 { return err_dual(t2.status); }
+        let dr: RatRes = rat_add_v(t1.val.num, t1.val.den, t2.val.num, t2.val.den);
+        if dr.status != 0 { return err_dual(dr.status); }
+        return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+    }
+    if t == tag_div() {
+        let vr: RatRes = rat_div_v(a.val.val.num, a.val.val.den, b.val.val.num, b.val.val.den);
+        if vr.status != 0 { return err_dual(vr.status); }
+        let qb: RatRes = rat_mul_v(vr.val.num, vr.val.den, b.val.deriv.num, b.val.deriv.den);
+        if qb.status != 0 { return err_dual(qb.status); }
+        let num: RatRes = rat_sub_v(a.val.deriv.num, a.val.deriv.den, qb.val.num, qb.val.den);
+        if num.status != 0 { return err_dual(num.status); }
+        let dr: RatRes = rat_div_v(num.val.num, num.val.den, b.val.val.num, b.val.val.den);
+        if dr.status != 0 { return err_dual(dr.status); }
+        return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+    }
+    return err_dual(-4);
+}
+
+// Forward-mode 2nd-order Jet (`autodiff.sting` semantics)
+pub struct Jet2 {
+    val: Rat,
+    d1: Rat,
+    d2: Rat,
+}
+pub struct Jet2Res {
+    status: i32,
+    val: Jet2,
+}
+fn ok_jet2(vn: i64, vd: i64, d1n: i64, d1d: i64, d2n: i64, d2d: i64) -> Jet2Res {
+    return Jet2Res {
+        status: 0,
+        val: Jet2 {
+            val: Rat { num: vn, den: vd },
+            d1: Rat { num: d1n, den: d1d },
+            d2: Rat { num: d2n, den: d2d },
+        },
+    };
+}
+fn err_jet2(code: i32) -> Jet2Res {
+    return Jet2Res {
+        status: code,
+        val: Jet2 {
+            val: Rat { num: 0, den: 1 },
+            d1: Rat { num: 0, den: 1 },
+            d2: Rat { num: 0, den: 1 },
+        },
+    };
+}
+
+pub fn sym_eval_jet2(
+    p: &SymPool, id: i32,
+    xn: i64, xd: i64, yn: i64, yd: i64, zn: i64, zd: i64,
+    sx: i64, sy: i64, sz: i64
+) -> Jet2Res {
+    if valid_id(p, id) == 0 { return err_jet2(-1); }
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() { return ok_jet2(n_val(p, id), 1, 0, 1, 0, 1); }
+    if t == tag_var() {
+        let vid: i32 = n_val(p, id) as i32;
+        if vid == 0 {
+            let vr: RatRes = rat_new(xn, xd);
+            if vr.status != 0 { return err_jet2(vr.status); }
+            return ok_jet2(vr.val.num, vr.val.den, sx, 1, 0, 1);
+        }
+        if vid == 1 {
+            let vr: RatRes = rat_new(yn, yd);
+            if vr.status != 0 { return err_jet2(vr.status); }
+            return ok_jet2(vr.val.num, vr.val.den, sy, 1, 0, 1);
+        }
+        if vid == 2 {
+            let vr: RatRes = rat_new(zn, zd);
+            if vr.status != 0 { return err_jet2(vr.status); }
+            return ok_jet2(vr.val.num, vr.val.den, sz, 1, 0, 1);
+        }
+        return err_jet2(-1);
+    }
+    if t == tag_neg() {
+        let a: Jet2Res = sym_eval_jet2(p, n_a(p, id), xn, xd, yn, yd, zn, zd, sx, sy, sz);
+        if a.status != 0 { return a; }
+        let v: RatRes = rat_neg_v(a.val.val.num, a.val.val.den);
+        if v.status != 0 { return err_jet2(v.status); }
+        let d1: RatRes = rat_neg_v(a.val.d1.num, a.val.d1.den);
+        if d1.status != 0 { return err_jet2(d1.status); }
+        let d2: RatRes = rat_neg_v(a.val.d2.num, a.val.d2.den);
+        if d2.status != 0 { return err_jet2(d2.status); }
+        return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, d2.val.num, d2.val.den);
+    }
+    if t == tag_pow() {
+        let e: i64 = n_val(p, id);
+        if e == 0 { return ok_jet2(1, 1, 0, 1, 0, 1); }
+        let a: Jet2Res = sym_eval_jet2(p, n_a(p, id), xn, xd, yn, yd, zn, zd, sx, sy, sz);
+        if a.status != 0 { return a; }
+        let v: RatRes = rat_pow_i64_v(a.val.val.num, a.val.val.den, e);
+        if v.status != 0 { return err_jet2(v.status); }
+        let em1: I64Res = ck64_sub(e, 1);
+        if em1.status != 0 { return err_jet2(em1.status); }
+        let pm1: RatRes = rat_pow_i64_v(a.val.val.num, a.val.val.den, em1.val);
+        if pm1.status != 0 { return err_jet2(pm1.status); }
+        let c1: RatRes = rat_mul_v(e, 1, pm1.val.num, pm1.val.den);
+        if c1.status != 0 { return err_jet2(c1.status); }
+        let d1: RatRes = rat_mul_v(c1.val.num, c1.val.den, a.val.d1.num, a.val.d1.den);
+        if d1.status != 0 { return err_jet2(d1.status); }
+        let term2: RatRes = rat_mul_v(c1.val.num, c1.val.den, a.val.d2.num, a.val.d2.den);
+        if term2.status != 0 { return err_jet2(term2.status); }
+        if e == 1 || a.val.d1.num == 0 {
+            return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, term2.val.num, term2.val.den);
+        }
+        let em2: I64Res = ck64_sub(e, 2);
+        if em2.status != 0 { return err_jet2(em2.status); }
+        let pm2: RatRes = rat_pow_i64_v(a.val.val.num, a.val.val.den, em2.val);
+        if pm2.status != 0 { return err_jet2(pm2.status); }
+        let ee1: I64Res = ck64_mul(e, em1.val);
+        if ee1.status != 0 { return err_jet2(ee1.status); }
+        let d1sq: RatRes = rat_mul_v(a.val.d1.num, a.val.d1.den, a.val.d1.num, a.val.d1.den);
+        if d1sq.status != 0 { return err_jet2(d1sq.status); }
+        let c2: RatRes = rat_mul_v(ee1.val, 1, pm2.val.num, pm2.val.den);
+        if c2.status != 0 { return err_jet2(c2.status); }
+        let term1: RatRes = rat_mul_v(c2.val.num, c2.val.den, d1sq.val.num, d1sq.val.den);
+        if term1.status != 0 { return err_jet2(term1.status); }
+        let d2: RatRes = rat_add_v(term1.val.num, term1.val.den, term2.val.num, term2.val.den);
+        if d2.status != 0 { return err_jet2(d2.status); }
+        return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, d2.val.num, d2.val.den);
+    }
+    let a: Jet2Res = sym_eval_jet2(p, n_a(p, id), xn, xd, yn, yd, zn, zd, sx, sy, sz);
+    if a.status != 0 { return a; }
+    let b: Jet2Res = sym_eval_jet2(p, n_b(p, id), xn, xd, yn, yd, zn, zd, sx, sy, sz);
+    if b.status != 0 { return b; }
+    if t == tag_add() {
+        let v: RatRes = rat_add_v(a.val.val.num, a.val.val.den, b.val.val.num, b.val.val.den);
+        if v.status != 0 { return err_jet2(v.status); }
+        let d1: RatRes = rat_add_v(a.val.d1.num, a.val.d1.den, b.val.d1.num, b.val.d1.den);
+        if d1.status != 0 { return err_jet2(d1.status); }
+        let d2: RatRes = rat_add_v(a.val.d2.num, a.val.d2.den, b.val.d2.num, b.val.d2.den);
+        if d2.status != 0 { return err_jet2(d2.status); }
+        return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, d2.val.num, d2.val.den);
+    }
+    if t == tag_sub() {
+        let v: RatRes = rat_sub_v(a.val.val.num, a.val.val.den, b.val.val.num, b.val.val.den);
+        if v.status != 0 { return err_jet2(v.status); }
+        let d1: RatRes = rat_sub_v(a.val.d1.num, a.val.d1.den, b.val.d1.num, b.val.d1.den);
+        if d1.status != 0 { return err_jet2(d1.status); }
+        let d2: RatRes = rat_sub_v(a.val.d2.num, a.val.d2.den, b.val.d2.num, b.val.d2.den);
+        if d2.status != 0 { return err_jet2(d2.status); }
+        return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, d2.val.num, d2.val.den);
+    }
+    if t == tag_mul() {
+        let v: RatRes = rat_mul_v(a.val.val.num, a.val.val.den, b.val.val.num, b.val.val.den);
+        if v.status != 0 { return err_jet2(v.status); }
+        let p1: RatRes = rat_mul_v(a.val.d1.num, a.val.d1.den, b.val.val.num, b.val.val.den);
+        if p1.status != 0 { return err_jet2(p1.status); }
+        let p2: RatRes = rat_mul_v(a.val.val.num, a.val.val.den, b.val.d1.num, b.val.d1.den);
+        if p2.status != 0 { return err_jet2(p2.status); }
+        let d1: RatRes = rat_add_v(p1.val.num, p1.val.den, p2.val.num, p2.val.den);
+        if d1.status != 0 { return err_jet2(d1.status); }
+        let q1: RatRes = rat_mul_v(a.val.d2.num, a.val.d2.den, b.val.val.num, b.val.val.den);
+        if q1.status != 0 { return err_jet2(q1.status); }
+        let q2a: RatRes = rat_mul_v(a.val.d1.num, a.val.d1.den, b.val.d1.num, b.val.d1.den);
+        if q2a.status != 0 { return err_jet2(q2a.status); }
+        let q2: RatRes = rat_mul_v(2, 1, q2a.val.num, q2a.val.den);
+        if q2.status != 0 { return err_jet2(q2.status); }
+        let q3: RatRes = rat_mul_v(a.val.val.num, a.val.val.den, b.val.d2.num, b.val.d2.den);
+        if q3.status != 0 { return err_jet2(q3.status); }
+        let s1: RatRes = rat_add_v(q1.val.num, q1.val.den, q2.val.num, q2.val.den);
+        if s1.status != 0 { return err_jet2(s1.status); }
+        let d2: RatRes = rat_add_v(s1.val.num, s1.val.den, q3.val.num, q3.val.den);
+        if d2.status != 0 { return err_jet2(d2.status); }
+        return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, d2.val.num, d2.val.den);
+    }
+    if t == tag_div() {
+        let q: RatRes = rat_div_v(a.val.val.num, a.val.val.den, b.val.val.num, b.val.val.den);
+        if q.status != 0 { return err_jet2(q.status); }
+        let qb1: RatRes = rat_mul_v(q.val.num, q.val.den, b.val.d1.num, b.val.d1.den);
+        if qb1.status != 0 { return err_jet2(qb1.status); }
+        let n1: RatRes = rat_sub_v(a.val.d1.num, a.val.d1.den, qb1.val.num, qb1.val.den);
+        if n1.status != 0 { return err_jet2(n1.status); }
+        let q1: RatRes = rat_div_v(n1.val.num, n1.val.den, b.val.val.num, b.val.val.den);
+        if q1.status != 0 { return err_jet2(q1.status); }
+        let t1a: RatRes = rat_mul_v(q1.val.num, q1.val.den, b.val.d1.num, b.val.d1.den);
+        if t1a.status != 0 { return err_jet2(t1a.status); }
+        let t1: RatRes = rat_mul_v(2, 1, t1a.val.num, t1a.val.den);
+        if t1.status != 0 { return err_jet2(t1.status); }
+        let t2: RatRes = rat_mul_v(q.val.num, q.val.den, b.val.d2.num, b.val.d2.den);
+        if t2.status != 0 { return err_jet2(t2.status); }
+        let s1: RatRes = rat_sub_v(a.val.d2.num, a.val.d2.den, t1.val.num, t1.val.den);
+        if s1.status != 0 { return err_jet2(s1.status); }
+        let s2: RatRes = rat_sub_v(s1.val.num, s1.val.den, t2.val.num, t2.val.den);
+        if s2.status != 0 { return err_jet2(s2.status); }
+        let q2: RatRes = rat_div_v(s2.val.num, s2.val.den, b.val.val.num, b.val.val.den);
+        if q2.status != 0 { return err_jet2(q2.status); }
+        return ok_jet2(q.val.num, q.val.den, q1.val.num, q1.val.den, q2.val.num, q2.val.den);
+    }
+    return err_jet2(-4);
+}
+
+// ---------------------------------------------------------------------------
+// Section 4: Sound Fixed-Point Algebraic Simplifier + Linear Flattening
+// ---------------------------------------------------------------------------
+
+// Helper: negate node cleanly (folds constants and double-negation, never wraps i64::MIN).
+fn make_neg(p: &mut SymPool, id: i32) -> I32Res {
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() {
+        let nr: I64Res = ck64_neg(n_val(p, id));
+        if nr.status == 0 { return sym_const(p, nr.val); }
+        return sym_neg(p, id);
+    }
+    if t == tag_neg() {
+        // --e -> e
+        return ok_i32(n_a(p, id));
+    }
+    return sym_neg(p, id);
+}
+
+// Linear term table layout: 12 bytes/term = (coeff: i64 LE at 0..8, base_id: i32 LE at 8..12)
+// base_id == -1 represents the pure constant term.
+fn lin_get_c(terms: Buf, idx: i32) -> i64 { return buf_get_i64_le(terms, idx * 12).val; }
+fn lin_get_b(terms: Buf, idx: i32) -> i32 { return buf_get_i32_le(terms, idx * 12 + 8).val; }
+fn lin_set_c(terms: Buf, idx: i32, c: i64) -> i32 { return buf_set_i64_le(terms, idx * 12, c); }
+fn lin_set_b(terms: Buf, idx: i32, b: i32) -> i32 { return buf_set_i32_le(terms, idx * 12 + 8, b); }
+
+fn lin_add_raw(p: &SymPool, terms: Buf, count: i32, coeff: i64, base_id: i32) -> I32Res {
+    if count >= max_lin_terms() { return err_i32(-1); }
+    let off: i32 = count * 12;
+    let mut k: i32 = 0;
+    while k < 12 {
+        if buf_push(terms, 0) != 0 { return err_i32(-3); }
+        k = k + 1;
+    }
+    if lin_set_c(terms, count, coeff) != 0 || lin_set_b(terms, count, base_id) != 0 {
+        return err_i32(-3);
+    }
+    return ok_i32(count + 1);
+}
+
+/// Decompose `id` into additive linear terms `(scale * coeff, base_id)` with
+/// distributive expansion over `c * (u +/- v)` and `(u +/- v) * c`.
+/// Returns updated term count, or status `-1` on overflow / capacity limit.
+fn lin_extract(p: &SymPool, id: i32, scale: i64, terms: Buf, count: i32) -> I32Res {
+    if count >= max_lin_terms() { return err_i32(-1); }
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() {
+        let mr: I64Res = ck64_mul(scale, n_val(p, id));
+        if mr.status != 0 { return err_i32(-1); }
+        return lin_add_raw(p, terms, count, mr.val, -1);
+    }
+    if t == tag_neg() {
+        let ns: I64Res = ck64_neg(scale);
+        if ns.status != 0 { return err_i32(-1); }
+        return lin_extract(p, n_a(p, id), ns.val, terms, count);
+    }
+    if t == tag_add() {
+        let c1: I32Res = lin_extract(p, n_a(p, id), scale, terms, count);
+        if c1.status != 0 { return c1; }
+        return lin_extract(p, n_b(p, id), scale, terms, c1.val);
+    }
+    if t == tag_sub() {
+        let c1: I32Res = lin_extract(p, n_a(p, id), scale, terms, count);
+        if c1.status != 0 { return c1; }
+        let ns: I64Res = ck64_neg(scale);
+        if ns.status != 0 { return err_i32(-1); }
+        return lin_extract(p, n_b(p, id), ns.val, terms, c1.val);
+    }
+    if t == tag_mul() {
+        let a: i32 = n_a(p, id);
+        let b: i32 = n_b(p, id);
+        if n_tag(p, a) == tag_const() {
+            let ns: I64Res = ck64_mul(scale, n_val(p, a));
+            if ns.status != 0 { return err_i32(-1); }
+            return lin_extract(p, b, ns.val, terms, count);
+        }
+        if n_tag(p, b) == tag_const() {
+            let ns: I64Res = ck64_mul(scale, n_val(p, b));
+            if ns.status != 0 { return err_i32(-1); }
+            return lin_extract(p, a, ns.val, terms, count);
+        }
+    }
+    return lin_add_raw(p, terms, count, scale, id);
+}
+
+fn term_rank(p: &SymPool, base_id: i32) -> i32 {
+    if base_id == -1 { return 1000000; }
+    if n_tag(p, base_id) == tag_var() { return n_val(p, base_id) as i32; }
+    return 100 + base_id;
+}
+
+/// Try to flatten and combine like terms in an additive expression (e.g.
+/// `2*x + 3*x -> 5*x`, `2*(x + y) - x + 3*y -> x + 5*y`, `2*x^2 + 3*x^2 -> 5*x^2`).
+/// Soundness: refuses to drop a cancelled term whose base may divide by zero,
+/// and refuses to merge on any checked `i64` overflow.
+fn collect_linear(p: &mut SymPool, id: i32) -> I32Res {
+    let t: i32 = n_tag(p, id);
+    if t != tag_add() && t != tag_sub() { return ok_i32(id); }
+
+    let terms: Buf = buf_new(max_lin_terms() * 12);
+    let er: I32Res = lin_extract(p, id, 1, terms, 0);
+    if er.status != 0 {
+        let df: i32 = buf_free(terms);
+        return ok_i32(id);
+    }
+    let raw_n: i32 = er.val;
+    if raw_n <= 1 {
+        let df: i32 = buf_free(terms);
+        return ok_i32(id);
+    }
+
+    // Merge identical bases with checked i64 addition.
+    let merged: Buf = buf_new(raw_n * 12);
+    let mut mn: i32 = 0;
+    let mut merged_any: i32 = 0;
+    let mut i: i32 = 0;
+    while i < raw_n {
+        let ci: i64 = lin_get_c(terms, i);
+        let bi: i32 = lin_get_b(terms, i);
+        let mut found: i32 = -1;
+        let mut j: i32 = 0;
+        while j < mn {
+            let bj: i32 = lin_get_b(merged, j);
+            if (bi == -1 && bj == -1) || (bi != -1 && bj != -1 && sym_eq(p, bi, bj) == 1) {
+                found = j;
+                break;
+            }
+            j = j + 1;
+        }
+        if found >= 0 {
+            let sum_r: I64Res = ck64_add(lin_get_c(merged, found), ci);
+            if sum_r.status != 0 {
+                let df1: i32 = buf_free(terms);
+                let df2: i32 = buf_free(merged);
+                return ok_i32(id);
+            }
+            let ds: i32 = lin_set_c(merged, found, sum_r.val);
+            merged_any = 1;
+        } else {
+            let ar: I32Res = lin_add_raw(p, merged, mn, ci, bi);
+            if ar.status != 0 {
+                let df1: i32 = buf_free(terms);
+                let df2: i32 = buf_free(merged);
+                return ok_i32(id);
+            }
+            mn = ar.val;
+        }
+        i = i + 1;
+    }
+    let df_t: i32 = buf_free(terms);
+
+    // Check soundness for any term whose coefficient became 0: only safe to
+    // drop if constant or provably always defined.
+    let mut non_zero_n: i32 = 0;
+    i = 0;
+    while i < mn {
+        let ci: i64 = lin_get_c(merged, i);
+        let bi: i32 = lin_get_b(merged, i);
+        if ci == 0 {
+            if bi != -1 && sym_is_always_defined(p, bi) == 0 {
+                let df2: i32 = buf_free(merged);
+                return ok_i32(id);
+            }
+            merged_any = 1;
+        } else {
+            non_zero_n = non_zero_n + 1;
+        }
+        i = i + 1;
+    }
+
+    // Only rebuild if we actually combined/dropped at least one term.
+    if merged_any == 0 {
+        let df2: i32 = buf_free(merged);
+        return ok_i32(id);
+    }
+
+    // Compact non-zero terms into `kept`.
+    let kept: Buf = buf_new((non_zero_n + 1) * 12);
+    let mut kn: i32 = 0;
+    i = 0;
+    while i < mn {
+        let ci: i64 = lin_get_c(merged, i);
+        let bi: i32 = lin_get_b(merged, i);
+        if ci != 0 {
+            let ar: I32Res = lin_add_raw(p, kept, kn, ci, bi);
+            if ar.status != 0 {
+                let df1: i32 = buf_free(merged);
+                let df2: i32 = buf_free(kept);
+                return ok_i32(id);
+            }
+            kn = ar.val;
+        }
+        i = i + 1;
+    }
+    let df_m: i32 = buf_free(merged);
+
+    if kn == 0 {
+        let df_k: i32 = buf_free(kept);
+        return sym_const(p, 0);
+    }
+
+    // Insertion sort `kept` by canonical `term_rank`.
+    i = 1;
+    while i < kn {
+        let kc: i64 = lin_get_c(kept, i);
+        let kb: i32 = lin_get_b(kept, i);
+        let kr: i32 = term_rank(p, kb);
+        let mut j: i32 = i - 1;
+        while j >= 0 && term_rank(p, lin_get_b(kept, j)) > kr {
+            let dc: i32 = lin_set_c(kept, j + 1, lin_get_c(kept, j));
+            let db: i32 = lin_set_b(kept, j + 1, lin_get_b(kept, j));
+            j = j - 1;
+        }
+        let dc2: i32 = lin_set_c(kept, j + 1, kc);
+        let db2: i32 = lin_set_b(kept, j + 1, kb);
+        i = i + 1;
+    }
+
+    // Rebuild canonical sum/diff expression.
+    let mut acc: i32 = -1;
+    i = 0;
+    while i < kn {
+        let ci: i64 = lin_get_c(kept, i);
+        let bi: i32 = lin_get_b(kept, i);
+        if i == 0 {
+            if bi == -1 {
+                let cr: I32Res = sym_const(p, ci);
+                if cr.status != 0 { let df: i32 = buf_free(kept); return cr; }
+                acc = cr.val;
+            } else if ci == 1 {
+                acc = bi;
+            } else if ci == -1 {
+                let nr: I32Res = make_neg(p, bi);
+                if nr.status != 0 { let df: i32 = buf_free(kept); return nr; }
+                acc = nr.val;
+            } else {
+                let cr: I32Res = sym_const(p, ci);
+                if cr.status != 0 { let df: i32 = buf_free(kept); return cr; }
+                let mr: I32Res = sym_mul(p, cr.val, bi);
+                if mr.status != 0 { let df: i32 = buf_free(kept); return mr; }
+                acc = mr.val;
+            }
+        } else {
+            if ci < 0 && ci != i64_min() {
+                let mag: i64 = -ci;
+                let mut pos_t: i32 = -1;
+                if bi == -1 {
+                    let cr: I32Res = sym_const(p, mag);
+                    if cr.status != 0 { let df: i32 = buf_free(kept); return cr; }
+                    pos_t = cr.val;
+                } else if mag == 1 {
+                    pos_t = bi;
+                } else {
+                    let cr: I32Res = sym_const(p, mag);
+                    if cr.status != 0 { let df: i32 = buf_free(kept); return cr; }
+                    let mr: I32Res = sym_mul(p, cr.val, bi);
+                    if mr.status != 0 { let df: i32 = buf_free(kept); return mr; }
+                    pos_t = mr.val;
+                }
+                let sr: I32Res = sym_sub(p, acc, pos_t);
+                if sr.status != 0 { let df: i32 = buf_free(kept); return sr; }
+                acc = sr.val;
+            } else {
+                let mut term_n: i32 = -1;
+                if bi == -1 {
+                    let cr: I32Res = sym_const(p, ci);
+                    if cr.status != 0 { let df: i32 = buf_free(kept); return cr; }
+                    term_n = cr.val;
+                } else if ci == 1 {
+                    term_n = bi;
+                } else {
+                    let cr: I32Res = sym_const(p, ci);
+                    if cr.status != 0 { let df: i32 = buf_free(kept); return cr; }
+                    let mr: I32Res = sym_mul(p, cr.val, bi);
+                    if mr.status != 0 { let df: i32 = buf_free(kept); return mr; }
+                    term_n = mr.val;
+                }
+                let ar: I32Res = sym_add(p, acc, term_n);
+                if ar.status != 0 { let df: i32 = buf_free(kept); return ar; }
+                acc = ar.val;
+            }
+        }
+        i = i + 1;
+    }
+    let df_k: i32 = buf_free(kept);
+    return ok_i32(acc);
+}
+
+fn simplify_step(p: &mut SymPool, id: i32) -> I32Res {
+    if valid_id(p, id) == 0 { return err_i32(-1); }
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() || t == tag_var() {
+        return ok_i32(id);
+    }
+    if t == tag_neg() {
+        let sa: I32Res = simplify_step(p, n_a(p, id));
+        if sa.status != 0 { return sa; }
+        let a: i32 = sa.val;
+        let at: i32 = n_tag(p, a);
+        if at == tag_const() {
+            let nr: I64Res = ck64_neg(n_val(p, a));
+            if nr.status == 0 { return sym_const(p, nr.val); }
+            return sym_neg(p, a);
+        }
+        if at == tag_neg() {
+            return ok_i32(n_a(p, a));
+        }
+        if a == n_a(p, id) { return ok_i32(id); }
+        return sym_neg(p, a);
+    }
+    if t == tag_pow() {
+        let e: i64 = n_val(p, id);
+        let sa: I32Res = simplify_step(p, n_a(p, id));
+        if sa.status != 0 { return sa; }
+        let a: i32 = sa.val;
+        if e == 0 && sym_is_always_defined(p, a) == 1 {
+            return sym_const(p, 1);
+        }
+        if e == 1 {
+            return ok_i32(a);
+        }
+        if sym_is_const_val(p, a, 1) == 1 {
+            return sym_const(p, 1);
+        }
+        if sym_is_const_val(p, a, 0) == 1 && e > 0 {
+            return sym_const(p, 0);
+        }
+        if sym_is_const_val(p, a, -1) == 1 {
+            if e % 2 == 0 { return sym_const(p, 1); }
+            return sym_const(p, -1);
+        }
+        if n_tag(p, a) == tag_const() && e > 0 {
+            let pr: I64Res = ck64_pow(n_val(p, a), e);
+            if pr.status == 0 { return sym_const(p, pr.val); }
+        }
+        // (u^m)^n -> u^(m*n) when sound (m>0 && n>0, or nonzero const base).
+        if n_tag(p, a) == tag_pow() {
+            let inner: i32 = n_a(p, a);
+            let m: i64 = n_val(p, a);
+            if (m > 0 && e > 0) || (m != 0 && e != 0 && sym_is_nonzero_const(p, inner) == 1) {
+                let mn: I64Res = ck64_mul(m, e);
+                if mn.status == 0 {
+                    return sym_pow(p, inner, mn.val);
+                }
+            }
+        }
+        if a == n_a(p, id) { return ok_i32(id); }
+        return sym_pow(p, a, e);
+    }
+
+    let sa: I32Res = simplify_step(p, n_a(p, id));
+    if sa.status != 0 { return sa; }
+    let sb: I32Res = simplify_step(p, n_b(p, id));
+    if sb.status != 0 { return sb; }
+    let a: i32 = sa.val;
+    let b: i32 = sb.val;
+    let at: i32 = n_tag(p, a);
+    let bt: i32 = n_tag(p, b);
+    let av: i64 = n_val(p, a);
+    let bv: i64 = n_val(p, b);
+
+    if t == tag_add() {
+        if at == tag_const() && bt == tag_const() {
+            let sr: I64Res = ck64_add(av, bv);
+            if sr.status == 0 { return sym_const(p, sr.val); }
+        }
+        if at == tag_const() && av == 0 { return ok_i32(b); }
+        if bt == tag_const() && bv == 0 { return ok_i32(a); }
+        if bt == tag_neg() {
+            return sym_sub(p, a, n_a(p, b));
+        }
+        if a == n_a(p, id) && b == n_b(p, id) {
+            return collect_linear(p, id);
+        }
+        let added: I32Res = sym_add(p, a, b);
+        if added.status != 0 { return added; }
+        return collect_linear(p, added.val);
+    }
+
+    if t == tag_sub() {
+        if at == tag_const() && bt == tag_const() {
+            let sr: I64Res = ck64_sub(av, bv);
+            if sr.status == 0 { return sym_const(p, sr.val); }
+        }
+        if bt == tag_const() && bv == 0 { return ok_i32(a); }
+        if at == tag_const() && av == 0 { return make_neg(p, b); }
+        if sym_eq(p, a, b) == 1 && sym_is_always_defined(p, a) == 1 {
+            return sym_const(p, 0);
+        }
+        if bt == tag_neg() {
+            return sym_add(p, a, n_a(p, b));
+        }
+        if a == n_a(p, id) && b == n_b(p, id) {
+            return collect_linear(p, id);
+        }
+        let subd: I32Res = sym_sub(p, a, b);
+        if subd.status != 0 { return subd; }
+        return collect_linear(p, subd.val);
+    }
+
+    if t == tag_mul() {
+        if at == tag_const() && bt == tag_const() {
+            let mr: I64Res = ck64_mul(av, bv);
+            if mr.status == 0 { return sym_const(p, mr.val); }
+        }
+        if at == tag_const() && av == 0 && sym_is_always_defined(p, b) == 1 {
+            return sym_const(p, 0);
+        }
+        if bt == tag_const() && bv == 0 && sym_is_always_defined(p, a) == 1 {
+            return sym_const(p, 0);
+        }
+        if at == tag_const() && av == 1 { return ok_i32(b); }
+        if bt == tag_const() && bv == 1 { return ok_i32(a); }
+        if at == tag_const() && av == -1 { return make_neg(p, b); }
+        if bt == tag_const() && bv == -1 { return make_neg(p, a); }
+        // Associative constant folding: c1 * (c2 * e) -> (c1*c2) * e
+        if at == tag_const() && bt == tag_mul() {
+            let bl: i32 = n_a(p, b);
+            let br: i32 = n_b(p, b);
+            if n_tag(p, bl) == tag_const() {
+                let mr: I64Res = ck64_mul(av, n_val(p, bl));
+                if mr.status == 0 {
+                    let cr: I32Res = sym_const(p, mr.val);
+                    if cr.status != 0 { return cr; }
+                    return sym_mul(p, cr.val, br);
+                }
+            }
+            if n_tag(p, br) == tag_const() {
+                let mr: I64Res = ck64_mul(av, n_val(p, br));
+                if mr.status == 0 {
+                    let cr: I32Res = sym_const(p, mr.val);
+                    if cr.status != 0 { return cr; }
+                    return sym_mul(p, cr.val, bl);
+                }
+            }
+        }
+        // Associative constant folding: (c1 * e) * c2 -> (c1*c2) * e
+        if bt == tag_const() && at == tag_mul() {
+            let al: i32 = n_a(p, a);
+            let ar: i32 = n_b(p, a);
+            if n_tag(p, al) == tag_const() {
+                let mr: I64Res = ck64_mul(bv, n_val(p, al));
+                if mr.status == 0 {
+                    let cr: I32Res = sym_const(p, mr.val);
+                    if cr.status != 0 { return cr; }
+                    return sym_mul(p, cr.val, ar);
+                }
+            }
+            if n_tag(p, ar) == tag_const() {
+                let mr: I64Res = ck64_mul(bv, n_val(p, ar));
+                if mr.status == 0 {
+                    let cr: I32Res = sym_const(p, mr.val);
+                    if cr.status != 0 { return cr; }
+                    return sym_mul(p, cr.val, al);
+                }
+            }
+        }
+        // (-a) * (-b) -> a * b
+        if at == tag_neg() && bt == tag_neg() {
+            return sym_mul(p, n_a(p, a), n_a(p, b));
+        }
+        // Put constant on the left for canonical `c * expr`.
+        if bt == tag_const() && at != tag_const() {
+            return sym_mul(p, b, a);
+        }
+        if a == n_a(p, id) && b == n_b(p, id) { return ok_i32(id); }
+        return sym_mul(p, a, b);
+    }
+
+    if t == tag_div() {
+        // SOUNDNESS: only fold constant division when denominator != 0 and exact.
+        if at == tag_const() && bt == tag_const() {
+            let dr: I64Res = ck64_div_exact(av, bv);
+            if dr.status == 0 { return sym_const(p, dr.val); }
+        }
+        // SOUNDNESS: 0 / e -> 0 ONLY when e is a provably nonzero constant.
+        if at == tag_const() && av == 0 && sym_is_nonzero_const(p, b) == 1 {
+            return sym_const(p, 0);
+        }
+        if bt == tag_const() && bv == 1 { return ok_i32(a); }
+        if bt == tag_const() && bv == -1 { return make_neg(p, a); }
+        // SOUNDNESS: e / e -> 1 ONLY when e is a provably nonzero constant.
+        if sym_eq(p, a, b) == 1 && sym_is_nonzero_const(p, b) == 1 {
+            return sym_const(p, 1);
+        }
+        // (-a) / (-b) -> a / b
+        if at == tag_neg() && bt == tag_neg() {
+            return sym_div(p, n_a(p, a), n_a(p, b));
+        }
+        if a == n_a(p, id) && b == n_b(p, id) { return ok_i32(id); }
+        return sym_div(p, a, b);
+    }
+
+    return err_i32(-4);
+}
+
+/// Fixed-point sound algebraic simplifier.
+pub fn sym_simplify(p: &mut SymPool, id: i32) -> I32Res {
+    if valid_id(p, id) == 0 { return err_i32(-1); }
+    let mut cur: i32 = id;
+    let mut iter: i32 = 0;
+    while iter < max_simp_iters() {
+        let next: I32Res = simplify_step(p, cur);
+        if next.status != 0 { return next; }
+        if sym_eq(p, cur, next.val) == 1 {
+            return ok_i32(cur);
+        }
+        cur = next.val;
+        iter = iter + 1;
+    }
+    return ok_i32(cur);
+}
+
+// ---------------------------------------------------------------------------
+// Section 5: Exact Symbolic Differentiator
+// ---------------------------------------------------------------------------
+
+/// Raw exact symbolic partial derivative `d(id)/d(var_id)`.
+pub fn sym_diff(p: &mut SymPool, id: i32, var_id: i32) -> I32Res {
+    if valid_id(p, id) == 0 || var_id < 0 || var_id > 2 { return err_i32(-1); }
+    let t: i32 = n_tag(p, id);
+    if t == tag_const() { return sym_const(p, 0); }
+    if t == tag_var() {
+        if (n_val(p, id) as i32) == var_id { return sym_const(p, 1); }
+        return sym_const(p, 0);
+    }
+    if t == tag_neg() {
+        let da: I32Res = sym_diff(p, n_a(p, id), var_id);
+        if da.status != 0 { return da; }
+        return sym_neg(p, da.val);
+    }
+    if t == tag_add() {
+        let da: I32Res = sym_diff(p, n_a(p, id), var_id);
+        if da.status != 0 { return da; }
+        let db: I32Res = sym_diff(p, n_b(p, id), var_id);
+        if db.status != 0 { return db; }
+        return sym_add(p, da.val, db.val);
+    }
+    if t == tag_sub() {
+        let da: I32Res = sym_diff(p, n_a(p, id), var_id);
+        if da.status != 0 { return da; }
+        let db: I32Res = sym_diff(p, n_b(p, id), var_id);
+        if db.status != 0 { return db; }
+        return sym_sub(p, da.val, db.val);
+    }
+    if t == tag_mul() {
+        // Product rule: (a*b)' = a'*b + a*b'
+        let a: i32 = n_a(p, id);
+        let b: i32 = n_b(p, id);
+        let da: I32Res = sym_diff(p, a, var_id);
+        if da.status != 0 { return da; }
+        let db: I32Res = sym_diff(p, b, var_id);
+        if db.status != 0 { return db; }
+        let t1: I32Res = sym_mul(p, da.val, b);
+        if t1.status != 0 { return t1; }
+        let t2: I32Res = sym_mul(p, a, db.val);
+        if t2.status != 0 { return t2; }
+        return sym_add(p, t1.val, t2.val);
+    }
+    if t == tag_div() {
+        // Quotient rule: (a/b)' = (a'*b - a*b') / b^2
+        let a: i32 = n_a(p, id);
+        let b: i32 = n_b(p, id);
+        let da: I32Res = sym_diff(p, a, var_id);
+        if da.status != 0 { return da; }
+        let db: I32Res = sym_diff(p, b, var_id);
+        if db.status != 0 { return db; }
+        let t1: I32Res = sym_mul(p, da.val, b);
+        if t1.status != 0 { return t1; }
+        let t2: I32Res = sym_mul(p, a, db.val);
+        if t2.status != 0 { return t2; }
+        let num: I32Res = sym_sub(p, t1.val, t2.val);
+        if num.status != 0 { return num; }
+        let den: I32Res = sym_pow(p, b, 2);
+        if den.status != 0 { return den; }
+        return sym_div(p, num.val, den.val);
+    }
+    if t == tag_pow() {
+        // Power rule: (a^n)' = n * a^(n-1) * a'
+        let a: i32 = n_a(p, id);
+        let e: i64 = n_val(p, id);
+        if e == 0 { return sym_const(p, 0); }
+        let da: I32Res = sym_diff(p, a, var_id);
+        if da.status != 0 { return da; }
+        if e == 1 { return da; }
+        let em1: I64Res = ck64_sub(e, 1);
+        if em1.status != 0 { return err_i32(-1); }
+        let ce: I32Res = sym_const(p, e);
+        if ce.status != 0 { return ce; }
+        let pe: I32Res = sym_pow(p, a, em1.val);
+        if pe.status != 0 { return pe; }
+        let m1: I32Res = sym_mul(p, ce.val, pe.val);
+        if m1.status != 0 { return m1; }
+        return sym_mul(p, m1.val, da.val);
+    }
+    return err_i32(-4);
+}
+
+/// Exact symbolic partial derivative followed by fixed-point simplification.
+pub fn sym_diff_simp(p: &mut SymPool, id: i32, var_id: i32) -> I32Res {
+    let d: I32Res = sym_diff(p, id, var_id);
+    if d.status != 0 { return d; }
+    return sym_simplify(p, d.val);
+}
+
+/// Higher-order derivative `d^order(id)/d(var_id)^order` simplified at each step.
+pub fn sym_diff_n(p: &mut SymPool, id: i32, var_id: i32, order: i32) -> I32Res {
+    if order < 0 { return err_i32(-1); }
+    let mut cur: i32 = id;
+    let mut k: i32 = 0;
+    while k < order {
+        let d: I32Res = sym_diff_simp(p, cur, var_id);
+        if d.status != 0 { return d; }
+        cur = d.val;
+        k = k + 1;
+    }
+    return ok_i32(cur);
+}
+
+// ---------------------------------------------------------------------------
+// Section 6: Cross-Verification Self-Test Suite
+// ---------------------------------------------------------------------------
+
+fn test_checked_i64_and_codec() -> i32 {
+    let b: Buf = buf_new(64);
+    let mut k: i32 = 0;
+    while k < 64 {
+        if buf_push(b, 0) != 0 { let df: i32 = buf_free(b); return 100; }
+        k = k + 1;
+    }
+    let vals: i32 = 6;
+    let r0: i32 = buf_set_i64_le(b, 0, i64_min());
+    let r1: i32 = buf_set_i64_le(b, 8, i64_max());
+    let r2: i32 = buf_set_i64_le(b, 16, -1);
+    let r3: i32 = buf_set_i64_le(b, 24, 0);
+    let r4: i32 = buf_set_i64_le(b, 32, 1000000000000000);
+    let r5: i32 = buf_set_i64_le(b, 40, -1000000000000000);
+    let ok: bool =
+        r0 == 0 && r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r5 == 0 &&
+        buf_get_i64_le(b, 0).val == i64_min() &&
+        buf_get_i64_le(b, 8).val == i64_max() &&
+        buf_get_i64_le(b, 16).val == -1 &&
+        buf_get_i64_le(b, 24).val == 0 &&
+        buf_get_i64_le(b, 32).val == 1000000000000000 &&
+        buf_get_i64_le(b, 40).val == -1000000000000000;
+    let df: i32 = buf_free(b);
+    if !ok { return 101; }
+
+    if ck64_add(i64_max(), 1).status != -1 { return 102; }
+    if ck64_sub(i64_min(), 1).status != -1 { return 103; }
+    if ck64_mul(i64_max(), 2).status != -1 { return 104; }
+    if ck64_neg(i64_min()).status != -1 { return 105; }
+    if ck64_div(i64_min(), -1).status != -1 { return 106; }
+    if ck64_div(5, 0).status != -2 { return 107; }
+    if ck64_div_exact(3, 2).status != -4 { return 108; }
+    if ck64_div_exact(-6, 2).val != -3 { return 109; }
+    if ck64_pow(10, 19).status != -1 { return 110; }
+    if ck64_pow(-2, 5).val != -32 { return 111; }
+    if ck64_pow(5, 0).val != 1 { return 112; }
+    return 0;
+}
+
+fn check_simp_idempotent(p: &mut SymPool, s: i32, err_code: i32) -> i32 {
+    let s2: I32Res = sym_simplify(p, s);
+    if s2.status != 0 || sym_eq(p, s, s2.val) != 1 { return err_code; }
+    return 0;
+}
+
+fn test_simplifier_identities() -> i32 {
+    let pr: SymPoolRes = sym_pool_new(2048);
+    if pr.status != 0 { let df: i32 = buf_free(pr.val.data); return 200; }
+    let mut p: SymPool = pr.val;
+    let x: i32 = sym_x(&mut p).val;
+    let y: i32 = sym_y(&mut p).val;
+    let c0: i32 = sym_const(&mut p, 0).val;
+    let c1: i32 = sym_const(&mut p, 1).val;
+    let cm1: i32 = sym_const(&mut p, -1).val;
+    let c2: i32 = sym_const(&mut p, 2).val;
+    let c3: i32 = sym_const(&mut p, 3).val;
+    let c4: i32 = sym_const(&mut p, 4).val;
+    let c5: i32 = sym_const(&mut p, 5).val;
+    let c6: i32 = sym_const(&mut p, 6).val;
+    let cm3: i32 = sym_const(&mut p, -3).val;
+    let nx: i32 = sym_neg(&mut p, x).val;
+
+    let mut rc: i32 = 0;
+
+    // Basic identities
+    let e_0px: i32 = sym_add(&mut p, c0, x).val;
+    let s_0px: i32 = sym_simplify(&mut p, e_0px).val;
+    if sym_eq(&p, s_0px, x) != 1 { rc = 201; }
+    if rc == 0 && check_simp_idempotent(&mut p, s_0px, 202) != 0 { rc = 202; }
+
+    let e_xp0: i32 = sym_add(&mut p, x, c0).val;
+    let s_xp0: i32 = sym_simplify(&mut p, e_xp0).val;
+    if rc == 0 && sym_eq(&p, s_xp0, x) != 1 { rc = 203; }
+
+    let e_xm0: i32 = sym_sub(&mut p, x, c0).val;
+    let s_xm0: i32 = sym_simplify(&mut p, e_xm0).val;
+    if rc == 0 && sym_eq(&p, s_xm0, x) != 1 { rc = 204; }
+
+    let e_0mx: i32 = sym_sub(&mut p, c0, x).val;
+    let s_0mx: i32 = sym_simplify(&mut p, e_0mx).val;
+    if rc == 0 && sym_eq(&p, s_0mx, nx) != 1 { rc = 205; }
+
+    let e_xmx: i32 = sym_sub(&mut p, x, x).val;
+    let s_xmx: i32 = sym_simplify(&mut p, e_xmx).val;
+    if rc == 0 && sym_is_const_val(&p, s_xmx, 0) != 1 { rc = 206; }
+
+    let e_0tx: i32 = sym_mul(&mut p, c0, x).val;
+    let s_0tx: i32 = sym_simplify(&mut p, e_0tx).val;
+    if rc == 0 && sym_is_const_val(&p, s_0tx, 0) != 1 { rc = 207; }
+
+    let e_xt0: i32 = sym_mul(&mut p, x, c0).val;
+    let s_xt0: i32 = sym_simplify(&mut p, e_xt0).val;
+    if rc == 0 && sym_is_const_val(&p, s_xt0, 0) != 1 { rc = 208; }
+
+    let e_1tx: i32 = sym_mul(&mut p, c1, x).val;
+    let s_1tx: i32 = sym_simplify(&mut p, e_1tx).val;
+    if rc == 0 && sym_eq(&p, s_1tx, x) != 1 { rc = 209; }
+
+    let e_xt1: i32 = sym_mul(&mut p, x, c1).val;
+    let s_xt1: i32 = sym_simplify(&mut p, e_xt1).val;
+    if rc == 0 && sym_eq(&p, s_xt1, x) != 1 { rc = 210; }
+
+    let e_m1tx: i32 = sym_mul(&mut p, cm1, x).val;
+    let s_m1tx: i32 = sym_simplify(&mut p, e_m1tx).val;
+    if rc == 0 && sym_eq(&p, s_m1tx, nx) != 1 { rc = 211; }
+
+    let e_xtm1: i32 = sym_mul(&mut p, x, cm1).val;
+    let s_xtm1: i32 = sym_simplify(&mut p, e_xtm1).val;
+    if rc == 0 && sym_eq(&p, s_xtm1, nx) != 1 { rc = 212; }
+
+    // Powers & double negation
+    let e_xp0p: i32 = sym_pow(&mut p, x, 0).val;
+    let s_xp0p: i32 = sym_simplify(&mut p, e_xp0p).val;
+    if rc == 0 && sym_is_const_val(&p, s_xp0p, 1) != 1 { rc = 213; }
+
+    let e_xp1p: i32 = sym_pow(&mut p, x, 1).val;
+    let s_xp1p: i32 = sym_simplify(&mut p, e_xp1p).val;
+    if rc == 0 && sym_eq(&p, s_xp1p, x) != 1 { rc = 214; }
+
+    let e_1p5: i32 = sym_pow(&mut p, c1, 5).val;
+    let s_1p5: i32 = sym_simplify(&mut p, e_1p5).val;
+    if rc == 0 && sym_is_const_val(&p, s_1p5, 1) != 1 { rc = 215; }
+
+    let e_0p3: i32 = sym_pow(&mut p, c0, 3).val;
+    let s_0p3: i32 = sym_simplify(&mut p, e_0p3).val;
+    if rc == 0 && sym_is_const_val(&p, s_0p3, 0) != 1 { rc = 216; }
+
+    let e_m1p3: i32 = sym_pow(&mut p, cm1, 3).val;
+    let s_m1p3: i32 = sym_simplify(&mut p, e_m1p3).val;
+    if rc == 0 && sym_is_const_val(&p, s_m1p3, -1) != 1 { rc = 217; }
+
+    let e_m1p4: i32 = sym_pow(&mut p, cm1, 4).val;
+    let s_m1p4: i32 = sym_simplify(&mut p, e_m1p4).val;
+    if rc == 0 && sym_is_const_val(&p, s_m1p4, 1) != 1 { rc = 218; }
+
+    let e_nnx: i32 = sym_neg(&mut p, nx).val;
+    let s_nnx: i32 = sym_simplify(&mut p, e_nnx).val;
+    if rc == 0 && sym_eq(&p, s_nnx, x) != 1 { rc = 219; }
+
+    let e_nn3: i32 = sym_neg(&mut p, cm3).val;
+    let s_nn3: i32 = sym_simplify(&mut p, e_nn3).val;
+    if rc == 0 && sym_is_const_val(&p, s_nn3, 3) != 1 { rc = 220; }
+
+    let e_0mnx: i32 = sym_sub(&mut p, c0, nx).val;
+    let s_0mnx: i32 = sym_simplify(&mut p, e_0mnx).val;
+    if rc == 0 && sym_eq(&p, s_0mnx, x) != 1 { rc = 221; }
+
+    let e_xd1: i32 = sym_div(&mut p, x, c1).val;
+    let s_xd1: i32 = sym_simplify(&mut p, e_xd1).val;
+    if rc == 0 && sym_eq(&p, s_xd1, x) != 1 { rc = 222; }
+
+    let e_xdm1: i32 = sym_div(&mut p, x, cm1).val;
+    let s_xdm1: i32 = sym_simplify(&mut p, e_xdm1).val;
+    if rc == 0 && sym_eq(&p, s_xdm1, nx) != 1 { rc = 223; }
+
+    // Constant folding (exact i64, non-exact div left symbolic)
+    let _st1: i32 = sym_mul(&mut p, c3, c4).val;
+    let e_fold1: i32 = sym_add(&mut p, c2, _st1).val;
+    let s_fold1: i32 = sym_simplify(&mut p, e_fold1).val;
+    if rc == 0 && sym_is_const_val(&p, s_fold1, 14) != 1 { rc = 224; }
+
+    let c1e9: i32 = sym_const(&mut p, 1000000000).val;
+    let e_fold2: i32 = sym_mul(&mut p, c1e9, c1e9).val;
+    let s_fold2: i32 = sym_simplify(&mut p, e_fold2).val;
+    if rc == 0 && sym_is_const_val(&p, s_fold2, 1000000000000000000) != 1 { rc = 225; }
+
+    let e_6d2: i32 = sym_div(&mut p, c6, c2).val;
+    let s_6d2: i32 = sym_simplify(&mut p, e_6d2).val;
+    if rc == 0 && sym_is_const_val(&p, s_6d2, 3) != 1 { rc = 226; }
+
+    let e_3d2: i32 = sym_div(&mut p, c3, c2).val;
+    let s_3d2: i32 = sym_simplify(&mut p, e_3d2).val;
+    if rc == 0 && sym_is_const(&p, s_3d2) != 0 { rc = 227; }
+
+    // Linear flattening & distributive/associative like-term collection
+    // 2*x + 3*x -> 5*x
+    let t2x: i32 = sym_mul(&mut p, c2, x).val;
+    let t3x: i32 = sym_mul(&mut p, c3, x).val;
+    let t5x: i32 = sym_mul(&mut p, c5, x).val;
+    let _st2: i32 = sym_add(&mut p, t2x, t3x).val;
+    let s_2p3: i32 = sym_simplify(&mut p, _st2).val;
+    if rc == 0 && sym_eq(&p, s_2p3, t5x) != 1 { rc = 230; }
+    if rc == 0 && check_simp_idempotent(&mut p, s_2p3, 231) != 0 { rc = 231; }
+
+    // x + x + x -> 3*x
+    let _st3: i32 = sym_add(&mut p, x, x).val;
+    let e_xxx: i32 = sym_add(&mut p, _st3, x).val;
+    let s_xxx: i32 = sym_simplify(&mut p, e_xxx).val;
+    if rc == 0 && sym_eq(&p, s_xxx, t3x) != 1 { rc = 232; }
+
+    // 5*x - 2*x -> 3*x
+    let e_5m2: i32 = sym_sub(&mut p, t5x, t2x).val;
+    let s_5m2: i32 = sym_simplify(&mut p, e_5m2).val;
+    if rc == 0 && sym_eq(&p, s_5m2, t3x) != 1 { rc = 233; }
+
+    // 2*(x + 3*y) + 4*x - 5*y -> 6*x + y
+    let t3y: i32 = sym_mul(&mut p, c3, y).val;
+    let t4x: i32 = sym_mul(&mut p, c4, x).val;
+    let t5y: i32 = sym_mul(&mut p, c5, y).val;
+    let t6x: i32 = sym_mul(&mut p, c6, x).val;
+    let _st4: i32 = sym_add(&mut p, x, t3y).val;
+    let dist_in: i32 = sym_mul(&mut p, c2, _st4).val;
+    let _st5: i32 = sym_add(&mut p, dist_in, t4x).val;
+    let dist_e: i32 = sym_sub(&mut p, _st5, t5y).val;
+    let want_dist: i32 = sym_add(&mut p, t6x, y).val;
+    let s_dist: i32 = sym_simplify(&mut p, dist_e).val;
+    if rc == 0 && sym_eq(&p, s_dist, want_dist) != 1 { rc = 234; }
+    if rc == 0 && check_simp_idempotent(&mut p, s_dist, 235) != 0 { rc = 235; }
+
+    // 3*x + 2 - 3*x -> 2
+    let _st6: i32 = sym_add(&mut p, t3x, c2).val;
+    let e_cancel: i32 = sym_sub(&mut p, _st6, t3x).val;
+    let s_cancel: i32 = sym_simplify(&mut p, e_cancel).val;
+    if rc == 0 && sym_is_const_val(&p, s_cancel, 2) != 1 { rc = 236; }
+
+    // 2*x^2 + 3*x^2 -> 5*x^2
+    let x2: i32 = sym_pow(&mut p, x, 2).val;
+    let _st7: i32 = sym_mul(&mut p, c2, x2).val;
+    let _st8: i32 = sym_mul(&mut p, c3, x2).val;
+    let e_x2: i32 = sym_add(&mut p, _st7, _st8).val;
+    let want_x2: i32 = sym_mul(&mut p, c5, x2).val;
+    let s_x2: i32 = sym_simplify(&mut p, e_x2).val;
+    if rc == 0 && sym_eq(&p, s_x2, want_x2) != 1 { rc = 237; }
+
+    // (x^2)^3 -> x^6
+    let e_pownest: i32 = sym_pow(&mut p, x2, 3).val;
+    let want_x6: i32 = sym_pow(&mut p, x, 6).val;
+    let s_pownest: i32 = sym_simplify(&mut p, e_pownest).val;
+    if rc == 0 && sym_eq(&p, s_pownest, want_x6) != 1 { rc = 238; }
+
+    // (x + 1) + (2*x - 1) -> 3*x
+    let _st9: i32 = sym_add(&mut p, x, c1).val;
+    let _st10: i32 = sym_sub(&mut p, t2x, c1).val;
+    let e_lin2: i32 = sym_add(&mut p, _st9, _st10).val;
+    let s_lin2: i32 = sym_simplify(&mut p, e_lin2).val;
+    if rc == 0 && sym_eq(&p, s_lin2, t3x) != 1 { rc = 239; }
+
+    // 2*x + 3*y - 2*x - 3*y -> 0
+    let _st11: i32 = sym_add(&mut p, t2x, t3y).val;
+    let _st12: i32 = sym_sub(&mut p, _st11, t2x).val;
+    let e_zero: i32 = sym_sub(&mut p, _st12, t3y).val;
+    let s_zero: i32 = sym_simplify(&mut p, e_zero).val;
+    if rc == 0 && sym_is_const_val(&p, s_zero, 0) != 1 { rc = 240; }
+
+    let df: i32 = sym_pool_free(p);
+    return rc;
+}
+
+fn test_soundness() -> i32 {
+    let pr: SymPoolRes = sym_pool_new(1024);
+    if pr.status != 0 { let df: i32 = buf_free(pr.val.data); return 300; }
+    let mut p: SymPool = pr.val;
+    let x: i32 = sym_x(&mut p).val;
+    let c0: i32 = sym_const(&mut p, 0).val;
+    let c1: i32 = sym_const(&mut p, 1).val;
+    let c2: i32 = sym_const(&mut p, 2).val;
+    let c3: i32 = sym_const(&mut p, 3).val;
+    let c5: i32 = sym_const(&mut p, 5).val;
+    let cm7: i32 = sym_const(&mut p, -7).val;
+    let mut rc: i32 = 0;
+
+    // 0 / x MUST NOT simplify to 0!
+    let _st13: i32 = sym_div(&mut p, c0, x).val;
+    let zdx: i32 = sym_simplify(&mut p, _st13).val;
+    if sym_is_const(&p, zdx) != 0 { rc = 301; }
+    if rc == 0 && sym_eval_rat(&p, zdx, 0, 1, 0, 1, 0, 1).status != -2 { rc = 302; }
+    if rc == 0 && rat_eq(sym_eval_rat(&p, zdx, 3, 1, 0, 1, 0, 1).val.num,
+                         sym_eval_rat(&p, zdx, 3, 1, 0, 1, 0, 1).val.den, 0, 1) != 1 { rc = 303; }
+
+    // 0 / (x + 1) MUST NOT simplify to 0!
+    let _st14: i32 = sym_add(&mut p, x, c1).val;
+    let _st15: i32 = sym_div(&mut p, c0, _st14).val;
+    let zdx1: i32 = sym_simplify(&mut p, _st15).val;
+    if rc == 0 && sym_is_const(&p, zdx1) != 0 { rc = 304; }
+    if rc == 0 && sym_eval_rat(&p, zdx1, -1, 1, 0, 1, 0, 1).status != -2 { rc = 305; }
+
+    // 0 / 0 MUST NOT simplify to 0!
+    let _st16: i32 = sym_div(&mut p, c0, c0).val;
+    let zd0: i32 = sym_simplify(&mut p, _st16).val;
+    if rc == 0 && sym_is_const(&p, zd0) != 0 { rc = 306; }
+    if rc == 0 && sym_eval_rat(&p, zd0, 0, 1, 0, 1, 0, 1).status != -2 { rc = 307; }
+
+    // 0 / (2 - 2) MUST NOT simplify to 0!
+    let _st17: i32 = sym_sub(&mut p, c2, c2).val;
+    let _st18: i32 = sym_div(&mut p, c0, _st17).val;
+    let zd2m2: i32 = sym_simplify(&mut p, _st18).val;
+    if rc == 0 && sym_is_const(&p, zd2m2) != 0 { rc = 308; }
+
+    // x / x MUST NOT simplify to 1!
+    let _st19: i32 = sym_div(&mut p, x, x).val;
+    let xdx: i32 = sym_simplify(&mut p, _st19).val;
+    if rc == 0 && sym_is_const(&p, xdx) != 0 { rc = 309; }
+    if rc == 0 && sym_eval_rat(&p, xdx, 0, 1, 0, 1, 0, 1).status != -2 { rc = 310; }
+
+    // 0 * (1 / x) MUST NOT simplify to 0!
+    let invx: i32 = sym_div(&mut p, c1, x).val;
+    let _st20: i32 = sym_mul(&mut p, c0, invx).val;
+    let ztinv: i32 = sym_simplify(&mut p, _st20).val;
+    if rc == 0 && sym_is_const(&p, ztinv) != 0 { rc = 311; }
+    if rc == 0 && sym_eval_rat(&p, ztinv, 0, 1, 0, 1, 0, 1).status != -2 { rc = 312; }
+
+    // (1 / x) - (1 / x) MUST NOT simplify to 0!
+    let _st21: i32 = sym_sub(&mut p, invx, invx).val;
+    let invsub: i32 = sym_simplify(&mut p, _st21).val;
+    if rc == 0 && sym_is_const(&p, invsub) != 0 { rc = 313; }
+    if rc == 0 && sym_eval_rat(&p, invsub, 0, 1, 0, 1, 0, 1).status != -2 { rc = 314; }
+
+    // 0^(-1) MUST NOT simplify to 0 or 1!
+    let _st22: i32 = sym_pow(&mut p, c0, -1).val;
+    let zpm1: i32 = sym_simplify(&mut p, _st22).val;
+    if rc == 0 && sym_is_const(&p, zpm1) != 0 { rc = 315; }
+    if rc == 0 && sym_eval_rat(&p, zpm1, 0, 1, 0, 1, 0, 1).status != -2 { rc = 316; }
+
+    // Provably nonzero constants DO simplify cleanly!
+    let t317: i32 = sym_div(&mut p, c0, c5).val;
+    let s317: i32 = sym_simplify(&mut p, t317).val;
+    if rc == 0 && sym_is_const_val(&p, s317, 0) != 1 { rc = 317; }
+    let t318: i32 = sym_div(&mut p, c0, cm7).val;
+    let s318: i32 = sym_simplify(&mut p, t318).val;
+    if rc == 0 && sym_is_const_val(&p, s318, 0) != 1 { rc = 318; }
+    let t319a: i32 = sym_add(&mut p, c2, c3).val;
+    let t319: i32 = sym_div(&mut p, c0, t319a).val;
+    let s319: i32 = sym_simplify(&mut p, t319).val;
+    if rc == 0 && sym_is_const_val(&p, s319, 0) != 1 { rc = 319; }
+    let t320: i32 = sym_div(&mut p, c5, c5).val;
+    let s320: i32 = sym_simplify(&mut p, t320).val;
+    if rc == 0 && sym_is_const_val(&p, s320, 1) != 1 { rc = 320; }
+    let t321: i32 = sym_div(&mut p, cm7, cm7).val;
+    let s321: i32 = sym_simplify(&mut p, t321).val;
+    if rc == 0 && sym_is_const_val(&p, s321, 1) != 1 { rc = 321; }
+    // 0 * (x / 2) -> 0 (constant nonzero denominator)
+    let t322a: i32 = sym_div(&mut p, x, c2).val;
+    let t322: i32 = sym_mul(&mut p, c0, t322a).val;
+    let s322: i32 = sym_simplify(&mut p, t322).val;
+    if rc == 0 && sym_is_const_val(&p, s322, 0) != 1 { rc = 322; }
+
+    // Overflowing constant folding MUST NOT silently wrap!
+    let cmax: i32 = sym_const(&mut p, i64_max()).val;
+    let cmin: i32 = sym_const(&mut p, i64_min()).val;
+    let _st23: i32 = sym_add(&mut p, cmax, c1).val;
+    let ov1: i32 = sym_simplify(&mut p, _st23).val;
+    if rc == 0 && sym_is_const(&p, ov1) != 0 { rc = 323; }
+    if rc == 0 && sym_eval_rat(&p, ov1, 0, 1, 0, 1, 0, 1).status != -1 { rc = 324; }
+    let _st24: i32 = sym_const(&mut p, -1).val;
+    let _st25: i32 = sym_mul(&mut p, cmin, _st24).val;
+    let ov2: i32 = sym_simplify(&mut p, _st25).val;
+    if rc == 0 && sym_is_const(&p, ov2) != 0 { rc = 325; }
+    if rc == 0 && sym_eval_rat(&p, ov2, 0, 1, 0, 1, 0, 1).status != -1 { rc = 326; }
+
+    let df: i32 = sym_pool_free(p);
+    return rc;
+}
+
+/// Cross-verify symbolic `diff` (raw + simplified) vs Python Fraction exact values
+/// AND vs `Dual` / `Jet2` forward-mode autodiff at `(xn/xd, yn/yd, zn/zd)`.
+fn verify_expr_x(
+    p: &mut SymPool, expr: i32,
+    xn: i64, xd: i64, yn: i64, yd: i64, zn: i64, zd: i64,
+    fn_w: i64, fd_w: i64, dxn_w: i64, dxd_w: i64, dxxn_w: i64, dxxd_w: i64,
+    code: i32
+) -> i32 {
+    let f_rat: RatRes = sym_eval_rat(p, expr, xn, xd, yn, yd, zn, zd);
+    if f_rat.status != 0 || rat_eq(f_rat.val.num, f_rat.val.den, fn_w, fd_w) != 1 { return code; }
+
+    // 1st derivative: raw vs simplified vs Dual vs Python Fraction
+    let d_raw: I32Res = sym_diff(p, expr, var_x());
+    if d_raw.status != 0 { return code + 1; }
+    let d_simp: I32Res = sym_simplify(p, d_raw.val);
+    if d_simp.status != 0 { return code + 2; }
+    let d_idem: I32Res = sym_simplify(p, d_simp.val);
+    if d_idem.status != 0 || sym_eq(p, d_simp.val, d_idem.val) != 1 { return code + 3; }
+
+    let dr_ev: RatRes = sym_eval_rat(p, d_raw.val, xn, xd, yn, yd, zn, zd);
+    let ds_ev: RatRes = sym_eval_rat(p, d_simp.val, xn, xd, yn, yd, zn, zd);
+    let dual: DualRes = sym_eval_dual(p, expr, xn, xd, yn, yd, zn, zd, 1, 0, 0);
+    if dr_ev.status != 0 || ds_ev.status != 0 || dual.status != 0 { return code + 4; }
+    if rat_eq(dr_ev.val.num, dr_ev.val.den, dxn_w, dxd_w) != 1 { return code + 5; }
+    if rat_eq(ds_ev.val.num, ds_ev.val.den, dxn_w, dxd_w) != 1 { return code + 6; }
+    if rat_eq(dual.val.deriv.num, dual.val.deriv.den, dxn_w, dxd_w) != 1 { return code + 7; }
+
+    // 2nd derivative: symbolic d²/dx² vs Jet2 vs Python Fraction
+    let d2_simp: I32Res = sym_diff_simp(p, d_simp.val, var_x());
+    if d2_simp.status != 0 { return code + 8; }
+    let d2_ev: RatRes = sym_eval_rat(p, d2_simp.val, xn, xd, yn, yd, zn, zd);
+    let jet: Jet2Res = sym_eval_jet2(p, expr, xn, xd, yn, yd, zn, zd, 1, 0, 0);
+    if d2_ev.status != 0 || jet.status != 0 { return code + 9; }
+    if rat_eq(d2_ev.val.num, d2_ev.val.den, dxxn_w, dxxd_w) != 1 { return code + 10; }
+    if rat_eq(jet.val.d2.num, jet.val.d2.den, dxxn_w, dxxd_w) != 1 { return code + 11; }
+    return 0;
+}
+
+fn verify_partial(
+    p: &mut SymPool, expr: i32, vid: i32,
+    xn: i64, xd: i64, yn: i64, yd: i64, zn: i64, zd: i64,
+    dn_w: i64, dd_w: i64, code: i32
+) -> i32 {
+    let mut sx: i64 = 0;
+    let mut sy: i64 = 0;
+    let mut sz: i64 = 0;
+    if vid == 0 { sx = 1; }
+    if vid == 1 { sy = 1; }
+    if vid == 2 { sz = 1; }
+    let d_simp: I32Res = sym_diff_simp(p, expr, vid);
+    if d_simp.status != 0 { return code; }
+    let ev: RatRes = sym_eval_rat(p, d_simp.val, xn, xd, yn, yd, zn, zd);
+    let dual: DualRes = sym_eval_dual(p, expr, xn, xd, yn, yd, zn, zd, sx, sy, sz);
+    if ev.status != 0 || dual.status != 0 { return code + 1; }
+    if rat_eq(ev.val.num, ev.val.den, dn_w, dd_w) != 1 { return code + 2; }
+    if rat_eq(dual.val.deriv.num, dual.val.deriv.den, dn_w, dd_w) != 1 { return code + 3; }
+    return 0;
+}
+
+fn test_diff_cross_verify_20() -> i32 {
+    // Run each batch in its own pool so peak node usage stays tiny.
+    // Batch A: E01..E10
+    let pr1: SymPoolRes = sym_pool_new(8192);
+    if pr1.status != 0 { let df: i32 = buf_free(pr1.val.data); return 1000; }
+    let mut p: SymPool = pr1.val;
+    let x: i32 = sym_x(&mut p).val;
+    let c1: i32 = sym_const(&mut p, 1).val;
+    let c2: i32 = sym_const(&mut p, 2).val;
+    let c3: i32 = sym_const(&mut p, 3).val;
+    let c5: i32 = sym_const(&mut p, 5).val;
+    let c7: i32 = sym_const(&mut p, 7).val;
+    let c11: i32 = sym_const(&mut p, 11).val;
+    let c13: i32 = sym_const(&mut p, 13).val;
+    let c42: i32 = sym_const(&mut p, 42).val;
+    let mut rc: i32 = 0;
+
+    // E01: 42 at x=3/7
+    if rc == 0 { rc = verify_expr_x(&mut p, c42, 3, 7, 0, 1, 0, 1, 42, 1, 0, 1, 0, 1, 1020); }
+
+    // E02: 7*x - 3 at x=2/5
+    let _st26: i32 = sym_mul(&mut p, c7, x).val;
+    let e02: i32 = sym_sub(&mut p, _st26, c3).val;
+    if rc == 0 { rc = verify_expr_x(&mut p, e02, 2, 5, 0, 1, 0, 1, -1, 5, 7, 1, 0, 1, 1040); }
+
+    // E03: 3*x^2 - 5*x + 2 at x=4/3
+    let _st27: i32 = sym_pow(&mut p, x, 2).val;
+    let _st28: i32 = sym_mul(&mut p, c3, _st27).val;
+    let _st29: i32 = sym_mul(&mut p, c5, x).val;
+    let _st30: i32 = sym_sub(&mut p, _st28, _st29).val;
+    let e03: i32 = sym_add(&mut p, _st30, c2).val;
+    if rc == 0 { rc = verify_expr_x(&mut p, e03, 4, 3, 0, 1, 0, 1, 2, 3, 3, 1, 6, 1, 1060); }
+
+    // E04: 3*x^4 - 5*x^3 + 7*x^2 - 11*x + 13 at x=2/3
+    let _st31: i32 = sym_pow(&mut p, x, 4).val;
+    let _st32: i32 = sym_mul(&mut p, c3, _st31).val;
+    let _st33: i32 = sym_pow(&mut p, x, 3).val;
+    let _st34: i32 = sym_mul(&mut p, c5, _st33).val;
+    let e04a: i32 = sym_sub(&mut p, _st32, _st34).val;
+    let _st35: i32 = sym_pow(&mut p, x, 2).val;
+    let _st36: i32 = sym_mul(&mut p, c7, _st35).val;
+    let e04b: i32 = sym_add(&mut p, e04a, _st36).val;
+    let _st37: i32 = sym_mul(&mut p, c11, x).val;
+    let _st38: i32 = sym_sub(&mut p, e04b, _st37).val;
+    let e04: i32 = sym_add(&mut p, _st38, c13).val;
+    if rc == 0 { rc = verify_expr_x(&mut p, e04, 2, 3, 0, 1, 0, 1, 71, 9, -43, 9, 10, 1, 1080); }
+
+    // E05: (2*x + 3)*(x^2 - 1) at x=3/2
+    let _st39: i32 = sym_mul(&mut p, c2, x).val;
+    let _st40: i32 = sym_add(&mut p, _st39, c3).val;
+    let _st41: i32 = sym_pow(&mut p, x, 2).val;
+    let _st42: i32 = sym_sub(&mut p, _st41, c1).val;
+    let e05: i32 = sym_mul(&mut p, _st40, _st42).val;
+    if rc == 0 { rc = verify_expr_x(&mut p, e05, 3, 2, 0, 1, 0, 1, 15, 2, 41, 2, 24, 1, 1100); }
+
+    // E06: x*(x + 1)*(x - 2) at x=-1/3
+    let _st43: i32 = sym_add(&mut p, x, c1).val;
+    let _st44: i32 = sym_mul(&mut p, x, _st43).val;
+    let _st45: i32 = sym_sub(&mut p, x, c2).val;
+    let e06: i32 = sym_mul(&mut p, _st44, _st45).val;
+    if rc == 0 { rc = verify_expr_x(&mut p, e06, -1, 3, 0, 1, 0, 1, 14, 27, -1, 1, -4, 1, 1120); }
+
+    // E07: (2*x^2 + 3*x - 1)/(5*x^2 - x + 7) at x=-3/5
+    let _st46: i32 = sym_pow(&mut p, x, 2).val;
+    let _st47: i32 = sym_mul(&mut p, c2, _st46).val;
+    let _st48: i32 = sym_mul(&mut p, c3, x).val;
+    let _st49: i32 = sym_add(&mut p, _st47, _st48).val;
+    let e07u: i32 = sym_sub(&mut p, _st49, c1).val;
+    let _st50: i32 = sym_pow(&mut p, x, 2).val;
+    let _st51: i32 = sym_mul(&mut p, c5, _st50).val;
+    let _st52: i32 = sym_sub(&mut p, _st51, x).val;
+    let e07v: i32 = sym_add(&mut p, _st52, c7).val;
+    let e07: i32 = sym_div(&mut p, e07u, e07v).val;
+    if rc == 0 { rc = verify_expr_x(&mut p, e07, -3, 5, 0, 1, 0, 1, -52, 235, -223, 2209, 53010, 103823, 1140); }
+
+    // E08: 1 / (x^2 + 1) at x=2/3
+    let _st53: i32 = sym_pow(&mut p, x, 2).val;
+    let _st54: i32 = sym_add(&mut p, _st53, c1).val;
+    let e08: i32 = sym_div(&mut p, c1, _st54).val;
+    if rc == 0 { rc = verify_expr_x(&mut p, e08, 2, 3, 0, 1, 0, 1, 9, 13, -108, 169, 486, 2197, 1160); }
+
+    // E09: ((x + 1)/(x - 1)) / (x + 2) at x=3
+    let _st55: i32 = sym_add(&mut p, x, c1).val;
+    let _st56: i32 = sym_sub(&mut p, x, c1).val;
+    let _st57: i32 = sym_div(&mut p, _st55, _st56).val;
+    let _st58: i32 = sym_add(&mut p, x, c2).val;
+    let e09: i32 = sym_div(&mut p, _st57, _st58).val;
+    if rc == 0 { rc = verify_expr_x(&mut p, e09, 3, 1, 0, 1, 0, 1, 2, 5, -9, 50, 43, 250, 1180); }
+
+    // E10: (2*x^2 - 3*x + 1)^3 at x=2/3
+    let _st59: i32 = sym_pow(&mut p, x, 2).val;
+    let _st60: i32 = sym_mul(&mut p, c2, _st59).val;
+    let _st61: i32 = sym_mul(&mut p, c3, x).val;
+    let _st62: i32 = sym_sub(&mut p, _st60, _st61).val;
+    let _st63: i32 = sym_add(&mut p, _st62, c1).val;
+    let e10: i32 = sym_pow(&mut p, _st63, 3).val;
+    if rc == 0 { rc = verify_expr_x(&mut p, e10, 2, 3, 0, 1, 0, 1, -1, 729, -1, 81, 2, 27, 1200); }
+
+    let df1: i32 = sym_pool_free(p);
+    if rc != 0 { return rc; }
+
+    // Batch B: E11..E20
+    let pr2: SymPoolRes = sym_pool_new(8192);
+    if pr2.status != 0 { let df: i32 = buf_free(pr2.val.data); return 1300; }
+    let mut p2: SymPool = pr2.val;
+    let x2: i32 = sym_x(&mut p2).val;
+    let y2: i32 = sym_y(&mut p2).val;
+    let z2: i32 = sym_z(&mut p2).val;
+    let k1: i32 = sym_const(&mut p2, 1).val;
+    let k2: i32 = sym_const(&mut p2, 2).val;
+    let k3: i32 = sym_const(&mut p2, 3).val;
+    let km2: i32 = sym_const(&mut p2, -2).val;
+
+    // E11: (x^2 + 1)^(-2) at x=1/2
+    let _st64: i32 = sym_pow(&mut p2, x2, 2).val;
+    let _st65: i32 = sym_add(&mut p2, _st64, k1).val;
+    let e11: i32 = sym_pow(&mut p2, _st65, -2).val;
+    if rc == 0 { rc = verify_expr_x(&mut p2, e11, 1, 2, 0, 1, 0, 1, 16, 25, -128, 125, 256, 625, 1320); }
+
+    // E12: (x^2 + 1)^2 * (x - 3)^(-1) at x=2
+    let _st66: i32 = sym_pow(&mut p2, x2, 2).val;
+    let _st67: i32 = sym_add(&mut p2, _st66, k1).val;
+    let _st68: i32 = sym_pow(&mut p2, _st67, 2).val;
+    let _st69: i32 = sym_sub(&mut p2, x2, k3).val;
+    let _st70: i32 = sym_pow(&mut p2, _st69, -1).val;
+    let e12: i32 = sym_mul(&mut p2, _st68, _st70).val;
+    if rc == 0 { rc = verify_expr_x(&mut p2, e12, 2, 1, 0, 1, 0, 1, -25, 1, -65, 1, -182, 1, 1340); }
+
+    // E13: (x^2 + 1/3)^(-2) - 2*(x^2 + 1/3)^3 at x=1/2 (exact autodiff.sting match!)
+    let third: i32 = sym_div(&mut p2, k1, k3).val;
+    let _st71: i32 = sym_pow(&mut p2, x2, 2).val;
+    let base13: i32 = sym_add(&mut p2, _st71, third).val;
+    let _st72: i32 = sym_pow(&mut p2, base13, -2).val;
+    let _st73: i32 = sym_pow(&mut p2, base13, 3).val;
+    let _st74: i32 = sym_mul(&mut p2, k2, _st73).val;
+    let e13: i32 = sym_sub(&mut p2, _st72, _st74).val;
+    if rc == 0 { rc = verify_expr_x(&mut p2, e13, 1, 2, 0, 1, 0, 1, 107609, 42336, -99751, 8232, 593051, 28812, 1360); }
+
+    // E14: x^2*y + 3*x*y^2 - 2*y^3 at (2, -1) + Clairaut symmetry d^2/dxdy == d^2/dydx == -2
+    let _st75: i32 = sym_pow(&mut p2, x2, 2).val;
+    let _st76: i32 = sym_mul(&mut p2, _st75, y2).val;
+    let _st77: i32 = sym_mul(&mut p2, k3, x2).val;
+    let _st78: i32 = sym_pow(&mut p2, y2, 2).val;
+    let _st79: i32 = sym_mul(&mut p2, _st77, _st78).val;
+    let _st80: i32 = sym_add(&mut p2, _st76, _st79 ).val;
+    let _st81: i32 = sym_pow(&mut p2, y2, 3).val;
+    let _st82: i32 = sym_mul(&mut p2, k2, _st81).val;
+    let e14: i32 = sym_sub(&mut p2, _st80, _st82 ).val;
+    if rc == 0 { rc = verify_expr_x(&mut p2, e14, 2, 1, -1, 1, 0, 1, 4, 1, -1, 1, -2, 1, 1380); }
+    if rc == 0 { rc = verify_partial(&mut p2, e14, var_y(), 2, 1, -1, 1, 0, 1, -14, 1, 1400); }
+    if rc == 0 {
+        let d14y: i32 = sym_diff_simp(&mut p2, e14, var_y()).val;
+        let d14yy: i32 = sym_diff_simp(&mut p2, d14y, var_y()).val;
+        let d14x_tmp: i32 = sym_diff_simp(&mut p2, e14, var_x()).val;
+        let d14xy: i32 = sym_diff_simp(&mut p2, d14x_tmp, var_y()).val;
+        let d14yx: i32 = sym_diff_simp(&mut p2, d14y, var_x()).val;
+        let ryy: RatRes = sym_eval_rat(&p2, d14yy, 2, 1, -1, 1, 0, 1);
+        let rxy: RatRes = sym_eval_rat(&p2, d14xy, 2, 1, -1, 1, 0, 1);
+        let ryx: RatRes = sym_eval_rat(&p2, d14yx, 2, 1, -1, 1, 0, 1);
+        if rat_eq(ryy.val.num, ryy.val.den, 24, 1) != 1 { rc = 1410; }
+        if rc == 0 && rat_eq(rxy.val.num, rxy.val.den, -2, 1) != 1 { rc = 1411; }
+        if rc == 0 && rat_eq(ryx.val.num, ryx.val.den, -2, 1) != 1 { rc = 1412; }
+    }
+
+    // E15: (x^2*y + y^3*z)/(x + z^2) - (x - 2*y)^3 * z^(-1) at (1/2, -1/3, 2) (exact autodiff.sting match!)
+    let _st83: i32 = sym_pow(&mut p2, x2, 2).val;
+    let _st84: i32 = sym_mul(&mut p2, _st83, y2).val;
+    let _st85: i32 = sym_pow(&mut p2, y2, 3).val;
+    let _st86: i32 = sym_mul(&mut p2, _st85, z2).val;
+    let n15: i32 = sym_add(&mut p2, _st84, _st86 ).val;
+    let _st87: i32 = sym_pow(&mut p2, z2, 2).val;
+    let d15: i32 = sym_add(&mut p2, x2, _st87).val;
+    let t15_1: i32 = sym_div(&mut p2, n15, d15).val;
+    let _st88: i32 = sym_mul(&mut p2, k2, y2).val;
+    let _st89: i32 = sym_sub(&mut p2, x2, _st88).val;
+    let _st90: i32 = sym_pow(&mut p2, _st89, 3).val;
+    let _st91: i32 = sym_pow(&mut p2, z2, -1).val;
+    let t15_2: i32 = sym_mul(&mut p2, _st90, _st91 ).val;
+    let e15: i32 = sym_sub(&mut p2, t15_1, t15_2).val;
+    if rc == 0 {
+        let ev15: RatRes = sym_eval_rat(&p2, e15, 1, 2, -1, 3, 2, 1);
+        if ev15.status != 0 || rat_eq(ev15.val.num, ev15.val.den, -3223, 3888) != 1 { rc = 1420; }
+    }
+    if rc == 0 { rc = verify_partial(&mut p2, e15, var_x(), 1, 2, -1, 3, 2, 1, -36881, 17496, 1430); }
+    if rc == 0 { rc = verify_partial(&mut p2, e15, var_y(), 1, 2, -1, 3, 2, 1, 463, 108, 1440); }
+    if rc == 0 { rc = verify_partial(&mut p2, e15, var_z(), 1, 2, -1, 3, 2, 1, 29383, 69984, 1450); }
+
+    // E16: x^2*y + y^2*z + z^2*x + x*y*z at (2, -3, 5) — gradient & full 3x3 Hessian matching autodiff.sting!
+    let _st92: i32 = sym_pow(&mut p2, x2, 2).val;
+    let _st93: i32 = sym_mul(&mut p2, _st92, y2).val;
+    let _st94: i32 = sym_pow(&mut p2, y2, 2).val;
+    let _st95: i32 = sym_mul(&mut p2, _st94, z2).val;
+    let _st96: i32 = sym_add(&mut p2, _st93, _st95 ).val;
+    let _st97: i32 = sym_pow(&mut p2, z2, 2).val;
+    let _st98: i32 = sym_mul(&mut p2, _st97, x2).val;
+    let _st99: i32 = sym_mul(&mut p2, x2, y2).val;
+    let _st100: i32 = sym_mul(&mut p2, _st99, z2).val;
+    let _st101: i32 = sym_add(&mut p2, _st98, _st100 ).val;
+    let e16: i32 = sym_add(&mut p2, _st96, _st101 ).val;
+    if rc == 0 { rc = verify_expr_x(&mut p2, e16, 2, 1, -3, 1, 5, 1, 53, 1, -2, 1, -6, 1, 1460); }
+    if rc == 0 { rc = verify_partial(&mut p2, e16, var_y(), 2, 1, -3, 1, 5, 1, -16, 1, 1480); }
+    if rc == 0 { rc = verify_partial(&mut p2, e16, var_z(), 2, 1, -3, 1, 5, 1, 23, 1, 1490); }
+    if rc == 0 {
+        let g16x: i32 = sym_diff_simp(&mut p2, e16, var_x()).val;
+        let g16y: i32 = sym_diff_simp(&mut p2, e16, var_y()).val;
+        let g16z: i32 = sym_diff_simp(&mut p2, e16, var_z()).val;
+        let _ev_tmp1: i32 = sym_diff_simp(&mut p2, g16x, var_y()).val;
+        let hxy: RatRes = sym_eval_rat(&p2, _ev_tmp1, 2, 1, -3, 1, 5, 1);
+        let _ev_tmp2: i32 = sym_diff_simp(&mut p2, g16x, var_z()).val;
+        let hxz: RatRes = sym_eval_rat(&p2, _ev_tmp2, 2, 1, -3, 1, 5, 1);
+        let _ev_tmp3: i32 = sym_diff_simp(&mut p2, g16y, var_y()).val;
+        let hyy: RatRes = sym_eval_rat(&p2, _ev_tmp3, 2, 1, -3, 1, 5, 1);
+        let _ev_tmp4: i32 = sym_diff_simp(&mut p2, g16y, var_z()).val;
+        let hyz: RatRes = sym_eval_rat(&p2, _ev_tmp4, 2, 1, -3, 1, 5, 1);
+        let _ev_tmp5: i32 = sym_diff_simp(&mut p2, g16z, var_z()).val;
+        let hzz: RatRes = sym_eval_rat(&p2, _ev_tmp5, 2, 1, -3, 1, 5, 1);
+        if rat_eq(hxy.val.num, hxy.val.den, 9, 1) != 1 ||
+           rat_eq(hxz.val.num, hxz.val.den, 7, 1) != 1 ||
+           rat_eq(hyy.val.num, hyy.val.den, 10, 1) != 1 ||
+           rat_eq(hyz.val.num, hyz.val.den, -4, 1) != 1 ||
+           rat_eq(hzz.val.num, hzz.val.den, 4, 1) != 1 { rc = 1500; }
+    }
+
+    let df2: i32 = sym_pool_free(p2);
+    if rc != 0 { return rc; }
+
+    // Batch C: E17..E20
+    let pr3: SymPoolRes = sym_pool_new(4096);
+    if pr3.status != 0 { let df: i32 = buf_free(pr3.val.data); return 1600; }
+    let mut p3: SymPool = pr3.val;
+    let x3: i32 = sym_x(&mut p3).val;
+    let y3: i32 = sym_y(&mut p3).val;
+    let j1: i32 = sym_const(&mut p3, 1).val;
+    let j2: i32 = sym_const(&mut p3, 2).val;
+    let j3: i32 = sym_const(&mut p3, 3).val;
+    let jm2: i32 = sym_const(&mut p3, -2).val;
+
+    // E17: -(-x^3) + (-2*x)^2 at x=-3/2
+    let _st102: i32 = sym_pow(&mut p3, x3, 3).val;
+    let _st103: i32 = sym_neg(&mut p3, _st102).val;
+    let _st104: i32 = sym_neg(&mut p3, _st103).val;
+    let _st105: i32 = sym_mul(&mut p3, jm2, x3).val;
+    let _st106: i32 = sym_pow(&mut p3, _st105, 2).val;
+    let e17: i32 = sym_add(&mut p3, _st104, _st106 ).val;
+    if rc == 0 { rc = verify_expr_x(&mut p3, e17, -3, 2, 0, 1, 0, 1, 45, 8, -21, 4, -1, 1, 1620); }
+
+    // E18: (x^3 + y)^0 + (x + 2*y)^1 at (3, 4)
+    let _st107: i32 = sym_pow(&mut p3, x3, 3).val;
+    let _st108: i32 = sym_add(&mut p3, _st107, y3).val;
+    let _st109: i32 = sym_pow(&mut p3, _st108, 0).val;
+    let _st110: i32 = sym_mul(&mut p3, j2, y3).val;
+    let _st111: i32 = sym_add(&mut p3, x3, _st110).val;
+    let _st112: i32 = sym_pow(&mut p3, _st111, 1).val;
+    let e18: i32 = sym_add(&mut p3, _st109, _st112 ).val;
+    if rc == 0 { rc = verify_expr_x(&mut p3, e18, 3, 1, 4, 1, 0, 1, 12, 1, 1, 1, 0, 1, 1640); }
+    if rc == 0 { rc = verify_partial(&mut p3, e18, var_y(), 3, 1, 4, 1, 0, 1, 2, 1, 1660); }
+
+    // E19: (3*x + 2*y) / (x - y + 1) at (2, 1)
+    let _st113: i32 = sym_mul(&mut p3, j3, x3).val;
+    let _st114: i32 = sym_mul(&mut p3, j2, y3).val;
+    let _st115: i32 = sym_add(&mut p3, _st113, _st114).val;
+    let _st116: i32 = sym_sub(&mut p3, x3, y3).val;
+    let _st117: i32 = sym_add(&mut p3, _st116, j1).val;
+    let e19: i32 = sym_div(&mut p3, _st115, _st117 ).val;
+    if rc == 0 { rc = verify_expr_x(&mut p3, e19, 2, 1, 1, 1, 0, 1, 4, 1, -1, 2, 1, 2, 1680); }
+    if rc == 0 { rc = verify_partial(&mut p3, e19, var_y(), 2, 1, 1, 1, 0, 1, 3, 1, 1700); }
+
+    // E20: ((x + 1)^2 + 1)^(-1) at x=1
+    let _st118: i32 = sym_add(&mut p3, x3, j1).val;
+    let _st119: i32 = sym_pow(&mut p3, _st118, 2).val;
+    let _st120: i32 = sym_add(&mut p3, _st119, j1).val;
+    let e20: i32 = sym_pow(&mut p3, _st120, -1 ).val;
+    if rc == 0 { rc = verify_expr_x(&mut p3, e20, 1, 1, 0, 1, 0, 1, 1, 5, -4, 25, 22, 125, 1720); }
+
+    let df3: i32 = sym_pool_free(p3);
+    return rc;
+}
+
+fn test_errors_and_leak() -> i32 {
+    let bad: SymPoolRes = sym_pool_new(0);
+    let df_bad: i32 = buf_free(bad.val.data);
+    if bad.status != -1 { return 2001; }
+
+    let pr: SymPoolRes = sym_pool_new(3);
+    if pr.status != 0 { let df: i32 = buf_free(pr.val.data); return 2002; }
+    let mut p: SymPool = pr.val;
+    let a: I32Res = sym_x(&mut p);
+    let b: I32Res = sym_const(&mut p, 2);
+    let c: I32Res = sym_add(&mut p, a.val, b.val);
+    let mut rc: i32 = 0;
+    if sym_var(&mut p, 3).status != -1 { rc = 2003; }
+    if rc == 0 && sym_neg(&mut p, 99).status != -1 { rc = 2004; }
+    if rc == 0 && sym_const(&mut p, 7).status != -3 { rc = 2005; }
+    if rc == 0 && sym_eval_rat(&p, c.val, 1, 0, 0, 1, 0, 1).status != -2 { rc = 2006; }
+    let df: i32 = sym_pool_free(p);
+    if rc != 0 { return rc; }
+
+    // Formatting sanity check: 0/x renders as "(0/x)"
+    let fpr: SymPoolRes = sym_pool_new(16);
+    if fpr.status != 0 { let df0: i32 = buf_free(fpr.val.data); return 2010; }
+    let mut fp: SymPool = fpr.val;
+    let fx: i32 = sym_x(&mut fp).val;
+    let f0: i32 = sym_const(&mut fp, 0).val;
+    let _fpt1: i32 = sym_div(&mut fp, f0, fx).val;
+    let fzdx: i32 = sym_simplify(&mut fp, _fpt1).val;
+    let out: Buf = buf_new(64);
+    let frc: i32 = sym_to_buf(&fp, fzdx, out);
+    let ok_fmt: bool =
+        frc == 0 && buf_len(out) == 5 &&
+        buf_get(out, 0) == 40 && buf_get(out, 1) == 48 &&
+        buf_get(out, 2) == 47 && buf_get(out, 3) == 120 && buf_get(out, 4) == 41;
+    let df_out: i32 = buf_free(out);
+    let df_fp: i32 = sym_pool_free(fp);
+    if !ok_fmt { return 2011; }
+
+    // 100-cycle Buf leak check (exceeds STING_BUF_MAX = 64)
+    let mut i: i32 = 0;
+    while i < 100 {
+        let lr: SymPoolRes = sym_pool_new(64);
+        if lr.status != 0 { let df0: i32 = buf_free(lr.val.data); return 2100 + i; }
+        let mut lp: SymPool = lr.val;
+        let lx: i32 = sym_x(&mut lp).val;
+        let l3: i32 = sym_const(&mut lp, 3).val;
+        let _lt1: i32 = sym_pow(&mut lp, lx, 3).val;
+        let _lt2: i32 = sym_mul(&mut lp, l3, lx).val;
+        let lpoly: i32 = sym_add(&mut lp, _lt1, _lt2).val;
+        let ld: i32 = sym_diff_simp(&mut lp, lpoly, var_x()).val;
+        let v: i64 = (i as i64) - 50;
+        let ev: RatRes = sym_eval_rat(&lp, ld, v, 1, 0, 1, 0, 1);
+        let want: i64 = 3 * v * v + 3;
+        let df_l: i32 = buf_free(lp.data);
+        if ev.status != 0 || rat_eq(ev.val.num, ev.val.den, want, 1) != 1 {
+            return 2200 + i;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn main() -> i32 {
+    let mut rc: i32 = test_checked_i64_and_codec();
+    if rc != 0 { return rc; }
+    rc = test_simplifier_identities();
+    if rc != 0 { return rc; }
+    rc = test_soundness();
+    if rc != 0 { return rc; }
+    rc = test_diff_cross_verify_20();
+    if rc != 0 { return rc; }
+    rc = test_errors_and_leak();
+    if rc != 0 { return rc; }
+    let d: i32 = println("sym: PASS (ck64, identities, linear_flatten, soundness, diff_20_exprs, partials_hessian, errors, leak_100)");
+    return 0;
+}

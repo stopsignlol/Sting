@@ -13,7 +13,8 @@
 //!   `/`, comparisons, struct literals, field reads, enum variant construction,
 //!   `match` that binds payloads and yields `i32`, calls to those functions
 //!   (`name` or `mod::name`), `file_byte` / `file_write`, `http_get` /
-//!   `http_get_byte`, and `http_post` / `http_post_byte`
+//!   `http_get_byte`, `http_post` / `http_post_byte`, and `http_get_header` /
+//!   `http_post_header`
 //!
 //! `if` / `while` conditions are `i32`: `0` is false, nonzero is true.
 //! Runtime `+` `-` `*` and unary `-` overflow print `error: arithmetic overflow`
@@ -36,8 +37,9 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::ast::{
     BinOp, EnumDef, Expr, ExprKind, Function, Item, MatchArm, Pat, PatForm, Program, Stmt,
-    TypeKind, Ty, VariantPayload,
+    TypeKind, TypeRef, Ty, VariantPayload,
 };
+use crate::span::Span;
 
 struct CollectedFn<'a> {
     func: &'a Function,
@@ -56,7 +58,6 @@ fn symbol_name(qual: &[String]) -> String {
     }
 }
 use crate::diag::CompileError;
-use crate::span::Span;
 use std::path::Path;
 
 const OVERFLOW_MSG: &[u8] = b"error: arithmetic overflow\n\0";
@@ -99,6 +100,17 @@ pub fn compile_to_exe(
     src: &str,
     out_exe: &Path,
 ) -> Result<(), CompileError> {
+    if is_buf_expression(program) {
+        return Err(unsupported(
+            file,
+            src,
+            Span::point(0),
+            "bounded byte buffers (`Buf` and `buf_*` builtins)",
+        ));
+    }
+    if let Some((span, what)) = v2_unsupported_feature(program) {
+        return Err(unsupported(file, src, span, what));
+    }
     let (fns, enums, uses_http) = collect_fns(program, file, src)?;
     let obj = emit_object(&fns, &enums, uses_http).map_err(|e| CompileError::message(e))?;
     if uses_http {
@@ -158,6 +170,688 @@ fn collect_fns<'a>(
     Ok((fns, enums, uses_http))
 }
 
+/// M58: true when any type, expression, or builtin call in the program
+/// mentions `u32`. Cranelift rejects `u32` explicitly with a diagnostic that
+/// names `u32` even when the surrounding construct (e.g. `Option<u32>`) has
+/// its own generic unsupported-feature diagnostic.
+fn program_mentions_u32(program: &Program) -> bool {
+    items_mention_u32(&program.items)
+}
+
+fn items_mention_u32(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Fn(f) => fn_mentions_u32(f),
+        Item::Struct(s) => s.fields.iter().any(|f| type_kind_has_u32(&f.ty.kind)),
+        Item::Enum(e) => e.variants.iter().any(|v| match &v.payload {
+            VariantPayload::Unit => false,
+            VariantPayload::Tuple(types) => types.iter().any(|t| type_kind_has_u32(&t.kind)),
+            VariantPayload::Struct(fields) => {
+                fields.iter().any(|f| type_kind_has_u32(&f.ty.kind))
+            }
+        }),
+        Item::Mod(m) => items_mention_u32(&m.items),
+        Item::Trait(t) => t.methods.iter().any(|m| {
+            type_kind_has_u32(&m.ret.kind) || m.params.iter().any(|p| type_kind_has_u32(&p.ty.kind))
+        }),
+        Item::Impl(imp) => {
+            type_kind_has_u32(&imp.for_ty.kind) || imp.methods.iter().any(fn_mentions_u32)
+        }
+        Item::Const(_) | Item::Use(_) => false,
+    })
+}
+
+fn fn_mentions_u32(f: &Function) -> bool {
+    type_kind_has_u32(&f.ret.kind)
+        || f.params.iter().any(|p| type_kind_has_u32(&p.ty.kind))
+        || f.requires.as_ref().is_some_and(expr_mentions_u32)
+        || f.ensures.as_ref().is_some_and(expr_mentions_u32)
+        || stmts_mention_u32(&f.body)
+}
+
+fn type_kind_has_u32(kind: &TypeKind) -> bool {
+    match kind {
+        TypeKind::U32 => true,
+        TypeKind::App { args, .. } => args.iter().any(type_kind_has_u32),
+        TypeKind::Array { elem, .. }
+        | TypeKind::Slice { elem }
+        | TypeKind::Ref { inner: elem, .. } => type_kind_has_u32(elem),
+        TypeKind::Fn { params, ret } => {
+            params.iter().any(type_kind_has_u32) || type_kind_has_u32(ret)
+        }
+        TypeKind::Tuple(elems) => elems.iter().any(type_kind_has_u32),
+        TypeKind::I32
+        | TypeKind::I64
+        | TypeKind::U64
+        | TypeKind::Bool
+        | TypeKind::Str
+        | TypeKind::Buf
+        | TypeKind::Unit
+        | TypeKind::F64
+        | TypeKind::Infer
+        | TypeKind::Named(_)
+        | TypeKind::SelfType => false,
+    }
+}
+
+fn ty_has_u32(ty: &Ty) -> bool {
+    match ty {
+        Ty::U32 => true,
+        Ty::Array { elem, .. } | Ty::Slice { elem } | Ty::Option(elem) | Ty::Vec(elem) | Ty::Ref { inner: elem, .. } => {
+            ty_has_u32(elem)
+        }
+        Ty::Fn { params, ret } => params.iter().any(ty_has_u32) || ty_has_u32(ret),
+        Ty::Tuple(elems) => elems.iter().any(ty_has_u32),
+        Ty::OwnedStr | Ty::Arena | Ty::HttpPath | Ty::HttpHeader | Ty::Vec4i32 | Ty::Vec4f64 => false,
+        Ty::Result { ok, err } => ty_has_u32(ok) || ty_has_u32(err),
+        Ty::Map(k, v) => ty_has_u32(k) || ty_has_u32(v),
+        Ty::Secret(t) => ty_has_u32(t),
+        Ty::Channel(t) => ty_has_u32(t),
+        Ty::Inst { args, .. } => args.iter().any(ty_has_u32),
+        Ty::Struct(_)
+        | Ty::Enum { .. }
+        | Ty::I32
+        | Ty::I64
+        | Ty::U64
+        | Ty::Bool
+        | Ty::Str
+        | Ty::Buf
+        | Ty::Unit
+        | Ty::F64 => false,
+    }
+}
+
+fn stmts_mention_u32(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::LetTuple { value, .. } => expr_mentions_u32(value),
+        Stmt::Let { ty, value, .. } => {
+            type_kind_has_u32(&ty.kind)
+                || ty.resolved.as_ref().is_some_and(ty_has_u32)
+                || expr_mentions_u32(value)
+        }
+        Stmt::Assign { target, value, .. } => {
+            expr_mentions_u32(target) || expr_mentions_u32(value)
+        }
+        Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => expr_mentions_u32(value),
+        Stmt::If { cond, then_body, else_body, .. } => {
+            expr_mentions_u32(cond)
+                || stmts_mention_u32(then_body)
+                || else_body.as_deref().is_some_and(stmts_mention_u32)
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_mentions_u32(cond) || stmts_mention_u32(body)
+        }
+        Stmt::For { start, end, body, .. } => {
+            expr_mentions_u32(start)
+                || expr_mentions_u32(end)
+                || stmts_mention_u32(body)
+        }
+        Stmt::ForEach { iter, body, .. } => {
+            expr_mentions_u32(iter) || stmts_mention_u32(body)
+        }
+        Stmt::Defer { body, .. } => stmts_mention_u32(body),
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+        Stmt::Match { scrutinee, arms, .. } => {
+            expr_mentions_u32(scrutinee) || arms.iter().any(|a| expr_mentions_u32(&a.body))
+        }
+    })
+}
+
+fn expr_mentions_u32(e: &Expr) -> bool {
+    if e.ty.as_ref().is_some_and(ty_has_u32) {
+        return true;
+    }
+    match &e.kind {
+        ExprKind::Call { path, qual, args, .. } => {
+            let name = qual.as_ref().map(|q| q.join("::")).unwrap_or_else(|| path.join());
+            name == "print_u32" || args.iter().any(expr_mentions_u32)
+        }
+        ExprKind::UnaryNeg(inner)
+        | ExprKind::LogicalNot(inner)
+        | ExprKind::Comptime { inner }
+        | ExprKind::Borrow { inner, .. }
+        | ExprKind::Deref { inner }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::Return(inner)
+        | ExprKind::Field { base: inner, .. } => expr_mentions_u32(inner),
+        ExprKind::Binary { left, right, .. } => {
+            expr_mentions_u32(left) || expr_mentions_u32(right)
+        }
+        ExprKind::MethodCall { base, args, .. } => {
+            expr_mentions_u32(base) || args.iter().any(expr_mentions_u32)
+        }
+        ExprKind::Index { base, index } => {
+            expr_mentions_u32(base) || expr_mentions_u32(index)
+        }
+        ExprKind::StructLit { fields, .. } => {
+            fields.iter().any(|f| expr_mentions_u32(&f.value))
+        }
+        ExprKind::ArrayRepeat { elem, .. } => expr_mentions_u32(elem),
+        ExprKind::ArrayLit { elems } | ExprKind::Tuple(elems) => elems.iter().any(expr_mentions_u32),
+        ExprKind::TupleIndex { base, .. } => expr_mentions_u32(base),
+        ExprKind::Variant { args, fields, .. } => {
+            args.iter().any(expr_mentions_u32)
+                || fields.iter().any(|f| expr_mentions_u32(&f.value))
+        }
+        ExprKind::If { cond, then_expr, else_expr } => {
+            expr_mentions_u32(cond) || expr_mentions_u32(then_expr) || expr_mentions_u32(else_expr)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_mentions_u32(scrutinee) || arms.iter().any(|a| expr_mentions_u32(&a.body))
+        }
+        ExprKind::Block { stmts, tail } | ExprKind::Unsafe { stmts, tail } => {
+            stmts_mention_u32(stmts) || tail.as_ref().is_some_and(|t| expr_mentions_u32(t))
+        }
+        ExprKind::Closure { body, .. } => expr_mentions_u32(body),
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Unit | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Spawn { .. } => false,
+    }
+}
+
+fn v2_unsupported_feature(program: &Program) -> Option<(Span, &'static str)> {
+    if program_mentions_u32(program) {
+        return Some((Span::point(0), "`u32`"));
+    }
+    items_v2_unsupported(&program.items).or_else(|| {
+        // M57: a `print_u64` call is rejected with its own diagnostic even when
+        // its literal argument was not yet typed (e.g. `print_u64(18446744073709551615)`),
+        // so the message always mentions `u64` and Cranelift.
+        if program.items.iter().any(item_calls_print_u64) {
+            return Some((Span::point(0), "`u64` (`print_u64`)"));
+        }
+        if program.items.iter().any(item_has_untyped_u64_literal) {
+            return Some((Span::point(0), "`u64` literals above `i64::MAX`"));
+        }
+        None
+    })
+}
+
+fn item_calls_print_u64(item: &Item) -> bool {
+    match item {
+        Item::Fn(f) => stmts_call_print_u64(&f.body),
+        Item::Mod(m) => m.items.iter().any(item_calls_print_u64),
+        Item::Impl(imp) => imp.methods.iter().any(|m| stmts_call_print_u64(&m.body)),
+        Item::Struct(_) | Item::Enum(_) | Item::Trait(_) | Item::Const(_) | Item::Use(_) => false,
+    }
+}
+
+fn stmts_call_print_u64(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::LetTuple { value, .. } => expr_calls_print_u64(value),
+        Stmt::Let { value, .. } => expr_calls_print_u64(value),
+        Stmt::Assign { target, value, .. } => {
+            expr_calls_print_u64(target) || expr_calls_print_u64(value)
+        }
+        Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => expr_calls_print_u64(value),
+        Stmt::If { cond, then_body, else_body, .. } => {
+            expr_calls_print_u64(cond)
+                || stmts_call_print_u64(then_body)
+                || else_body.as_deref().is_some_and(stmts_call_print_u64)
+        }
+        Stmt::While { cond, body, .. } => expr_calls_print_u64(cond) || stmts_call_print_u64(body),
+        Stmt::For { start, end, body, .. } => {
+            expr_calls_print_u64(start) || expr_calls_print_u64(end) || stmts_call_print_u64(body)
+        }
+        Stmt::ForEach { iter, body, .. } => {
+            expr_calls_print_u64(iter) || stmts_call_print_u64(body)
+        }
+        Stmt::Defer { body, .. } => stmts_call_print_u64(body),
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+        Stmt::Match { scrutinee, arms, .. } => {
+            expr_calls_print_u64(scrutinee) || arms.iter().any(|a| expr_calls_print_u64(&a.body))
+        }
+    })
+}
+
+fn expr_calls_print_u64(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { path, qual, args, .. } => {
+            let name = qual.as_ref().map(|q| q.join("::")).unwrap_or_else(|| path.join());
+            name == "print_u64" || args.iter().any(expr_calls_print_u64)
+        }
+        ExprKind::UnaryNeg(inner)
+        | ExprKind::LogicalNot(inner)
+        | ExprKind::Comptime { inner }
+        | ExprKind::Borrow { inner, .. }
+        | ExprKind::Deref { inner }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::Return(inner)
+        | ExprKind::Field { base: inner, .. } => expr_calls_print_u64(inner),
+        ExprKind::Binary { left, right, .. } => expr_calls_print_u64(left) || expr_calls_print_u64(right),
+        ExprKind::MethodCall { base, args, .. } => {
+            expr_calls_print_u64(base) || args.iter().any(expr_calls_print_u64)
+        }
+        ExprKind::Index { base, index } => expr_calls_print_u64(base) || expr_calls_print_u64(index),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|f| expr_calls_print_u64(&f.value)),
+        ExprKind::ArrayRepeat { elem, .. } => expr_calls_print_u64(elem),
+        ExprKind::ArrayLit { elems } | ExprKind::Tuple(elems) => elems.iter().any(expr_calls_print_u64),
+        ExprKind::TupleIndex { base, .. } => expr_calls_print_u64(base),
+        ExprKind::Variant { args, fields, .. } => {
+            args.iter().any(expr_calls_print_u64) || fields.iter().any(|f| expr_calls_print_u64(&f.value))
+        }
+        ExprKind::If { cond, then_expr, else_expr } => {
+            expr_calls_print_u64(cond) || expr_calls_print_u64(then_expr) || expr_calls_print_u64(else_expr)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_calls_print_u64(scrutinee) || arms.iter().any(|a| expr_calls_print_u64(&a.body))
+        }
+        ExprKind::Block { stmts, tail } | ExprKind::Unsafe { stmts, tail } => {
+            stmts_call_print_u64(stmts) || tail.as_ref().is_some_and(|t| expr_calls_print_u64(t))
+        }
+        ExprKind::Closure { body, .. } => expr_calls_print_u64(body),
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Unit | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Spawn { .. } => false,
+    }
+}
+
+/// True when a function body contains an integer literal above `i64::MAX`
+/// (only valid as `u64`). Call arguments are not typed by the checker, so the
+/// `expr.ty` / `TypeKind::U64` scan can miss e.g. `f(18446744073709551615)`.
+fn item_has_untyped_u64_literal(item: &Item) -> bool {
+    match item {
+        Item::Fn(f) => f.requires.as_ref().is_some_and(expr_has_u64_literal)
+            || f.ensures.as_ref().is_some_and(expr_has_u64_literal)
+            || stmts_have_u64_literal(&f.body),
+        Item::Mod(m) => m.items.iter().any(item_has_untyped_u64_literal),
+        Item::Impl(imp) => imp.methods.iter().any(|m| stmts_have_u64_literal(&m.body)),
+        Item::Struct(_) | Item::Enum(_) | Item::Trait(_) | Item::Const(_) | Item::Use(_) => false,
+    }
+}
+
+fn stmts_have_u64_literal(ss: &[Stmt]) -> bool {
+    ss.iter().any(|s| match s {
+        Stmt::LetTuple { value, .. } => expr_has_u64_literal(value),
+        Stmt::Let { value, .. } => expr_has_u64_literal(value),
+        Stmt::Assign { target, value, .. } => {
+            expr_has_u64_literal(target) || expr_has_u64_literal(value)
+        }
+        Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => expr_has_u64_literal(value),
+        Stmt::If { cond, then_body, else_body, .. } => {
+            expr_has_u64_literal(cond)
+                || stmts_have_u64_literal(then_body)
+                || else_body.as_deref().is_some_and(stmts_have_u64_literal)
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_has_u64_literal(cond) || stmts_have_u64_literal(body)
+        }
+        Stmt::For { start, end, body, .. } => {
+            expr_has_u64_literal(start)
+                || expr_has_u64_literal(end)
+                || stmts_have_u64_literal(body)
+        }
+        Stmt::ForEach { iter, body, .. } => {
+            expr_has_u64_literal(iter) || stmts_have_u64_literal(body)
+        }
+        Stmt::Defer { body, .. } => stmts_have_u64_literal(body),
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+        Stmt::Match { scrutinee, arms, .. } => {
+            expr_has_u64_literal(scrutinee) || arms.iter().any(|a| expr_has_u64_literal(&a.body))
+        }
+    })
+}
+
+fn expr_has_u64_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(n) => !crate::check::fits_i64(*n),
+        ExprKind::UnaryNeg(inner)
+        | ExprKind::LogicalNot(inner)
+        | ExprKind::Comptime { inner }
+        | ExprKind::Borrow { inner, .. }
+        | ExprKind::Deref { inner }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::Return(inner)
+        | ExprKind::Field { base: inner, .. } => expr_has_u64_literal(inner),
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_u64_literal(left) || expr_has_u64_literal(right)
+        }
+        ExprKind::Call { args, .. } => args.iter().any(expr_has_u64_literal),
+        ExprKind::MethodCall { base, args, .. } => {
+            expr_has_u64_literal(base) || args.iter().any(expr_has_u64_literal)
+        }
+        ExprKind::Index { base, index } => {
+            expr_has_u64_literal(base) || expr_has_u64_literal(index)
+        }
+        ExprKind::StructLit { fields, .. } => {
+            fields.iter().any(|f| expr_has_u64_literal(&f.value))
+        }
+        ExprKind::ArrayRepeat { elem, .. } => expr_has_u64_literal(elem),
+        ExprKind::ArrayLit { elems } | ExprKind::Tuple(elems) => elems.iter().any(expr_has_u64_literal),
+        ExprKind::TupleIndex { base, .. } => expr_has_u64_literal(base),
+        ExprKind::Variant { args, fields, .. } => {
+            args.iter().any(expr_has_u64_literal)
+                || fields.iter().any(|f| expr_has_u64_literal(&f.value))
+        }
+        ExprKind::Closure { body, .. } => expr_has_u64_literal(body),
+        ExprKind::If { cond, then_expr, else_expr } => {
+            expr_has_u64_literal(cond) || expr_has_u64_literal(then_expr) || expr_has_u64_literal(else_expr)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_has_u64_literal(scrutinee) || arms.iter().any(|a| expr_has_u64_literal(&a.body))
+        }
+        ExprKind::Block { stmts, tail } | ExprKind::Unsafe { stmts, tail } => {
+            stmts_have_u64_literal(stmts) || tail.as_ref().is_some_and(|t| expr_has_u64_literal(t))
+        }
+        ExprKind::Bool(_) | ExprKind::Float(_) | ExprKind::Unit | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Spawn { .. } => false,
+    }
+}
+
+fn items_v2_unsupported(items: &[Item]) -> Option<(Span, &'static str)> {
+    for item in items {
+        let hit = match item {
+            Item::Fn(f) => fn_v2_unsupported(f),
+            Item::Struct(s) => s.fields.iter().find_map(|f| ty_v2_unsupported(&f.ty)),
+            Item::Enum(e) => e.variants.iter().find_map(|v| match &v.payload {
+                VariantPayload::Unit => None,
+                VariantPayload::Tuple(types) => types.iter().find_map(ty_v2_unsupported),
+                VariantPayload::Struct(fields) => fields.iter().find_map(|f| ty_v2_unsupported(&f.ty)),
+            }),
+            Item::Mod(m) => items_v2_unsupported(&m.items),
+            Item::Trait(t) => t.methods.iter().find_map(|m| {
+                ty_v2_unsupported(&m.ret).or_else(|| m.params.iter().find_map(|p| ty_v2_unsupported(&p.ty)))
+            }),
+            Item::Impl(imp) => ty_v2_unsupported(&imp.for_ty).or_else(|| imp.methods.iter().find_map(fn_v2_unsupported)),
+            Item::Const(_) | Item::Use(_) => None,
+        };
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    None
+}
+
+fn fn_v2_unsupported(f: &Function) -> Option<(Span, &'static str)> {
+    ty_v2_unsupported(&f.ret)
+        .or_else(|| f.params.iter().find_map(|p| ty_v2_unsupported(&p.ty)))
+        .or_else(|| stmts_v2_unsupported(&f.body))
+}
+
+fn ty_v2_unsupported(ty: &TypeRef) -> Option<(Span, &'static str)> {
+    type_kind_v2_unsupported(&ty.kind, ty.span)
+}
+
+fn type_kind_v2_unsupported(kind: &TypeKind, span: Span) -> Option<(Span, &'static str)> {
+    match kind {
+        TypeKind::Fn { .. } => Some((span, "closures (`fn(...)`)")),
+        TypeKind::Bool => Some((span, "`bool` (`true`/`false`)")),
+        TypeKind::App { path, args } => {
+            if path.segments.len() == 1 && path.segments[0] == "Option" {
+                return Some((span, "`Option<T>`"));
+            }
+            if path.segments.len() == 1 && path.segments[0] == "Result" {
+                return Some((span, "`Result<T, E>`"));
+            }
+            args.iter().find_map(|a| type_kind_v2_unsupported(a, span))
+        }
+        TypeKind::Named(path) => {
+            if path.segments.len() == 1 && path.segments[0] == "Option" {
+                return Some((span, "`Option<T>`"));
+            }
+            if path.segments.len() == 1 && path.segments[0] == "Result" {
+                return Some((span, "`Result<T, E>`"));
+            }
+            None
+        }
+        TypeKind::Slice { .. } => Some((span, "slices (`[T]`)")),
+        TypeKind::Array { elem, .. } | TypeKind::Ref { inner: elem, .. } => {
+            type_kind_v2_unsupported(elem, span)
+        }
+        TypeKind::I64 => Some((span, "`i64`")),
+        TypeKind::U64 => Some((span, "`u64`")),
+        TypeKind::U32 => Some((span, "`u32`")),
+        TypeKind::I32 | TypeKind::Str | TypeKind::Buf | TypeKind::SelfType | TypeKind::Infer => None,
+        TypeKind::Tuple(_) => Some((span, "tuples")),
+        TypeKind::Unit => Some((span, "`()`")),
+        TypeKind::F64 => Some((span, "`f64`")),
+    }
+}
+
+fn stmts_v2_unsupported(stmts: &[Stmt]) -> Option<(Span, &'static str)> {
+    for stmt in stmts {
+        let hit = match stmt {
+            Stmt::LetTuple { span, .. } => Some((*span, "tuple destructuring")),
+        Stmt::Let { ty, value, .. } => ty_v2_unsupported(ty).or_else(|| expr_v2_unsupported(value)),
+            Stmt::Assign { target, value, .. } => {
+                expr_v2_unsupported(target).or_else(|| expr_v2_unsupported(value))
+            }
+            Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => expr_v2_unsupported(value),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => expr_v2_unsupported(cond)
+                .or_else(|| stmts_v2_unsupported(then_body))
+                .or_else(|| else_body.as_deref().and_then(stmts_v2_unsupported)),
+            Stmt::While { cond, body, .. } => {
+                expr_v2_unsupported(cond).or_else(|| stmts_v2_unsupported(body))
+            }
+            Stmt::For { span, .. } | Stmt::ForEach { span, .. } => Some((*span, "`for` loops")),
+            Stmt::Defer { span, .. } => Some((*span, "`defer`")),
+            Stmt::Break(_) | Stmt::Continue(_) => None,
+            Stmt::Match { scrutinee, arms, .. } => expr_v2_unsupported(scrutinee)
+                .or_else(|| arms.iter().find_map(|a| expr_v2_unsupported(&a.body))),
+        };
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    None
+}
+
+fn expr_v2_unsupported(expr: &Expr) -> Option<(Span, &'static str)> {
+    match &expr.ty {
+        Some(Ty::Fn { .. }) => return Some((expr.span, "closures")),
+        // Integer comparisons still lower to the backend's normalized 0/1 value.
+        Some(Ty::Bool) if matches!(expr.kind, ExprKind::Binary {
+            op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..
+        }) => {}
+        Some(Ty::Bool) => return Some((expr.span, "`bool` (`true`/`false`)")),
+        Some(Ty::Option(_)) => return Some((expr.span, "`Option<T>`")),
+        Some(Ty::Vec(_)) => return Some((expr.span, "`Vec<T>`")),
+        Some(Ty::Map(_, _)) => return Some((expr.span, "`Map<K, V>`")),
+        Some(Ty::Secret(_)) => return Some((expr.span, "`Secret<T>`")),
+        Some(Ty::Channel(_)) => return Some((expr.span, "`Channel<T>`")),
+        Some(Ty::OwnedStr) => return Some((expr.span, "`String`")),
+        Some(Ty::Arena) => return Some((expr.span, "`Arena`")),
+        Some(Ty::Tuple(_)) => return Some((expr.span, "tuples")),
+        Some(Ty::Vec4i32) => return Some((expr.span, "SIMD `vec4i32`")),
+        Some(Ty::Vec4f64) => return Some((expr.span, "SIMD `vec4f64`")),
+        Some(Ty::Result { .. }) => return Some((expr.span, "`Result<T, E>`")),
+        Some(Ty::I64) => return Some((expr.span, "`i64`")),
+        Some(Ty::U64) => return Some((expr.span, "`u64`")),
+        Some(Ty::U32) => return Some((expr.span, "`u32`")),
+        _ => {}
+    }
+    match &expr.kind {
+        ExprKind::Closure { .. } => Some((expr.span, "closures")),
+        ExprKind::Bool(_) => Some((expr.span, "`bool` (`true`/`false`)")),
+        ExprKind::ArrayRepeat { .. } => Some((expr.span, "array repeat `[e; N]`")),
+        ExprKind::If { .. } => Some((expr.span, "`if` expressions")),
+        ExprKind::Try(_) => Some((expr.span, "the `?` error propagation operator")),
+        ExprKind::Unsafe { .. } => Some((expr.span, "`unsafe` blocks")),
+        ExprKind::Return(_) | ExprKind::Block { .. } => Some((expr.span, "block/`return` expressions")),
+        ExprKind::Cast { .. } => Some((expr.span, "`as` casts")),
+        ExprKind::Float(_) => Some((expr.span, "`f64`")),
+        ExprKind::Unit => Some((expr.span, "`()`")),
+        ExprKind::UnaryNeg(inner)
+        | ExprKind::LogicalNot(inner)
+        | ExprKind::Comptime { inner }
+        | ExprKind::Borrow { inner, .. }
+        | ExprKind::Deref { inner }
+        | ExprKind::Field { base: inner, .. } => expr_v2_unsupported(inner),
+        ExprKind::Binary { left, right, .. } => {
+            expr_v2_unsupported(left).or_else(|| expr_v2_unsupported(right))
+        }
+        ExprKind::Call { qual, args, .. } => {
+            if let Some(q) = qual {
+                if q.len() == 1 && (q[0] == "__sting_sizeof" || q[0] == "__sting_alignof") {
+                    return Some((expr.span, "`sizeof`/`alignof`"));
+                }
+                if q.len() == 1 && (q[0].starts_with("__sting_volatile_") || q[0].starts_with("__sting_addr_of_mut_") || q[0] == "__sting_memory_fence") {
+                    return Some((expr.span, "volatile MMIO intrinsics"));
+                }
+                if q.len() == 1 && (q[0].starts_with("__sting_tcp_") || q[0].starts_with("__sting_udp_")) {
+                    return Some((expr.span, "socket builtins"));
+                }
+                if q.len() == 1 && (q[0].starts_with("__sting_conv_") || q[0].starts_with("__sting_str_parse_")) {
+                    return Some((expr.span, "int/str conversion builtins"));
+                }
+            }
+            args.iter().find_map(expr_v2_unsupported)
+        }
+        ExprKind::MethodCall { base, args, .. } => {
+            expr_v2_unsupported(base).or_else(|| args.iter().find_map(expr_v2_unsupported))
+        }
+        ExprKind::Index { base, index } => {
+            expr_v2_unsupported(base).or_else(|| expr_v2_unsupported(index))
+        }
+        ExprKind::StructLit { fields, .. } => fields.iter().find_map(|f| expr_v2_unsupported(&f.value)),
+        ExprKind::Tuple(_) => Some((expr.span, "tuples")),
+        ExprKind::TupleIndex { .. } => Some((expr.span, "tuple indexing")),
+        ExprKind::ArrayLit { elems } => elems.iter().find_map(expr_v2_unsupported),
+        ExprKind::Variant { args, fields, .. } => args
+            .iter()
+            .find_map(expr_v2_unsupported)
+            .or_else(|| fields.iter().find_map(|f| expr_v2_unsupported(&f.value))),
+        ExprKind::Match { scrutinee, arms } => expr_v2_unsupported(scrutinee)
+            .or_else(|| arms.iter().find_map(|a| expr_v2_unsupported(&a.body))),
+        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Spawn { .. } => None,
+    }
+}
+
+fn is_buf_expression(program: &Program) -> bool {
+    program_mentions_buf(&program.items)
+}
+
+fn program_mentions_buf(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Fn(f) => function_mentions_buf(f),
+        Item::Struct(s) => s.fields.iter().any(|field| type_mentions_buf(&field.ty)),
+        Item::Enum(e) => e.variants.iter().any(|v| match &v.payload {
+            VariantPayload::Unit => false,
+            VariantPayload::Tuple(types) => types.iter().any(type_mentions_buf),
+            VariantPayload::Struct(fields) => fields.iter().any(|f| type_mentions_buf(&f.ty)),
+        }),
+        Item::Mod(m) => program_mentions_buf(&m.items),
+        Item::Trait(t) => t.methods.iter().any(|m| {
+            type_mentions_buf(&m.ret) || m.params.iter().any(|p| type_mentions_buf(&p.ty))
+        }),
+        Item::Impl(imp) => imp.methods.iter().any(function_mentions_buf) || type_mentions_buf(&imp.for_ty),
+        Item::Const(_) | Item::Use(_) => false,
+    })
+}
+
+fn function_mentions_buf(f: &Function) -> bool {
+    type_mentions_buf(&f.ret)
+        || f.params.iter().any(|p| type_mentions_buf(&p.ty))
+        || stmts_mention_buf(&f.body)
+}
+
+fn type_mentions_buf(ty: &TypeRef) -> bool {
+    type_kind_mentions_buf(&ty.kind)
+}
+
+fn type_kind_mentions_buf(kind: &TypeKind) -> bool {
+    match kind {
+        TypeKind::Tuple(elems) => elems.iter().any(type_kind_mentions_buf),
+        TypeKind::Buf => true,
+        TypeKind::Fn { .. }
+        | TypeKind::Named(_)
+        | TypeKind::SelfType
+        | TypeKind::I32
+        | TypeKind::I64
+        | TypeKind::U64
+        | TypeKind::U32
+        | TypeKind::Bool
+        | TypeKind::Str
+        | TypeKind::Unit
+        | TypeKind::F64
+        | TypeKind::Infer => false,
+        TypeKind::App { args, .. } => args.iter().any(type_kind_mentions_buf),
+        TypeKind::Array { elem, .. } | TypeKind::Slice { elem } | TypeKind::Ref { inner: elem, .. } => {
+            type_kind_mentions_buf(elem)
+        }
+    }
+}
+
+fn stmts_mention_buf(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::LetTuple { value, .. } => expr_mentions_buf(value),
+        Stmt::Let { ty, value, .. } => type_mentions_buf(ty) || expr_mentions_buf(value),
+        Stmt::Assign { target, value, .. } => expr_mentions_buf(target) || expr_mentions_buf(value),
+        Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => expr_mentions_buf(value),
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            expr_mentions_buf(cond)
+                || stmts_mention_buf(then_body)
+                || else_body.as_ref().is_some_and(|e| stmts_mention_buf(e))
+        }
+        Stmt::While { cond, body, .. } => expr_mentions_buf(cond) || stmts_mention_buf(body),
+        Stmt::For {
+            start, end, body, ..
+        } => expr_mentions_buf(start) || expr_mentions_buf(end) || stmts_mention_buf(body),
+        Stmt::ForEach { iter, body, .. } => expr_mentions_buf(iter) || stmts_mention_buf(body),
+        Stmt::Defer { body, .. } => stmts_mention_buf(body),
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+        Stmt::Match { scrutinee, arms, .. } => {
+            expr_mentions_buf(scrutinee) || arms.iter().any(|a| expr_mentions_buf(&a.body))
+        }
+    })
+}
+
+fn expr_mentions_buf(expr: &Expr) -> bool {
+    if matches!(expr.ty, Some(Ty::Buf)) {
+        return true;
+    }
+    match &expr.kind {
+        ExprKind::Call { path, qual, args, .. } => {
+            let key = match qual {
+                Some(q) => fn_key(q),
+                None => path.segments.join("::"),
+            };
+            key.starts_with("buf_")
+                || args.iter().any(expr_mentions_buf)
+        }
+        ExprKind::Variant { args, fields, .. } => {
+            args.iter().any(expr_mentions_buf)
+                || fields.iter().any(|f| expr_mentions_buf(&f.value))
+        }
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|f| expr_mentions_buf(&f.value)),
+        ExprKind::UnaryNeg(inner)
+        | ExprKind::LogicalNot(inner)
+        | ExprKind::Comptime { inner }
+        | ExprKind::Borrow { inner, .. }
+        | ExprKind::Deref { inner }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::Return(inner)
+        | ExprKind::Field { base: inner, .. } => expr_mentions_buf(inner),
+        ExprKind::Binary { left, right, .. } => expr_mentions_buf(left) || expr_mentions_buf(right),
+        ExprKind::MethodCall { base, args, .. } => {
+            expr_mentions_buf(base) || args.iter().any(expr_mentions_buf)
+        }
+        ExprKind::Index { base, index } => expr_mentions_buf(base) || expr_mentions_buf(index),
+        ExprKind::ArrayRepeat { elem, .. } => expr_mentions_buf(elem),
+        ExprKind::ArrayLit { elems } | ExprKind::Tuple(elems) => elems.iter().any(expr_mentions_buf),
+        ExprKind::TupleIndex { base, .. } => expr_mentions_buf(base),
+        ExprKind::Closure { body, .. } => expr_mentions_buf(body),
+        ExprKind::If { cond, then_expr, else_expr } => {
+            expr_mentions_buf(cond) || expr_mentions_buf(then_expr) || expr_mentions_buf(else_expr)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_mentions_buf(scrutinee) || arms.iter().any(|a| expr_mentions_buf(&a.body))
+        }
+        ExprKind::Block { stmts, tail } | ExprKind::Unsafe { stmts, tail } => {
+            stmts_mention_buf(stmts) || tail.as_ref().is_some_and(|t| expr_mentions_buf(t))
+        }
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Unit | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Spawn { .. } => false,
+    }
+}
+
 fn is_allowed_builtin(key: &str) -> bool {
     matches!(
         key,
@@ -167,13 +861,20 @@ fn is_allowed_builtin(key: &str) -> bool {
             | "http_get_byte"
             | "http_post"
             | "http_post_byte"
+            | "http_get_header"
+            | "http_post_header"
     )
 }
 
 fn is_http_builtin(key: &str) -> bool {
     matches!(
         key,
-        "http_get" | "http_get_byte" | "http_post" | "http_post_byte"
+        "http_get"
+            | "http_get_byte"
+            | "http_post"
+            | "http_post_byte"
+            | "http_get_header"
+            | "http_post_header"
     )
 }
 
@@ -183,7 +884,7 @@ fn fn_uses_http(f: &Function) -> bool {
 
 fn stmts_use_http(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match s {
-        Stmt::Let { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
             expr_uses_http(value)
         }
         Stmt::Assign { target, value, .. } => expr_uses_http(target) || expr_uses_http(value),
@@ -198,6 +899,12 @@ fn stmts_use_http(stmts: &[Stmt]) -> bool {
                 || else_body.as_ref().is_some_and(|e| stmts_use_http(e))
         }
         Stmt::While { cond, body, .. } => expr_uses_http(cond) || stmts_use_http(body),
+        Stmt::For {
+            start, end, body, ..
+        } => expr_uses_http(start) || expr_uses_http(end) || stmts_use_http(body),
+        Stmt::ForEach { iter, body, .. } => expr_uses_http(iter) || stmts_use_http(body),
+        Stmt::Defer { body, .. } => stmts_use_http(body),
+        Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Match {
             scrutinee, arms, ..
         } => expr_uses_http(scrutinee) || arms.iter().any(|a| expr_uses_http(&a.body)),
@@ -214,9 +921,12 @@ fn expr_uses_http(expr: &Expr) -> bool {
             is_http_builtin(&key) || args.iter().any(expr_uses_http)
         }
         ExprKind::UnaryNeg(inner)
+        | ExprKind::LogicalNot(inner)
         | ExprKind::Comptime { inner, .. }
         | ExprKind::Borrow { inner, .. }
         | ExprKind::Deref { inner }
+        | ExprKind::Try(inner)
+        | ExprKind::Return(inner)
         | ExprKind::Field { base: inner, .. } => expr_uses_http(inner),
         ExprKind::Binary { left, right, .. } => expr_uses_http(left) || expr_uses_http(right),
         ExprKind::MethodCall { base, args, .. } => {
@@ -224,7 +934,8 @@ fn expr_uses_http(expr: &Expr) -> bool {
         }
         ExprKind::Index { base, index } => expr_uses_http(base) || expr_uses_http(index),
         ExprKind::StructLit { fields, .. } => fields.iter().any(|f| expr_uses_http(&f.value)),
-        ExprKind::ArrayLit { elems } => elems.iter().any(expr_uses_http),
+        ExprKind::ArrayLit { elems } | ExprKind::Tuple(elems) => elems.iter().any(expr_uses_http),
+        ExprKind::TupleIndex { base, .. } => expr_uses_http(base),
         ExprKind::Variant { args, fields, .. } => {
             args.iter().any(expr_uses_http) || fields.iter().any(|f| expr_uses_http(&f.value))
         }
@@ -252,6 +963,9 @@ fn collect_items<'a>(
                 fns.push(CollectedFn { func: f, qual });
             }
             Item::Struct(s) => {
+                if s.repr_c {
+                    return Err(unsupported(file, src, s.span, "C struct layout"));
+                }
                 if !s.type_params.is_empty() {
                     return Err(unsupported(file, src, s.span, "generic structs"));
                 }
@@ -286,6 +1000,12 @@ fn collect_items<'a>(
             }
             Item::Impl(i) => {
                 return Err(unsupported(file, src, i.span, "impls"));
+            }
+            Item::Const(c) => {
+                return Err(unsupported(file, src, c.span, "top-level `const`"));
+            }
+            Item::Use(u) => {
+                return Err(unsupported(file, src, u.span, "`use` imports"));
             }
         }
     }
@@ -431,7 +1151,11 @@ fn check_stmts(
                 }
                 check_expr(file, src, value, fn_names)?;
             }
-            Stmt::Assign { target, value, span } => match &target.kind {
+            Stmt::Assign { target, op, value, span } => {
+                if op.is_some() {
+                    return Err(unsupported(file, src, *span, "compound assignment"));
+                }
+                match &target.kind {
                 ExprKind::Name(_) => check_expr(file, src, value, fn_names)?,
                 ExprKind::Field { base, .. } => {
                     if !matches!(&base.kind, ExprKind::Name(_)) {
@@ -439,9 +1163,13 @@ fn check_stmts(
                     }
                     check_expr(file, src, value, fn_names)?;
                 }
+                ExprKind::Index { .. } => {
+                    return Err(unsupported(file, src, *span, "array element assignment"));
+                }
                 _ => {
                     return Err(unsupported(file, src, *span, "this assignment target"));
                 }
+            }
             },
             Stmt::Return { value, .. } => check_expr(file, src, value, fn_names)?,
             Stmt::If {
@@ -460,6 +1188,9 @@ fn check_stmts(
                 check_expr(file, src, cond, fn_names)?;
                 check_stmts(file, src, body, structs, enums, fn_names)?;
             }
+            Stmt::For { span, .. } | Stmt::ForEach { span, .. } => {
+                return Err(unsupported(file, src, *span, "`for` loops"));
+            }
             Stmt::Expr { expr, .. } => check_expr(file, src, expr, fn_names)?,
             other => {
                 return Err(unsupported(file, src, stmt_span(other), stmt_name(other)));
@@ -472,10 +1203,16 @@ fn check_stmts(
 fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::Let { span, .. }
+        | Stmt::LetTuple { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::Return { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::ForEach { span, .. }
+        | Stmt::Defer { span, .. }
+        | Stmt::Break(span)
+        | Stmt::Continue(span)
         | Stmt::Match { span, .. }
         | Stmt::Expr { span, .. } => *span,
     }
@@ -484,10 +1221,15 @@ fn stmt_span(stmt: &Stmt) -> Span {
 fn stmt_name(stmt: &Stmt) -> &'static str {
     match stmt {
         Stmt::Let { .. } => "`let`",
+        Stmt::LetTuple { .. } => "tuple destructuring",
         Stmt::Assign { .. } => "assignment",
         Stmt::Return { .. } => "return",
         Stmt::If { .. } => "`if`",
         Stmt::While { .. } => "`while`",
+        Stmt::For { .. } | Stmt::ForEach { .. } => "`for` loops",
+        Stmt::Defer { .. } => "`defer`",
+        Stmt::Break(_) => "`break`",
+        Stmt::Continue(_) => "`continue`",
         Stmt::Match { .. } => "`match`",
         Stmt::Expr { .. } => "expression statements",
     }
@@ -502,6 +1244,9 @@ fn check_expr(
     match &expr.kind {
         ExprKind::Int(_) | ExprKind::Name(_) => Ok(()),
         ExprKind::UnaryNeg(inner) => check_expr(file, src, inner, fn_names),
+        ExprKind::LogicalNot(_) => {
+            Err(unsupported(file, src, expr.span, "logical `!`"))
+        }
         ExprKind::Binary { op, left, right } => {
             match op {
                 BinOp::Add
@@ -514,6 +1259,27 @@ fn check_expr(
                 | BinOp::Le
                 | BinOp::Gt
                 | BinOp::Ge => {}
+                BinOp::Rem => {
+                    return Err(unsupported(file, src, expr.span, "remainder `%`"));
+                }
+                BinOp::And | BinOp::Or => {
+                    return Err(unsupported(file, src, expr.span, "logical `&&`/`||`"));
+                }
+                BinOp::BitAnd => {
+                    return Err(unsupported(file, src, expr.span, "bitwise `&`"));
+                }
+                BinOp::BitOr => {
+                    return Err(unsupported(file, src, expr.span, "bitwise `|`"));
+                }
+                BinOp::BitXor => {
+                    return Err(unsupported(file, src, expr.span, "bitwise `^`"));
+                }
+                BinOp::Shl => {
+                    return Err(unsupported(file, src, expr.span, "shift `<<`"));
+                }
+                BinOp::Shr => {
+                    return Err(unsupported(file, src, expr.span, "shift `>>`"));
+                }
             }
             check_expr(file, src, left, fn_names)?;
             check_expr(file, src, right, fn_names)
@@ -535,6 +1301,31 @@ fn check_expr(
                 None => path.segments.join("::"),
             };
             let builtin = is_allowed_builtin(&key);
+            if key.starts_with("buf_") {
+                return Err(unsupported(file, src, expr.span, "bounded byte buffers"));
+            }
+            if matches!(key.as_str(), "arg_count" | "arg_get") {
+                return Err(unsupported(
+                    file,
+                    src,
+                    expr.span,
+                    "CLI argument builtins (`arg_count`/`arg_get`)",
+                ));
+            }
+            if matches!(
+                key.as_str(),
+                "print_str" | "println" | "print_i32" | "eprint_str"
+            ) {
+                return Err(unsupported(
+                    file,
+                    src,
+                    expr.span,
+                    "console output builtins (`print_str`/`println`/`print_i32`/`eprint_str`)",
+                ));
+            }
+            if key == "file_exists" {
+                return Err(unsupported(file, src, expr.span, "`file_exists`"));
+            }
             if *extern_c && !builtin {
                 return Err(unsupported(file, src, expr.span, "`extern \"C\"` calls"));
             }
@@ -592,14 +1383,31 @@ fn check_expr(
             }
             check_expr(file, src, scrutinee, fn_names)?;
             for arm in arms {
+                if matches!(arm.pat, Pat::Or(_)) {
+                    return Err(unsupported(file, src, expr.span, "OR-patterns"));
+                }
+                if arm.guard.is_some() {
+                    return Err(unsupported(file, src, expr.span, "`match` guards"));
+                }
                 check_expr(file, src, &arm.body, fn_names)?;
             }
             Ok(())
         }
+        ExprKind::Closure { .. } => Err(unsupported(file, src, expr.span, "closures")),
         ExprKind::Borrow { .. } => Err(unsupported(file, src, expr.span, "references")),
         ExprKind::Deref { .. } => Err(unsupported(file, src, expr.span, "dereference")),
+        ExprKind::Bool(_) => Err(unsupported(file, src, expr.span, "`bool` (`true`/`false`)")),
+        ExprKind::Try(_) => Err(unsupported(file, src, expr.span, "the `?` error propagation operator")),
+        ExprKind::Unsafe { .. } => Err(unsupported(file, src, expr.span, "`unsafe` blocks")),
+        ExprKind::Return(_) | ExprKind::Block { .. } => Err(unsupported(file, src, expr.span, "block/`return` expressions")),
+        ExprKind::Tuple(_) | ExprKind::TupleIndex { .. } => Err(unsupported(file, src, expr.span, "tuples")),
         ExprKind::ArrayLit { .. } => Err(unsupported(file, src, expr.span, "array literals")),
         ExprKind::Comptime { .. } => Err(unsupported(file, src, expr.span, "`comptime`")),
+        ExprKind::If { .. } => Err(unsupported(file, src, expr.span, "`if` expressions")),
+        ExprKind::Unit => Err(unsupported(file, src, expr.span, "`()`")),
+        ExprKind::Float(_) => Err(unsupported(file, src, expr.span, "`f64`")),
+        ExprKind::ArrayRepeat { .. } => Err(unsupported(file, src, expr.span, "array repeat `[e; N]`")),
+        ExprKind::Cast { .. } => Err(unsupported(file, src, expr.span, "`as` casts")),
     }
 }
 
@@ -639,6 +1447,8 @@ struct HttpIds {
     get_byte: FuncId,
     post: FuncId,
     post_byte: FuncId,
+    get_header: FuncId,
+    post_header: FuncId,
 }
 
 #[derive(Clone)]
@@ -690,6 +1500,8 @@ struct LowerEnv<'a> {
     http_get_byte: Option<FuncRef>,
     http_post: Option<FuncRef>,
     http_post_byte: Option<FuncRef>,
+    http_get_header: Option<FuncRef>,
+    http_post_header: Option<FuncRef>,
     funcs: &'a HashMap<String, FuncRef>,
     strings: &'a HashMap<String, GlobalValue>,
     enums: &'a HashMap<String, EnumLayout>,
@@ -704,6 +1516,9 @@ fn emit_object(
     flag_builder
         .set("is_pic", "false")
         .map_err(|e| format!("flag is_pic: {e}"))?;
+    flag_builder
+        .set("opt_level", "speed")
+        .map_err(|e| format!("flag opt_level: {e}"))?;
     let isa_builder = cranelift_native::builder()
         .map_err(|msg| format!("host ISA unsupported: {msg}"))?;
     let isa = isa_builder
@@ -752,6 +1567,10 @@ fn emit_object(
         let http_post_ref = http_ids.map(|h| module.declare_func_in_func(h.post, &mut ctx.func));
         let http_post_byte_ref =
             http_ids.map(|h| module.declare_func_in_func(h.post_byte, &mut ctx.func));
+        let http_get_header_ref =
+            http_ids.map(|h| module.declare_func_in_func(h.get_header, &mut ctx.func));
+        let http_post_header_ref =
+            http_ids.map(|h| module.declare_func_in_func(h.post_header, &mut ctx.func));
         let mut funcs: HashMap<String, FuncRef> = HashMap::new();
         for (g, (gid, _)) in fns.iter().zip(declared.iter()) {
             let r = module.declare_func_in_func(*gid, &mut ctx.func);
@@ -770,6 +1589,8 @@ fn emit_object(
             http_get_byte: http_get_byte_ref,
             http_post: http_post_ref,
             http_post_byte: http_post_byte_ref,
+            http_get_header: http_get_header_ref,
+            http_post_header: http_post_header_ref,
             funcs: &funcs,
             strings: &strings,
             enums,
@@ -803,11 +1624,23 @@ fn emit_object(
     if bytes.len() < 2 {
         return Err("emitted object is too short".into());
     }
-    let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
-    if machine != 0x8664 {
-        return Err(format!(
-            "expected AMD64 COFF machine 0x8664, got 0x{machine:04x}"
-        ));
+    #[cfg(windows)]
+    {
+        let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if machine != 0x8664 {
+            return Err(format!(
+                "expected AMD64 COFF machine 0x8664, got 0x{machine:04x}"
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if &bytes[0..4] != b"\x7fELF" {
+            return Err(format!(
+                "expected ELF object header, got {:02x?}",
+                &bytes[0..4]
+            ));
+        }
     }
     Ok(bytes)
 }
@@ -828,20 +1661,44 @@ fn define_abort_helpers(module: &mut ObjectModule) -> Result<AbortIds, String> {
     let overflow_data = define_data(module, "sting_ovf_msg", OVERFLOW_MSG)?;
     let div0_data = define_data(module, "sting_div0_msg", DIV0_MSG)?;
 
-    let mut iob_sig = module.make_signature();
-    iob_sig.params.push(AbiParam::new(types::I32));
-    iob_sig.returns.push(AbiParam::new(types::I64));
-    let iob_id = module
-        .declare_function("__acrt_iob_func", Linkage::Import, &iob_sig)
-        .map_err(|e| format!("declare __acrt_iob_func: {e}"))?;
+    #[cfg(windows)]
+    let (iob_id, fputs_id) = {
+        let mut iob_sig = module.make_signature();
+        iob_sig.params.push(AbiParam::new(types::I32));
+        iob_sig.returns.push(AbiParam::new(types::I64));
+        let iob_id = module
+            .declare_function("__acrt_iob_func", Linkage::Import, &iob_sig)
+            .map_err(|e| format!("declare __acrt_iob_func: {e}"))?;
 
-    let mut fputs_sig = module.make_signature();
-    fputs_sig.params.push(AbiParam::new(types::I64));
-    fputs_sig.params.push(AbiParam::new(types::I64));
-    fputs_sig.returns.push(AbiParam::new(types::I32));
-    let fputs_id = module
-        .declare_function("fputs", Linkage::Import, &fputs_sig)
-        .map_err(|e| format!("declare fputs: {e}"))?;
+        let mut fputs_sig = module.make_signature();
+        fputs_sig.params.push(AbiParam::new(types::I64));
+        fputs_sig.params.push(AbiParam::new(types::I64));
+        fputs_sig.returns.push(AbiParam::new(types::I32));
+        let fputs_id = module
+            .declare_function("fputs", Linkage::Import, &fputs_sig)
+            .map_err(|e| format!("declare fputs: {e}"))?;
+        (iob_id, fputs_id)
+    };
+
+    #[cfg(not(windows))]
+    let (strlen_id, write_id) = {
+        let mut strlen_sig = module.make_signature();
+        strlen_sig.params.push(AbiParam::new(types::I64));
+        strlen_sig.returns.push(AbiParam::new(types::I64));
+        let strlen_id = module
+            .declare_function("strlen", Linkage::Import, &strlen_sig)
+            .map_err(|e| format!("declare strlen: {e}"))?;
+
+        let mut write_sig = module.make_signature();
+        write_sig.params.push(AbiParam::new(types::I32));
+        write_sig.params.push(AbiParam::new(types::I64));
+        write_sig.params.push(AbiParam::new(types::I64));
+        write_sig.returns.push(AbiParam::new(types::I64));
+        let write_id = module
+            .declare_function("write", Linkage::Import, &write_sig)
+            .map_err(|e| format!("declare write: {e}"))?;
+        (strlen_id, write_id)
+    };
 
     let mut exit_sig = module.make_signature();
     exit_sig.params.push(AbiParam::new(types::I32));
@@ -870,11 +1727,22 @@ fn define_abort_helpers(module: &mut ObjectModule) -> Result<AbortIds, String> {
         .declare_function("sting_clif_cannot_write", Linkage::Local, &abort_sig)
         .map_err(|e| format!("declare cannot_write abort: {e}"))?;
 
-    define_abort_fn(module, overflow, overflow_data, iob_id, fputs_id, exit_id)?;
-    define_abort_fn(module, div0, div0_data, iob_id, fputs_id, exit_id)?;
-    define_abort_fn(module, cannot_open, open_data, iob_id, fputs_id, exit_id)?;
-    define_abort_fn(module, index_oob, index_data, iob_id, fputs_id, exit_id)?;
-    define_abort_fn(module, cannot_write, write_data, iob_id, fputs_id, exit_id)?;
+    #[cfg(windows)]
+    {
+        define_abort_fn(module, overflow, overflow_data, iob_id, fputs_id, exit_id)?;
+        define_abort_fn(module, div0, div0_data, iob_id, fputs_id, exit_id)?;
+        define_abort_fn(module, cannot_open, open_data, iob_id, fputs_id, exit_id)?;
+        define_abort_fn(module, index_oob, index_data, iob_id, fputs_id, exit_id)?;
+        define_abort_fn(module, cannot_write, write_data, iob_id, fputs_id, exit_id)?;
+    }
+    #[cfg(not(windows))]
+    {
+        define_abort_fn_posix(module, overflow, overflow_data, strlen_id, write_id, exit_id)?;
+        define_abort_fn_posix(module, div0, div0_data, strlen_id, write_id, exit_id)?;
+        define_abort_fn_posix(module, cannot_open, open_data, strlen_id, write_id, exit_id)?;
+        define_abort_fn_posix(module, index_oob, index_data, strlen_id, write_id, exit_id)?;
+        define_abort_fn_posix(module, cannot_write, write_data, strlen_id, write_id, exit_id)?;
+    }
     Ok(AbortIds {
         overflow,
         div0,
@@ -884,6 +1752,7 @@ fn define_abort_helpers(module: &mut ObjectModule) -> Result<AbortIds, String> {
     })
 }
 
+#[cfg(windows)]
 fn define_abort_fn(
     module: &mut ObjectModule,
     id: FuncId,
@@ -922,6 +1791,45 @@ fn define_abort_fn(
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn define_abort_fn_posix(
+    module: &mut ObjectModule,
+    id: FuncId,
+    msg: DataId,
+    strlen_id: FuncId,
+    write_id: FuncId,
+    exit_id: FuncId,
+) -> Result<(), String> {
+    let mut ctx = module.make_context();
+    ctx.func.signature = module.make_signature();
+    ctx.func.name = UserFuncName::user(0, id.as_u32());
+    let strlen_ref = module.declare_func_in_func(strlen_id, &mut ctx.func);
+    let write_ref = module.declare_func_in_func(write_id, &mut ctx.func);
+    let exit_ref = module.declare_func_in_func(exit_id, &mut ctx.func);
+    let gv = module.declare_data_in_func(msg, &mut ctx.func);
+    let mut func_ctx = FunctionBuilderContext::new();
+    {
+        let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+        let block = bcx.create_block();
+        bcx.switch_to_block(block);
+        bcx.append_block_params_for_function_params(block);
+        let ptr = bcx.ins().symbol_value(types::I64, gv);
+        let len_call = bcx.ins().call(strlen_ref, &[ptr]);
+        let len = bcx.inst_results(len_call)[0];
+        let two = bcx.ins().iconst(types::I32, 2);
+        bcx.ins().call(write_ref, &[two, ptr, len]);
+        let one = bcx.ins().iconst(types::I32, 1);
+        bcx.ins().call(exit_ref, &[one]);
+        bcx.ins().trap(TrapCode::unwrap_user(1));
+        bcx.seal_all_blocks();
+        bcx.finalize(module.target_config());
+    }
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| format!("define abort helper: {e}"))?;
+    Ok(())
+}
+
 fn intern_strings(
     module: &mut ObjectModule,
     fns: &[CollectedFn],
@@ -944,7 +1852,7 @@ fn intern_strings(
 fn collect_strings_stmts(stmts: &[Stmt], seen: &mut HashSet<String>, list: &mut Vec<String>) {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
                 collect_strings_expr(value, seen, list);
             }
             Stmt::Assign { target, value, .. } => {
@@ -967,6 +1875,19 @@ fn collect_strings_stmts(stmts: &[Stmt], seen: &mut HashSet<String>, list: &mut 
                 collect_strings_expr(cond, seen, list);
                 collect_strings_stmts(body, seen, list);
             }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                collect_strings_expr(start, seen, list);
+                collect_strings_expr(end, seen, list);
+                collect_strings_stmts(body, seen, list);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                collect_strings_expr(iter, seen, list);
+                collect_strings_stmts(body, seen, list);
+            }
+            Stmt::Defer { body, .. } => collect_strings_stmts(body, seen, list),
+        Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -986,19 +1907,26 @@ fn collect_strings_expr(expr: &Expr, seen: &mut HashSet<String>, list: &mut Vec<
         }
     }
     match &expr.kind {
-        ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Spawn { .. } => {}
+        ExprKind::Closure { body, .. } => collect_strings_expr(body, seen, list),
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Unit | ExprKind::Str(_) | ExprKind::Name(_) | ExprKind::Spawn { .. } => {}
         ExprKind::UnaryNeg(inner)
+        | ExprKind::LogicalNot(inner)
         | ExprKind::Comptime { inner, .. }
         | ExprKind::Borrow { inner, .. }
         | ExprKind::Deref { inner }
-        | ExprKind::Field { base: inner, .. } => {
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::Return(inner)
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::TupleIndex { base: inner, .. } => {
             collect_strings_expr(inner, seen, list);
         }
         ExprKind::Binary { left, right, .. } => {
             collect_strings_expr(left, seen, list);
             collect_strings_expr(right, seen, list);
         }
-        ExprKind::Call { args, .. } | ExprKind::ArrayLit { elems: args } => {
+        ExprKind::ArrayRepeat { elem, .. } => collect_strings_expr(elem, seen, list),
+        ExprKind::Call { args, .. } | ExprKind::ArrayLit { elems: args } | ExprKind::Tuple(args) => {
             for a in args {
                 collect_strings_expr(a, seen, list);
             }
@@ -1026,10 +1954,21 @@ fn collect_strings_expr(expr: &Expr, seen: &mut HashSet<String>, list: &mut Vec<
                 collect_strings_expr(&f.value, seen, list);
             }
         }
+        ExprKind::If { cond, then_expr, else_expr } => {
+            collect_strings_expr(cond, seen, list);
+            collect_strings_expr(then_expr, seen, list);
+            collect_strings_expr(else_expr, seen, list);
+        }
         ExprKind::Match { scrutinee, arms } => {
             collect_strings_expr(scrutinee, seen, list);
             for arm in arms {
                 collect_strings_expr(&arm.body, seen, list);
+            }
+        }
+        ExprKind::Block { stmts, tail } | ExprKind::Unsafe { stmts, tail } => {
+            collect_strings_stmts(stmts, seen, list);
+            if let Some(t) = tail {
+                collect_strings_expr(t, seen, list);
             }
         }
     }
@@ -1078,11 +2017,32 @@ fn declare_http_imports(module: &mut ObjectModule) -> Result<HttpIds, String> {
         &[types::I64, types::I32, types::I64, types::I64, types::I32],
         Some(types::I32),
     )?;
+    let get_header = import_fn(
+        module,
+        "http_get_header",
+        &[types::I64, types::I32, types::I64, types::I64, types::I64],
+        Some(types::I32),
+    )?;
+    let post_header = import_fn(
+        module,
+        "http_post_header",
+        &[
+            types::I64,
+            types::I32,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+        ],
+        Some(types::I32),
+    )?;
     Ok(HttpIds {
         get,
         get_byte,
         post,
         post_byte,
+        get_header,
+        post_header,
     })
 }
 
@@ -1514,6 +2474,9 @@ fn lower_stmts(
             Stmt::While { cond, body, .. } => {
                 lower_while(bcx, cond, body, vars, env);
             }
+            Stmt::For { .. } | Stmt::ForEach { .. } => {
+                unreachable!("cranelift rejects `for` loops before lowering");
+            }
             Stmt::Expr { expr, .. } => {
                 let _ = lower_rval(bcx, expr, vars, env);
             }
@@ -1621,8 +2584,14 @@ fn lower_rval(
     env: &LowerEnv,
 ) -> Rval {
     match &expr.kind {
-        ExprKind::Int(n) => Rval::I32(bcx.ins().iconst(types::I32, i64::from(*n))),
+        ExprKind::Int(n) => Rval::I32(bcx.ins().iconst(types::I32, *n as i64)),
+        ExprKind::Bool(_) | ExprKind::Try(_) | ExprKind::Return(_) | ExprKind::Block { .. } | ExprKind::Unsafe { .. } => {
+            unreachable!("bool and `?` are rejected by cranelift backend check")
+        }
         ExprKind::Name(name) => local_to_rval(bcx, vars.get(name).expect("checker binds names")),
+        ExprKind::LogicalNot(_) => {
+            unreachable!("cranelift rejects logical `!` before lowering")
+        }
         ExprKind::UnaryNeg(inner) => {
             let v = lower_i32(bcx, inner, vars, env);
             let min = bcx.ins().iconst(types::I32, i64::from(i32::MIN));
@@ -1673,6 +2642,15 @@ fn lower_rval(
                     };
                     let c = bcx.ins().icmp(cc, l, r);
                     bcx.ins().uextend(types::I32, c)
+                }
+                BinOp::Rem => {
+                    unreachable!("cranelift rejects `%` before lowering")
+                }
+                BinOp::And | BinOp::Or => {
+                    unreachable!("cranelift rejects logical `&&`/`||` before lowering")
+                }
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                    unreachable!("cranelift rejects bitwise/shift operators before lowering")
                 }
             };
             Rval::I32(v)
@@ -1725,6 +2703,27 @@ fn lower_rval(
                 bcx.ins().call(
                     env.http_post_byte.expect("http_post_byte import"),
                     &[host, port, path, body, index],
+                )
+            } else if key == "http_get_header" {
+                let host = lower_str(bcx, &args[0], env);
+                let port = lower_i32(bcx, &args[1], vars, env);
+                let path = lower_str(bcx, &args[2], env);
+                let name = lower_str(bcx, &args[3], env);
+                let value = lower_str(bcx, &args[4], env);
+                bcx.ins().call(
+                    env.http_get_header.expect("http_get_header import"),
+                    &[host, port, path, name, value],
+                )
+            } else if key == "http_post_header" {
+                let host = lower_str(bcx, &args[0], env);
+                let port = lower_i32(bcx, &args[1], vars, env);
+                let path = lower_str(bcx, &args[2], env);
+                let body = lower_str(bcx, &args[3], env);
+                let name = lower_str(bcx, &args[4], env);
+                let value = lower_str(bcx, &args[5], env);
+                bcx.ins().call(
+                    env.http_post_header.expect("http_post_header import"),
+                    &[host, port, path, body, name, value],
                 )
             } else {
                 let callee = *env.funcs.get(&key).expect("checker binds callees");
@@ -1841,6 +2840,10 @@ fn lower_match(
                 bcx.def_var(result, v);
                 bcx.ins().jump(join, &[]);
                 break;
+            }
+            Pat::Or(_) => unreachable!("cranelift rejects OR-patterns before lowering"),
+            Pat::Literal { .. } | Pat::Int { .. } => {
+                unreachable!("cranelift rejects integer match patterns before lowering");
             }
             Pat::Variant { path, .. } => {
                 let vname = path.segments.last().expect("variant name");

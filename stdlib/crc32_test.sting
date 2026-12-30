@@ -1,0 +1,140 @@
+// stdlib/crc32_test.sting
+// Test harness for stdlib/crc32.sting (IEEE 802.3 reflected CRC-32, poly 0xEDB88320).
+mod crc32;
+
+fn is_ok_u32(r: Result<u32, i32>, want: u32) -> bool {
+    match r {
+        Ok(v) => if v == want { true } else { false },
+        Err(_) => false,
+    }
+}
+
+fn is_err_code_u32(r: Result<u32, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn check_vec(s: str, want: u32) {
+    assert(crc32::crc32(s) == want);
+    let n = str_len(s);
+    let b = buf_new(n + 4);
+    defer { b.free(); }
+    for i in 0..n {
+        assert(b.push(str_byte(s, i)) >= 0);
+    }
+    assert(is_ok_u32(crc32::crc32_buf(b), want));
+}
+
+fn run_stress_iter(iter: i32) {
+    let mut s = String::from("12345");
+    s.push_str("6789");
+    let want: u32 = 0xCBF43926;
+    assert(crc32::crc32(s.as_str()) == want);
+    let b = buf_new(16);
+    defer { b.free(); }
+    let n = s.len();
+    for i in 0..n {
+        assert(b.push(str_byte(s.as_str(), i)) >= 0);
+    }
+    if iter % 2 == 0 {
+        assert(is_ok_u32(crc32::crc32_buf(b), want));
+    } else {
+        let mut st = crc32::crc32_init();
+        st = crc32::crc32_update_buf_range(st, b, 0, 4).unwrap_or(0 as u32);
+        st = crc32::crc32_update_buf_range(st, b, 4, n).unwrap_or(0 as u32);
+        assert(crc32::crc32_finish(st) == want);
+    }
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+
+    // 1. Canonical IEEE 802.3 reflected CRC-32 vectors (verified against zlib.crc32).
+    check_vec("", 0x00000000 as u32);
+    check_vec("a", 0xE8B7BE43 as u32);
+    check_vec("abc", 0x352441C2 as u32);
+    check_vec("123456789", 0xCBF43926 as u32);
+    check_vec("The quick brown fox jumps over the lazy dog", 0x414FA339 as u32);
+    passed += 5;
+
+    // 2. Full 256-byte binary vector 0x00..=0xFF.
+    let bin = buf_new(256);
+    defer { bin.free(); }
+    for i in 0..=255 {
+        assert(bin.push(i) >= 0);
+    }
+    let want_bin: u32 = 0x29058C73;
+    assert(is_ok_u32(crc32::crc32_buf(bin), want_bin));
+    passed += 1;
+
+    // 3. Empty Buf (cap=0) returns 0.
+    let empty = buf_new(0);
+    defer { empty.free(); }
+    assert(is_ok_u32(crc32::crc32_buf(empty), 0 as u32));
+    passed += 1;
+
+    // 4. Chunked streaming equivalence: byte-by-byte, str split, str ranges, buf ranges.
+    let want_123: u32 = 0xCBF43926;
+    let check_s = "123456789";
+    let mut c_byte = crc32::crc32_init();
+    for i in 0..str_len(check_s) {
+        c_byte = crc32::crc32_update_byte(c_byte, str_byte(check_s, i));
+    }
+    assert(crc32::crc32_finish(c_byte) == want_123);
+
+    let mut c_split = crc32::crc32_init();
+    c_split = crc32::crc32_update_str(c_split, "1234");
+    c_split = crc32::crc32_update_str(c_split, "");
+    c_split = crc32::crc32_update_str(c_split, "56789");
+    assert(crc32::crc32_finish(c_split) == want_123);
+
+    let mut c_rng = crc32::crc32_init();
+    c_rng = crc32::crc32_update_str_range(c_rng, check_s, 0, 2).unwrap_or(0 as u32);
+    c_rng = crc32::crc32_update_str_range(c_rng, check_s, 2, 2).unwrap_or(0 as u32);
+    c_rng = crc32::crc32_update_str_range(c_rng, check_s, 2, 6).unwrap_or(0 as u32);
+    c_rng = crc32::crc32_update_str_range(c_rng, check_s, 6, 9).unwrap_or(0 as u32);
+    assert(crc32::crc32_finish(c_rng) == want_123);
+
+    let mut c_buf = crc32::crc32_init();
+    c_buf = crc32::crc32_update_buf_range(c_buf, bin, 0, 1).unwrap_or(0 as u32);
+    c_buf = crc32::crc32_update_buf_range(c_buf, bin, 1, 1).unwrap_or(0 as u32);
+    c_buf = crc32::crc32_update_buf_range(c_buf, bin, 1, 128).unwrap_or(0 as u32);
+    c_buf = crc32::crc32_update_buf_range(c_buf, bin, 128, 256).unwrap_or(0 as u32);
+    assert(crc32::crc32_finish(c_buf) == want_bin);
+    passed += 4;
+
+    // 5. High-byte masking prevents sign extension for negative i32 inputs.
+    let init = crc32::crc32_init();
+    assert(crc32::crc32_update_byte(init, -1) == crc32::crc32_update_byte(init, 255));
+    passed += 1;
+
+    // 6. Error handling: bad Buf handle and out-of-bounds ranges.
+    let bad = buf_new(-5);
+    assert(is_err_code_u32(crc32::crc32_buf(bad), 5));
+    assert(is_err_code_u32(crc32::crc32_update_buf(init, bad), 5));
+    assert(is_err_code_u32(crc32::crc32_update_buf_range(init, bad, 0, 0), 5));
+
+    let three = buf_new(4);
+    defer { three.free(); }
+    three.push(97); three.push(98); three.push(99);
+    assert(is_err_code_u32(crc32::crc32_update_buf_range(init, three, -1, 1), 4));
+    assert(is_err_code_u32(crc32::crc32_update_buf_range(init, three, 2, 1), 4));
+    assert(is_err_code_u32(crc32::crc32_update_buf_range(init, three, 0, 4), 4));
+    assert(is_err_code_u32(crc32::crc32_update_str_range(init, "abc", -1, 1), 4));
+    assert(is_err_code_u32(crc32::crc32_update_str_range(init, "abc", 2, 1), 4));
+    assert(is_err_code_u32(crc32::crc32_update_str_range(init, "abc", 0, 4), 4));
+    passed += 9;
+
+    // 7. 100-iteration auto-Drop stress loop (String auto-freed, Buf deferred).
+    for i in 0..100 {
+        run_stress_iter(i);
+    }
+    passed += 1;
+
+    print_str("crc32_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

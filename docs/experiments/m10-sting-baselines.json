@@ -1,0 +1,233 @@
+{
+  "date": "2026-12-21",
+  "official": true,
+  "shell_in_timed_path": false,
+  "timer": "time.perf_counter_ns",
+  "timer_language": "Python 3.12.10",
+  "timer_note": "Python 3.12 on Windows implements time.perf_counter via QueryPerformanceCounter. subprocess.run with a list and shell=False starts the .exe with CreateProcess. cmd.exe is not on the timer path. sting's compile pipeline itself calls cmd.exe to run vcvars64.bat and cl.exe; that inner shell is part of the compile workload.",
+  "runs": 21,
+  "warmup_excluded": 1,
+  "median_definition": "middle value of the sorted sample; the run count is odd, so the median is an observed sample",
+  "variance_definition": "sample variance with Bessel correction, sum((x-mean)^2)/(n-1), unit nanoseconds squared",
+  "host": {
+    "os": "nt",
+    "arch": "AMD64"
+  },
+  "sting": {
+    "path": "C:\\Users\\Crusher\\Desktop\\Sting\\compiler\\target\\debug\\sting.exe",
+    "profile": "debug",
+    "size_bytes": 1113088,
+    "build_command": "cd compiler; $env:CARGO_BUILD_JOBS=\"1\"; cargo build --jobs 1",
+    "build_note": "Untimed. cargo reported Finished dev profile in 0.04s (already built). No compiler/target/release/sting.exe was present."
+  },
+  "source": {
+    "path": "C:\\Users\\Crusher\\Desktop\\Sting\\examples\\return_42.sting",
+    "text": "fn main() -> i32 {\n    return 42;\n}\n"
+  },
+  "workloads": [
+    {
+      "name": "hello_compile_sting_cold",
+      "class": "compile",
+      "baseline": "sting",
+      "command": [
+        "C:\\Users\\Crusher\\Desktop\\Sting\\compiler\\target\\debug\\sting.exe",
+        "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-measure\\work\\cold\\return_42.sting",
+        "-o",
+        "return-sting-{n}.exe"
+      ],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-measure\\work\\cold",
+      "notes": "User-visible compile of examples/return_42.sting: sting.exe plus the cl.exe link that sting shells out to. Each sample writes a distinct return-sting-{n}.exe so the whole-source-v2 sidecar cannot hit. A cache hit aborts the series. Stdout and stderr are piped. The warmup binary is run once, untimed, and must exit 42.",
+      "n": 21,
+      "warmup_ns": [
+        3796784400
+      ],
+      "warmup_reused": [
+        false
+      ],
+      "samples_reused": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "expect_reuse": false,
+      "median_ns": 3389156600,
+      "mean_ns": 3450858990.4761906,
+      "sample_variance_ns2": 2.2391142440441904e+16,
+      "sample_stddev_ns": 149636701.51551023,
+      "min_ns": 3309686900,
+      "max_ns": 3852126500,
+      "samples_ns": [
+        3453792200,
+        3418114400,
+        3360661500,
+        3390627800,
+        3316957900,
+        3434867200,
+        3372781700,
+        3333765400,
+        3309686900,
+        3353200000,
+        3326119200,
+        3587805600,
+        3389156600,
+        3339077400,
+        3365446600,
+        3378882100,
+        3621788300,
+        3852126500,
+        3609501100,
+        3510460600,
+        3743219800
+      ]
+    },
+    {
+      "name": "hello_compile_sting_warm",
+      "class": "compile",
+      "baseline": "sting",
+      "command": [
+        "C:\\Users\\Crusher\\Desktop\\Sting\\compiler\\target\\debug\\sting.exe",
+        "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-measure\\work\\warm\\return_42.sting",
+        "-o",
+        "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-measure\\work\\warm\\return-sting-warm.exe"
+      ],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-measure\\work\\warm",
+      "notes": "Same source and -o path as an untimed seed compile. Every timed run must print 'note: incremental: reused' on stderr. A miss aborts the series so a cold compile cannot be labeled warm. sting still starts and fingerprints source plus the compiler binary; cl.exe is not invoked on a hit. The warmup binary is run once, untimed, and must exit 42.",
+      "n": 21,
+      "warmup_ns": [
+        26772800
+      ],
+      "warmup_reused": [
+        true
+      ],
+      "samples_reused": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "expect_reuse": true,
+      "median_ns": 22923300,
+      "mean_ns": 23049928.57142857,
+      "sample_variance_ns2": 2618254529142.857,
+      "sample_stddev_ns": 1618102.1380440905,
+      "min_ns": 21040100,
+      "max_ns": 26473100,
+      "samples_ns": [
+        24354700,
+        23403000,
+        26473100,
+        25669600,
+        25280500,
+        22080300,
+        24265700,
+        23730000,
+        21670300,
+        21606600,
+        21583100,
+        21221700,
+        24405300,
+        22923300,
+        23290600,
+        21703100,
+        21848200,
+        24231200,
+        21693600,
+        21040100,
+        21574500
+      ]
+    },
+    {
+      "name": "process_startup_sting",
+      "class": "serial",
+      "baseline": "sting",
+      "command": [
+        "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-measure\\work\\startup\\return_42.exe"
+      ],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-measure\\work\\startup",
+      "notes": "Wall time of the already-built return_42.exe, from perf_counter_ns before CreateProcess until the child is reaped. Build is not a sample. One untimed functional spawn checks exit 42, then one warmup spawn is excluded, then the measured spawns run. Standard I/O is null. This is process lifetime of a program that returns 42, not kernel process-creation latency alone. Phase 0 startup programs were empty main with exit 0.",
+      "n": 21,
+      "warmup_ns": [
+        22776900
+      ],
+      "median_ns": 11459000,
+      "mean_ns": 12401638.095238095,
+      "sample_variance_ns2": 7804983740476.19,
+      "sample_stddev_ns": 2793740.0989491115,
+      "min_ns": 10342800,
+      "max_ns": 22632600,
+      "samples_ns": [
+        13243500,
+        11022500,
+        13318100,
+        16717800,
+        13002700,
+        12210100,
+        11642000,
+        11286400,
+        12988200,
+        13432200,
+        22632600,
+        12182600,
+        10841600,
+        10342800,
+        10777500,
+        10945800,
+        10393100,
+        10428000,
+        10473600,
+        11459000,
+        11094300
+      ]
+    }
+  ],
+  "startup_binary_dependents": [
+    {
+      "name": "return_42.exe",
+      "dumpbin": "Dump of file C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-m10-measure\\work\\startup\\return_42.exe\n\nFile Type: EXECUTABLE IMAGE\n\n  Image has the following dependencies:\n\n    KERNEL32.dll\n\n  Summary\n\n        2000 .data\n        1000 .fptable\n        1000 .pdata\n        A000 .rdata\n        1000 .reloc\n        F000 .text"
+    }
+  ],
+  "phase0_source": "C:\\Users\\Crusher\\Desktop\\Sting\\docs\\experiments\\phase-0-baselines.md",
+  "phase0_medians_ns": {
+    "hello_compile_rust": 602525000,
+    "hello_compile_go": 1271478900,
+    "hello_compile_c": 327195800,
+    "process_startup_rust": 10390000,
+    "process_startup_go": 13774500,
+    "process_startup_c": 10215600
+  }
+}

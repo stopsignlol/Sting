@@ -1,0 +1,33 @@
+// Compile with Stage 2, then run with ASan, UBSan and leak detection.
+fn id<T>(x: T) -> T { return x; }
+
+fn make_vec() -> Option<Vec<i32>> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(7);
+    return Some(v);
+}
+
+fn early() -> i32 {
+    if let Some(s) = env_get("PATH") { return s.len(); }
+    return 0;
+}
+
+fn main() -> i32 {
+    for i in 0..32 {
+        assert(early() > 0);
+        if let Ok(text) = file_read_str("compiler/tests/stage2_owned.sting") {
+            assert(text.len() > 0);
+        } else { return 1; }
+        if let Some(v) = make_vec() {
+            assert(v.len() == 1);
+            assert(v[0] == 7);
+        } else { return 2; }
+        let a = id(String::from("abc"));
+        let b = id::<String>(String::from("defg"));
+        assert(a.len() + b.len() == 7);
+        if let Some(s) = Some(String::from("xyz")) { assert(s.len() == 3); }
+        let n = if let Some(t) = env_get("PATH") { t.len() } else { 0 };
+        assert(n > i - i);
+    }
+    return 0;
+}

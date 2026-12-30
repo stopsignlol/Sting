@@ -1,0 +1,1192 @@
+{
+  "utc": "2026-12-29T20:02:38.861875+00:00",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+  "cpu": "Intel(R) Core(TM) i7-9700 CPU @ 3.00GHz",
+  "affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "versions": {
+    "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "sting": "sting 0.1.0"
+  },
+  "compiler_bytes": 10042016,
+  "compiler_sha256": "a01b0a0a83a9907e1f5f726ec6a3d12057f45b4c6dbf80f7d244200f6055c05b",
+  "warmup": 3,
+  "samples": 31,
+  "random_seed": 104,
+  "commands": {
+    "hello-c": [
+      "gcc",
+      "-std=c11",
+      "-O3",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "workloads/hello/hello.c",
+      "-o",
+      "hello-c"
+    ],
+    "hello-rust": [
+      "rustc",
+      "--edition=2021",
+      "-Copt-level=3",
+      "-Coverflow-checks=yes",
+      "workloads/hello/hello.rs",
+      "-o",
+      "hello-rust"
+    ],
+    "hello-sting": [
+      "/tmp/sting-review.OJsBOxSi/compiler/target/release/sting",
+      "--release",
+      "workloads/hello/hello.sting",
+      "-o",
+      "hello-sting"
+    ],
+    "compute-c": [
+      "gcc",
+      "-std=c11",
+      "-O3",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "workloads/compute/compute_checked.c",
+      "-o",
+      "compute-c"
+    ],
+    "compute-rust": [
+      "rustc",
+      "--edition=2021",
+      "-Copt-level=3",
+      "-Coverflow-checks=yes",
+      "workloads/compute/compute_checked.rs",
+      "-o",
+      "compute-rust"
+    ],
+    "compute-sting": [
+      "/tmp/sting-review.OJsBOxSi/compiler/target/release/sting",
+      "--release",
+      "workloads/compute/compute.sting",
+      "-o",
+      "compute-sting"
+    ]
+  },
+  "source_sha256": {
+    "hello-c": "ed0cf8a633c35e06ec9e84458feab51af43aeba795f9c5a77af5e35faf3d2b51",
+    "hello-rust": "298794d0d154cfe0dbb5300cf586d754b04d74713511aae9b682ac56074f91d6",
+    "hello-sting": "b450c22f099b451578f838c1b19c0543947e5349792b8898e54f84ee30a18c3f",
+    "compute-c": "783c565d39d98a35d2404c34600b9cb19f97f25d4059d43a39a4243370d512c3",
+    "compute-rust": "77a75697d5dff2e71db0d4c63245c95221035f0702b94d8fe87acd085a8de0bb",
+    "compute-sting": "a2dc57e6df2415a778c40a1216631375a95f8179fceac6826bbed92ded401a42"
+  },
+  "exe_bytes": {
+    "hello-c": 15776,
+    "hello-rust": 4485808,
+    "hello-sting": 15784,
+    "compute-c": 16272,
+    "compute-rust": 4492888,
+    "compute-sting": 16416
+  },
+  "measurements": {
+    "hello": {
+      "rounds": [
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "c",
+          "sting",
+          "rust"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "c",
+          "sting",
+          "rust"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ]
+      ],
+      "samples_ns": {
+        "c": [
+          348324,
+          339303,
+          343103,
+          320540,
+          334591,
+          373571,
+          286760,
+          326039,
+          365231,
+          328834,
+          358252,
+          401513,
+          357619,
+          354312,
+          289109,
+          326560,
+          463833,
+          321712,
+          375675,
+          328867,
+          320663,
+          355399,
+          282715,
+          281052,
+          367426,
+          372456,
+          372584,
+          334180,
+          325850,
+          365361,
+          325730
+        ],
+        "rust": [
+          448004,
+          442810,
+          440128,
+          429476,
+          402068,
+          516007,
+          457734,
+          450298,
+          476604,
+          441853,
+          442812,
+          434493,
+          437715,
+          486444,
+          445567,
+          451951,
+          434899,
+          436898,
+          479775,
+          429051,
+          470288,
+          443297,
+          428022,
+          542671,
+          481663,
+          440414,
+          441197,
+          482554,
+          447008,
+          472675,
+          444253
+        ],
+        "sting": [
+          340158,
+          282483,
+          368738,
+          352284,
+          285588,
+          344875,
+          322196,
+          328806,
+          350738,
+          307826,
+          333064,
+          337193,
+          282368,
+          341108,
+          319890,
+          433121,
+          373079,
+          336900,
+          427345,
+          367838,
+          342888,
+          376458,
+          348354,
+          360273,
+          342921,
+          349437,
+          335596,
+          335577,
+          376006,
+          326636,
+          370858
+        ]
+      },
+      "median_ms": {
+        "c": 0.339303,
+        "rust": 0.444253,
+        "sting": 0.342888
+      },
+      "p95_ms": {
+        "c": 0.401513,
+        "rust": 0.516007,
+        "sting": 0.427345
+      }
+    },
+    "compute_3000": {
+      "rounds": [
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "c",
+          "sting",
+          "rust"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ]
+      ],
+      "samples_ns": {
+        "c": [
+          1219694,
+          1173655,
+          1215000,
+          1224335,
+          1212186,
+          1227064,
+          1212480,
+          1216195,
+          1223705,
+          1255436,
+          1210465,
+          1206552,
+          1187656,
+          1213345,
+          1194732,
+          1182761,
+          1217976,
+          1215805,
+          1190434,
+          1198773,
+          1197717,
+          1260450,
+          1236124,
+          1191004,
+          1187755,
+          1177880,
+          1194666,
+          1170274,
+          1223260,
+          1181432,
+          1195115
+        ],
+        "rust": [
+          1437993,
+          1442193,
+          1436022,
+          1377305,
+          1433181,
+          1424309,
+          1427643,
+          1381364,
+          1437105,
+          1383706,
+          1383682,
+          1374905,
+          1420524,
+          1412149,
+          1394699,
+          1405901,
+          1370079,
+          1378123,
+          1415572,
+          1371233,
+          1384508,
+          1381551,
+          1434915,
+          1365198,
+          1388491,
+          1360845,
+          1365620,
+          1370737,
+          1360656,
+          1359036,
+          1386552
+        ],
+        "sting": [
+          1082832,
+          1087407,
+          1076865,
+          1086080,
+          1085431,
+          1095933,
+          1093119,
+          1069313,
+          1084382,
+          1076496,
+          1083799,
+          1109721,
+          1080933,
+          1081604,
+          1074455,
+          1076304,
+          1123043,
+          1069926,
+          1078041,
+          1082206,
+          1089648,
+          1078347,
+          1079893,
+          1083662,
+          1060114,
+          1078063,
+          1063134,
+          1057731,
+          1063167,
+          1069977,
+          1062798
+        ]
+      },
+      "median_ms": {
+        "c": 1.210465,
+        "rust": 1.384508,
+        "sting": 1.079893
+      },
+      "p95_ms": {
+        "c": 1.255436,
+        "rust": 1.437993,
+        "sting": 1.109721
+      }
+    },
+    "compute_25000": {
+      "rounds": [
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "rust",
+          "c",
+          "sting"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "c",
+          "sting",
+          "rust"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "c",
+          "sting",
+          "rust"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "c",
+          "rust",
+          "sting"
+        ],
+        [
+          "sting",
+          "rust",
+          "c"
+        ],
+        [
+          "rust",
+          "sting",
+          "c"
+        ],
+        [
+          "sting",
+          "c",
+          "rust"
+        ],
+        [
+          "c",
+          "sting",
+          "rust"
+        ],
+        [
+          "c",
+          "sting",
+          "rust"
+        ]
+      ],
+      "samples_ns": {
+        "c": [
+          36708958,
+          36911860,
+          36726308,
+          37810760,
+          37739546,
+          36962174,
+          36579513,
+          36542604,
+          36711546,
+          36739202,
+          36610503,
+          36777272,
+          36552847,
+          36629814,
+          36681513,
+          36597526,
+          36789072,
+          36612478,
+          36516663,
+          36768490,
+          36692484,
+          36522434,
+          36781236,
+          36777431,
+          36613517,
+          36606443,
+          36653876,
+          36668817,
+          36678335,
+          36490144,
+          36632153
+        ],
+        "rust": [
+          35284231,
+          35516791,
+          38310846,
+          36254148,
+          36353516,
+          36156976,
+          35183432,
+          35166157,
+          35014576,
+          35056577,
+          35060402,
+          35153462,
+          35134901,
+          35260182,
+          35205709,
+          35291507,
+          35140119,
+          35103075,
+          35102177,
+          35035361,
+          35084458,
+          35158696,
+          34892597,
+          35073104,
+          35063534,
+          35040116,
+          35076512,
+          34926361,
+          34915433,
+          35124009,
+          35150106
+        ],
+        "sting": [
+          29392847,
+          29342817,
+          29992733,
+          30303631,
+          30388685,
+          30280282,
+          29563712,
+          29411586,
+          29478734,
+          29916145,
+          29407655,
+          29459510,
+          29442180,
+          29481078,
+          29371978,
+          29700206,
+          29390284,
+          29499857,
+          29476875,
+          29522451,
+          29393954,
+          29463295,
+          29413364,
+          29547291,
+          29372003,
+          29581689,
+          29450856,
+          29374132,
+          29413234,
+          29617588,
+          29542326
+        ]
+      },
+      "median_ms": {
+        "c": 36.678335,
+        "rust": 35.134901,
+        "sting": 29.476875
+      },
+      "p95_ms": {
+        "c": 37.739546,
+        "rust": 36.353516,
+        "sting": 30.303631
+      }
+    },
+    "compute_edit_build": {
+      "rounds": [
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "cache",
+          "whole"
+        ],
+        [
+          "whole",
+          "cache"
+        ],
+        [
+          "cache",
+          "whole"
+        ]
+      ],
+      "samples_ns": {
+        "whole": [
+          56443565,
+          56172416,
+          56326436,
+          56225729,
+          55638991,
+          56392131,
+          56200421,
+          56472745,
+          56316769,
+          56430407,
+          56403176,
+          56450694,
+          56096338,
+          56945043,
+          276629172,
+          56488665,
+          56316704,
+          56114619,
+          56425248,
+          56379351,
+          56246022,
+          55807868,
+          56433945,
+          56211828,
+          56879583,
+          56226207,
+          55880341,
+          56325915,
+          56339822,
+          56427708,
+          55946859
+        ],
+        "cache": [
+          65209304,
+          65408836,
+          65721062,
+          65292347,
+          66867849,
+          65581673,
+          66651032,
+          66807947,
+          65311013,
+          66585442,
+          67056486,
+          66783929,
+          66657468,
+          65317879,
+          80056417,
+          67398101,
+          66484681,
+          65293258,
+          65376053,
+          65973393,
+          66472761,
+          66520788,
+          65393105,
+          65516529,
+          66376087,
+          66016742,
+          65478441,
+          65164576,
+          66092610,
+          65276171,
+          65223252
+        ]
+      },
+      "median_ms": {
+        "whole": 56.326436,
+        "cache": 65.973393
+      },
+      "p95_ms": {
+        "whole": 56.945043,
+        "cache": 67.398101
+      }
+    }
+  },
+  "verified_exit": {
+    "hello": 42,
+    "compute_500": 14,
+    "compute_3000": 190,
+    "compute_10000": 4,
+    "compute_25000": 194
+  },
+  "cache_log": [
+    "function cache: 0 hits, 8 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled",
+    "function cache: 7 hits, 1 compiled"
+  ],
+  "verified_edits": [
+    195,
+    196,
+    197,
+    198,
+    199,
+    200,
+    201,
+    202,
+    203,
+    204,
+    205,
+    206,
+    207,
+    208,
+    209,
+    210,
+    211,
+    212,
+    213,
+    214,
+    215,
+    216,
+    217,
+    218,
+    219,
+    220,
+    221,
+    222,
+    223,
+    224,
+    225,
+    226,
+    227,
+    228
+  ]
+}

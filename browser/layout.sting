@@ -1,0 +1,1868 @@
+//! Browser Track B2/B3/B4 - Pure-Sting CSS box-model layout engine & visual styles.
+//!
+//! Block, flex (row/column + gap), and inline-block layout on top of the B1 DOM
+//! (`dom.sting`). CSS inputs:
+//!   - `<style>` sheets: `*`, `tag`, `.class`, `#id`, compound selectors
+//!     (e.g. `div.card#hero`), and comma lists, with specificity ordering
+//!     (`#id` > `.class` > `tag` > `*`, source order tie-break);
+//!   - inline `style="..."` attributes, which override the sheets.
+//!
+//! Properties: `display` (`block` | `flex` | `inline-block` | `none`),
+//! `flex-direction` (`row` | `column`), `gap`, `width`, `height`, `margin`,
+//! `margin-top|right|bottom|left`, `padding` (+ sides), `border` (+ sides; the
+//! first length token is width, first color token is border color),
+//! `border-color`, `background-color`, `background` (color token), `color`
+//! (inherited), `font-size` (`px`, clamped 8..48, inherited; scales 5x7 glyphs
+//! 1x/2x/3x), `line-height` (`px`, inherited), `text-align` (`left` | `center`
+//! | `right`, inherited). Colors: `#RGB`, `#RRGGBB`, `transparent`, and core
+//! named colors. Units: `px` or unitless are px; `%` is supported for
+//! width/margin/padding/height/gap. Unknown declarations, negative lengths, and
+//! unsupported units are ignored.
+//!
+//! Layout: block stacking. Content width = explicit `width` (border-box,
+//! clamped to the containing content width) else fill; padding, border and
+//! margin on all four sides; explicit `height` else auto (block child margins
+//! + heights and wrapped text lines). Each text byte (spaces included)
+//! advances `font_w` px; wrapping is greedy at byte granularity (not
+//! word-aware) and every line counts `line_h` px. Leading whitespace of a
+//! line is ignored (no other whitespace collapsing); whitespace-only text
+//! nodes contribute no height. Margins do not collapse. Empty elements with auto
+//! height are 0 tall (plus chrome). `<head>`, `<script>`, `<style>` are never
+//! laid out; `display:none` skips a whole subtree. Children of `<html>` (else
+//! of the outermost `<body>`, else of the document node) are the viewport's
+//! stack children; the root container itself is not emitted as a box, so a
+//! document with `<html>` emits `<body>` as its top box, while a bare fragment
+//! emits its top-level elements.
+//!
+//! Box records are appended to `boxes_out` by `layout_compute`, 12 little-endian
+//! u27 fields per box (48 bytes, read with `layout_box_*`):
+//!   node, parent+1, depth, x, y, w, h, content_x, rel_y, content_w, content_h,
+//!   content_y
+//! `x/y/w/h` are the absolute border-box rectangle relative to the viewport;
+//! `rel_y` and `content_y` are relative to the parent's border-box top.
+//!
+//! Limits: MAX_BOXES boxes, MAX_CSS_BYTES per sheet/inline style, 10,000,000 px.
+//! Errors: 0 ok, -1 invalid arg, -2 limit, -3 alloc, -4 bad viewport.
+
+mod selector;
+
+fn MAX_CSS_BYTES() -> i32 { return 16384; }
+
+pub fn ERR_INVALID() -> i32 { return -1; }
+pub fn ERR_LIMIT() -> i32 { return -2; }
+pub fn ERR_ALLOC() -> i32 { return -3; }
+pub fn ERR_VIEWPORT() -> i32 { return -4; }
+
+pub fn MAX_BOXES() -> i32 { return 2048; }
+pub fn BOX_FIELDS() -> i32 { return 12; }
+pub fn STYLE_FIELDS() -> i32 { return 12; }
+pub fn DEFAULT_FONT_W() -> i32 { return 8; }
+pub fn DEFAULT_LINE_H() -> i32 { return 16; }
+pub fn DEFAULT_FONT_SIZE() -> i32 { return 12; }
+pub fn MIN_FONT_SIZE() -> i32 { return 8; }
+pub fn MAX_FONT_SIZE() -> i32 { return 48; }
+pub fn MAX_BORDER_WIDTH() -> i32 { return 16; }
+fn MAX_MATCHED_RULES() -> i32 { return 256; }
+fn RULE_STRIDE() -> i32 { return 20; }
+
+pub fn DISP_BLOCK() -> i32 { return 1; }
+pub fn DISP_NONE() -> i32 { return 2; }
+pub fn DISP_FLEX() -> i32 { return 3; }
+pub fn DISP_INLINE_BLOCK() -> i32 { return 4; }
+pub fn FLEX_ROW() -> i32 { return 0; }
+pub fn FLEX_COL() -> i32 { return 1; }
+pub fn ALIGN_LEFT() -> i32 { return 0; }
+pub fn ALIGN_CENTER() -> i32 { return 1; }
+pub fn ALIGN_RIGHT() -> i32 { return 2; }
+pub fn OVERFLOW_VISIBLE() -> i32 { return 0; }
+pub fn OVERFLOW_HIDDEN() -> i32 { return 1; }
+pub fn LIST_STYLE_NONE() -> i32 { return 0; }
+pub fn LIST_STYLE_DISC() -> i32 { return 1; }
+pub fn LIST_STYLE_SQUARE() -> i32 { return 2; }
+pub fn FK_NONE() -> i32 { return 0; }
+pub fn FK_PX() -> i32 { return 1; }
+pub fn FK_PCT() -> i32 { return 2; }
+pub fn FK_AUTO() -> i32 { return 3; }
+
+pub struct Inherit {
+    fg_rgb: i32,
+    font_size: i32,
+    text_align: i32,
+    has_line_h: i32,
+    line_h: i32,
+}
+
+pub struct Style {
+    display: i32,
+    flex_dir: i32,
+    gap_k: i32, gap_v: i32,
+    width_k: i32, width_v: i32,
+    height_k: i32, height_v: i32,
+    mt_k: i32, mt_v: i32, mr_k: i32, mr_v: i32, mb_k: i32, mb_v: i32, ml_k: i32, ml_v: i32,
+    pt_k: i32, pt_v: i32, pr_k: i32, pr_v: i32, pb_k: i32, pb_v: i32, pl_k: i32, pl_v: i32,
+    bt: i32, br: i32, bb: i32, bl: i32,
+    has_bg: i32, bg_rgb: i32,
+    has_fg: i32, fg_rgb: i32,
+    has_border_color: i32, border_rgb: i32,
+    font_size: i32,
+    has_line_h: i32, line_h: i32,
+    text_align: i32,
+    overflow: i32,
+    has_list_style: i32, list_style: i32,
+}
+
+pub struct Lowered {
+    visible: i32,
+    ml: i32,
+    bw: i32, bh: i32,
+    cx: i32, cy: i32,
+    cw: i32, ch: i32,
+    has_h: i32,
+    chrome_bottom: i32,
+}
+
+pub struct Layout {
+    boxes: Buf,
+    styles: Buf,
+    has_styles: i32,
+    ua_defaults: i32,
+    font_w: i32,
+    line_h: i32,
+    err: i32,
+}
+
+fn is_ws_i(ch: i32) -> i32 { return dom::ascii_is_ws(ch); }
+fn clamp_nonneg(v: i32) -> i32 {
+    if v < 0 { return 0; }
+    return v;
+}
+
+
+
+// ---- Box accessors (appended API) ----
+
+fn field_off(bi: i32, f: i32) -> i32 { return (bi * BOX_FIELDS() + f) * 4; }
+
+pub fn layout_box_count(boxes: Buf) -> i32 {
+    let n: i32 = buf_len(boxes);
+    if n < 0 { return -1; }
+    return (n / 4) / BOX_FIELDS();
+}
+pub fn layout_box_node(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 0)); }
+pub fn layout_box_parent(boxes: Buf, bi: i32) -> i32 {
+    return dom::buf_get_u32_le(boxes, field_off(bi, 1)) - 1;
+}
+pub fn layout_box_depth(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 2)); }
+pub fn layout_box_x(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 3)); }
+pub fn layout_box_y(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 4)); }
+pub fn layout_box_w(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 5)); }
+pub fn layout_box_h(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 6)); }
+pub fn layout_box_cx(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 7)); }
+pub fn layout_box_rel_y(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 8)); }
+pub fn layout_box_cw(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 9)); }
+pub fn layout_box_ch(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 10)); }
+pub fn layout_box_cy(boxes: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(boxes, field_off(bi, 11)); }
+
+// ---- Parallel visual style accessors (B3/B4) ----
+// Record layout (12 LE u27 fields = 48 bytes):
+//   0: flags (bit 0 = has_bg, bit 1 = has_border_color, bit 2 = overflow_hidden,
+//             bit 3 = list_bullet_disc, bit 4 = list_bullet_square)
+//   1: bg_rgb (0x00RRGGBB)
+//   2: fg_rgb (0x00RRGGBB, inherited)
+//   3: border_rgb (0x00RRGGBB, defaults to fg_rgb)
+//   4: bt, 5: br, 6: bb, 7: bl
+//   8: font_size (px, clamped 8..48)
+//   9: font_scale (1 / 2 / 3)
+//  10: text_align (0=left, 1=center, 2=right)
+//  11: eff_line_h (effective line height in px)
+
+pub fn clamp_font_size(fs: i32) -> i32 {
+    if fs < MIN_FONT_SIZE() { return MIN_FONT_SIZE(); }
+    if fs > MAX_FONT_SIZE() { return MAX_FONT_SIZE(); }
+    return fs;
+}
+
+pub fn clamp_border_width(bw: i32) -> i32 {
+    if bw < 0 { return 0; }
+    if bw > MAX_BORDER_WIDTH() { return MAX_BORDER_WIDTH(); }
+    return bw;
+}
+
+pub fn font_size_to_scale(fs: i32) -> i32 {
+    if fs >= 24 { return 3; }
+    if fs >= 16 { return 2; }
+    return 1;
+}
+
+fn eff_font_w(base_fw: i32, st: &Style) -> i32 {
+    return base_fw * font_size_to_scale(st.font_size);
+}
+
+fn eff_line_h(base_lh: i32, st: &Style) -> i32 {
+    if st.has_line_h == 1 && st.line_h > 0 { return st.line_h; }
+    return base_lh * font_size_to_scale(st.font_size);
+}
+
+fn default_inherit() -> Inherit {
+    return Inherit {
+        fg_rgb: 0,
+        font_size: DEFAULT_FONT_SIZE(),
+        text_align: ALIGN_LEFT(),
+        has_line_h: 0,
+        line_h: 0,
+    };
+}
+
+fn inherit_from_style(st: &Style) -> Inherit {
+    return Inherit {
+        fg_rgb: st.fg_rgb,
+        font_size: st.font_size,
+        text_align: st.text_align,
+        has_line_h: st.has_line_h,
+        line_h: st.line_h,
+    };
+}
+
+fn style_off(bi: i32, f: i32) -> i32 { return (bi * STYLE_FIELDS() + f) * 4; }
+
+pub fn layout_style_count(styles: Buf) -> i32 {
+    let n: i32 = buf_len(styles);
+    if n < 0 { return -1; }
+    return (n / 4) / STYLE_FIELDS();
+}
+pub fn layout_style_has_bg(styles: Buf, bi: i32) -> i32 {
+    let flags: i32 = dom::buf_get_u32_le(styles, style_off(bi, 0));
+    if flags < 0 { return 0; }
+    return flags & 1;
+}
+pub fn layout_style_bg(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 1)); }
+pub fn layout_style_fg(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 2)); }
+pub fn layout_style_border_color(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 3)); }
+pub fn layout_style_bt(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 4)); }
+pub fn layout_style_br(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 5)); }
+pub fn layout_style_bb(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 6)); }
+pub fn layout_style_bl(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 7)); }
+pub fn layout_style_font_size(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 8)); }
+pub fn layout_style_font_scale(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 9)); }
+pub fn layout_style_text_align(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 10)); }
+pub fn layout_style_line_h(styles: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(styles, style_off(bi, 11)); }
+pub fn layout_style_overflow(styles: Buf, bi: i32) -> i32 {
+    let flags: i32 = dom::buf_get_u32_le(styles, style_off(bi, 0));
+    if flags < 0 { return OVERFLOW_VISIBLE(); }
+    if (flags & 4) != 0 { return OVERFLOW_HIDDEN(); }
+    return OVERFLOW_VISIBLE();
+}
+pub fn layout_style_list_style(styles: Buf, bi: i32) -> i32 {
+    let flags: i32 = dom::buf_get_u32_le(styles, style_off(bi, 0));
+    if flags < 0 { return LIST_STYLE_NONE(); }
+    if (flags & 16) != 0 { return LIST_STYLE_SQUARE(); }
+    if (flags & 8) != 0 { return LIST_STYLE_DISC(); }
+    return LIST_STYLE_NONE();
+}
+
+fn append_style(ly: &mut Layout, st: &Style) -> i32 {
+    if ly.has_styles == 0 { return 0; }
+    let mut flags: i32 = 0;
+    if st.has_bg == 1 { flags = flags | 1; }
+    if st.has_border_color == 1 { flags = flags | 2; }
+    if st.overflow == OVERFLOW_HIDDEN() { flags = flags | 4; }
+    if st.list_style == LIST_STYLE_DISC() { flags = flags | 8; }
+    if st.list_style == LIST_STYLE_SQUARE() { flags = flags | 16; }
+    let mut bcol: i32 = st.fg_rgb;
+    if st.has_border_color == 1 { bcol = st.border_rgb; }
+    let fscale: i32 = font_size_to_scale(st.font_size);
+    let lh: i32 = eff_line_h(ly.line_h, st);
+    if dom::buf_push_u32_le(ly.styles, flags) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, st.bg_rgb) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, st.fg_rgb) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, bcol) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, st.bt) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, st.br) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, st.bb) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, st.bl) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, st.font_size) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, fscale) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, st.text_align) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    if dom::buf_push_u32_le(ly.styles, lh) != 0 { ly.err = ERR_LIMIT(); return -1; }
+    return 0;
+}
+
+fn set_field(ly: &mut Layout, bi: i32, f: i32, v: i32) -> i32 {
+    if v < 0 || v > 10000000 {
+        ly.err = ERR_LIMIT();
+        return ERR_LIMIT();
+    }
+    let rc: i32 = dom::buf_set_u32_le(ly.boxes, field_off(bi, f), v);
+    if rc != 0 { ly.err = rc; }
+    return rc;
+}
+
+fn append_box(ly: &mut Layout, node: i32, parent: i32, depth: i32) -> i32 {
+    if buf_len(ly.boxes) < 0 || layout_box_count(ly.boxes) >= MAX_BOXES() {
+        ly.err = ERR_LIMIT();
+        return -1;
+    }
+    let mut i: i32 = 0;
+    while i < BOX_FIELDS() {
+        let mut v: i32 = 0;
+        if i == 0 { v = node; }
+        if i == 1 { v = parent + 1; }
+        if i == 2 { v = depth; }
+        let rc: i32 = dom::buf_push_u32_le(ly.boxes, v);
+        if rc != 0 {
+            ly.err = ERR_ALLOC();
+            return -1;
+        }
+        i = i + 1;
+    }
+    return layout_box_count(ly.boxes) - 1;
+}
+
+// ---- CSS value parsing ----
+
+pub fn default_style() -> Style {
+    return Style {
+        display: DISP_BLOCK(),
+        flex_dir: FLEX_ROW(),
+        gap_k: FK_PX(), gap_v: 0,
+        width_k: FK_AUTO(), width_v: 0,
+        height_k: FK_AUTO(), height_v: 0,
+        mt_k: FK_PX(), mt_v: 0, mr_k: FK_PX(), mr_v: 0, mb_k: FK_PX(), mb_v: 0, ml_k: FK_PX(), ml_v: 0,
+        pt_k: FK_PX(), pt_v: 0, pr_k: FK_PX(), pr_v: 0, pb_k: FK_PX(), pb_v: 0, pl_k: FK_PX(), pl_v: 0,
+        bt: 0, br: 0, bb: 0, bl: 0,
+        has_bg: 0, bg_rgb: 0,
+        has_fg: 0, fg_rgb: 0,
+        has_border_color: 0, border_rgb: 0,
+        font_size: DEFAULT_FONT_SIZE(),
+        has_line_h: 0, line_h: 0,
+        text_align: ALIGN_LEFT(),
+        overflow: OVERFLOW_VISIBLE(),
+        has_list_style: 0, list_style: LIST_STYLE_NONE(),
+    };
+}
+
+// ---- CSS color parsing (B3) ----
+
+fn hex_val(ch: i32) -> i32 {
+    if ch >= 48 && ch <= 57 { return ch - 48; }
+    let lc: i32 = dom::ascii_lower(ch);
+    if lc >= 97 && lc <= 102 { return lc - 87; }
+    return -1;
+}
+
+// Parses `#RGB`, `#RRGGBB`, or core named CSS colors into 0x00RRGGBB.
+// Returns -1 if unrecognized/invalid.
+pub fn parse_css_color(d: &dom::Dom, s: str, is_pool: i32, src_off: i32, a: i32, b: i32) -> i32 {
+    let n: i32 = b - a;
+    if n <= 0 { return -1; }
+    if sd_byte(d, s, src_off, a) == 35 {
+        // '#'
+        if n == 4 {
+            let r: i32 = hex_val(sd_byte(d, s, src_off, a + 1));
+            let g: i32 = hex_val(sd_byte(d, s, src_off, a + 2));
+            let bl: i32 = hex_val(sd_byte(d, s, src_off, a + 3));
+            if r < 0 || g < 0 || bl < 0 { return -1; }
+            return (r * 17) * 65536 + (g * 17) * 256 + (bl * 17);
+        }
+        if n == 7 {
+            let r1: i32 = hex_val(sd_byte(d, s, src_off, a + 1));
+            let r0: i32 = hex_val(sd_byte(d, s, src_off, a + 2));
+            let g1: i32 = hex_val(sd_byte(d, s, src_off, a + 3));
+            let g0: i32 = hex_val(sd_byte(d, s, src_off, a + 4));
+            let b1: i32 = hex_val(sd_byte(d, s, src_off, a + 5));
+            let b0: i32 = hex_val(sd_byte(d, s, src_off, a + 6));
+            if r1 < 0 || r0 < 0 || g1 < 0 || g0 < 0 || b1 < 0 || b0 < 0 { return -1; }
+            return (r1 * 16 + r0) * 65536 + (g1 * 16 + g0) * 256 + (b1 * 16 + b0);
+        }
+        return -1;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "black") == 1 { return 0; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "white") == 1 { return 16777215; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "red") == 1 { return 16711680; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "green") == 1 { return 32768; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "blue") == 1 { return 255; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "gray") == 1 { return 8421504; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "grey") == 1 { return 8421504; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "yellow") == 1 { return 16776960; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "cyan") == 1 { return 65535; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "magenta") == 1 { return 16711935; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "orange") == 1 { return 16753920; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "navy") == 1 { return 128; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "silver") == 1 { return 12632256; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "maroon") == 1 { return 8388608; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "purple") == 1 { return 8388736; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "teal") == 1 { return 32896; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "olive") == 1 { return 8421376; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "lime") == 1 { return 65280; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "aqua") == 1 { return 65535; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "fuchsia") == 1 { return 16711935; }
+    return -1;
+}
+
+pub fn parse_color_str(s: str) -> i32 {
+    let mut d: dom::Dom = dom::dom_new_with_limits(1, 0, 1, 0);
+    let n: i32 = str_len(s);
+    let mut a: i32 = 0;
+    let mut b: i32 = n;
+    while a < b && is_space_i(str_byte(s, a)) == 1 { a = a + 1; }
+    while b > a && is_space_i(str_byte(s, b - 1)) == 1 { b = b - 1; }
+    let col: i32 = parse_css_color(&d, s, 0, -1, a, b);
+    let _f: i32 = dom::dom_free(&mut d);
+    return col;
+}
+
+
+fn is_space_i(ch: i32) -> i32 { return dom::ascii_is_ws(ch); }
+
+// Style text source: either DOM pool [off, off+len) or a str (off < 0).
+fn sd_byte(d: &dom::Dom, s: str, off: i32, i: i32) -> i32 {
+    if off >= 0 { return dom::pool_byte(d, off + i); }
+    return str_byte(s, i);
+}
+
+
+
+// eq_ci for a style source (pool slice when is_pool == 1, else a str).
+fn sd_eq_ci(d: &dom::Dom, s: str, is_pool: i32, src_off: i32, a: i32, b: i32, lit: str) -> i32 {
+    if b - a != str_len(lit) { return 0; }
+    let mut i: i32 = 0;
+    while a + i < b {
+        let ch: i32 = sd_byte(d, s, src_off, a + i);
+        if dom::ascii_lower(ch) != dom::ascii_lower(str_byte(lit, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Length token kinds: 0 other/invalid, 1 px, 2 pct, 3 auto.
+fn sd_len_kind(d: &dom::Dom, s: str, is_pool: i32, src_off: i32, a: i32, b: i32) -> i32 {
+    if b <= a { return 0; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "auto") == 1 { return FK_AUTO(); }
+    let mut p: i32 = a;
+    if sd_byte(d, s, src_off, p) == 43 { p = p + 1; }
+    if p >= b || dom::ascii_is_digit(sd_byte(d, s, src_off, p)) == 0 { return 0; }
+    while p < b && dom::ascii_is_digit(sd_byte(d, s, src_off, p)) == 1 { p = p + 1; }
+    if p == b { return FK_PX(); }
+    if b - p == 2 && dom::ascii_lower(sd_byte(d, s, src_off, p)) == 112
+        && dom::ascii_lower(sd_byte(d, s, src_off, p + 1)) == 120 {
+        return FK_PX();
+    }
+    if b - p == 1 && sd_byte(d, s, src_off, p) == 37 { return FK_PCT(); }
+    return 0;
+}
+
+fn sd_len_val(d: &dom::Dom, s: str, is_pool: i32, src_off: i32, a: i32, b: i32) -> i32 {
+    let mut p: i32 = a;
+    let mut v: i32 = 0;
+    while p < b && dom::ascii_is_digit(sd_byte(d, s, src_off, p)) == 1 {
+        if v < 10000000 { v = v * 10 + (sd_byte(d, s, src_off, p) - 48); }
+        p = p + 1;
+    }
+    return v;
+}
+
+// Splits [a, b) into whitespace tokens; stores (start, end) pairs into `spans`
+// (stride 8 bytes); returns the token count (at most 4).
+fn sd_tokens(d: &dom::Dom, s: str, is_pool: i32, src_off: i32, a: i32, b: i32, spans: Buf) -> i32 {
+    let _c: i32 = buf_clear(spans);
+    let mut p: i32 = a;
+    let mut n: i32 = 0;
+    while p < b && n < 4 {
+        while p < b && is_space_i(sd_byte(d, s, src_off, p)) == 1 { p = p + 1; }
+        if p >= b { break; }
+        let ts: i32 = p;
+        while p < b && is_space_i(sd_byte(d, s, src_off, p)) == 0 { p = p + 1; }
+        if dom::buf_push_u32_le(spans, ts) != 0 { return -1; }
+        if dom::buf_push_u32_le(spans, p) != 0 { return -1; }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn set_margin_side(st: &mut Style, side: i32, k: i32, v: i32) -> i32 {
+    if side == 0 { st.mt_k = k; st.mt_v = v; }
+    if side == 1 { st.mr_k = k; st.mr_v = v; }
+    if side == 2 { st.mb_k = k; st.mb_v = v; }
+    if side == 3 { st.ml_k = k; st.ml_v = v; }
+    return 0;
+}
+
+fn set_padding_side(st: &mut Style, side: i32, k: i32, v: i32) -> i32 {
+    if side == 0 { st.pt_k = k; st.pt_v = v; }
+    if side == 1 { st.pr_k = k; st.pr_v = v; }
+    if side == 2 { st.pb_k = k; st.pb_v = v; }
+    if side == 3 { st.pl_k = k; st.pl_v = v; }
+    return 0;
+}
+
+fn set_border_side(st: &mut Style, side: i32, v: i32) -> i32 {
+    let cv: i32 = clamp_border_width(v);
+    if side == 0 { st.bt = cv; }
+    if side == 1 { st.br = cv; }
+    if side == 2 { st.bb = cv; }
+    if side == 3 { st.bl = cv; }
+    return 0;
+}
+
+// kind: 0 margin, 1 padding, 2 border-top|right|bottom|left
+fn apply_side_longhand(d: &dom::Dom, st: &mut Style, kind: i32, side: i32, s: str, is_pool: i32,
+                       src_off: i32, vs: i32, ve: i32, spans: Buf) -> i32 {
+    if kind == 2 {
+        let n: i32 = sd_tokens(d, s, is_pool, src_off, vs, ve, spans);
+        let mut i: i32 = 0;
+        let mut got_w: i32 = 0;
+        let mut got_c: i32 = 0;
+        while i < n {
+            let ts: i32 = dom::buf_get_u32_le(spans, i * 8);
+            let te: i32 = dom::buf_get_u32_le(spans, i * 8 + 4);
+            if got_w == 0 && sd_len_kind(d, s, is_pool, src_off, ts, te) == FK_PX() {
+                set_border_side(st, side, sd_len_val(d, s, is_pool, src_off, ts, te));
+                got_w = 1;
+            } else if got_c == 0 {
+                let col: i32 = parse_css_color(d, s, is_pool, src_off, ts, te);
+                if col >= 0 {
+                    st.has_border_color = 1;
+                    st.border_rgb = col;
+                    got_c = 1;
+                }
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+    let lk: i32 = sd_len_kind(d, s, is_pool, src_off, vs, ve);
+    if lk == FK_NONE() || lk == FK_AUTO() { return 0; }
+    let lv: i32 = sd_len_val(d, s, is_pool, src_off, vs, ve);
+    if kind == 0 {
+        set_margin_side(st, side, lk, lv);
+    } else if kind == 1 {
+        set_padding_side(st, side, lk, lv);
+    }
+    return 0;
+}
+
+// kind: 0 margin, 1 padding, 2 border width (1..4 token CSS shorthand)
+fn apply_box_shorthand(d: &dom::Dom, st: &mut Style, kind: i32, s: str, is_pool: i32,
+                       src_off: i32, vs: i32, ve: i32, spans: Buf) -> i32 {
+    let n: i32 = sd_tokens(d, s, is_pool, src_off, vs, ve, spans);
+    if n < 1 || n > 4 { return 0; }
+    let mut k0: i32 = 1; let mut v0: i32 = 0;
+    let mut k1: i32 = 1; let mut v1: i32 = 0;
+    let mut k2: i32 = 1; let mut v2: i32 = 0;
+    let mut k3: i32 = 1; let mut v3: i32 = 0;
+    let mut idx: i32 = 0;
+    let mut ok: i32 = 1;
+    while idx < n && ok == 1 {
+        let ts: i32 = dom::buf_get_u32_le(spans, idx * 8);
+        let te: i32 = dom::buf_get_u32_le(spans, idx * 8 + 4);
+        let lk: i32 = sd_len_kind(d, s, is_pool, src_off, ts, te);
+        let lv: i32 = sd_len_val(d, s, is_pool, src_off, ts, te);
+        if lk == FK_NONE() || lk == FK_AUTO() { ok = 0; }
+        if kind == 2 && lk == FK_PCT() { ok = 0; }
+        if ok == 1 {
+            if idx == 0 { k0 = lk; v0 = lv; }
+            if idx == 1 { k1 = lk; v1 = lv; }
+            if idx == 2 { k2 = lk; v2 = lv; }
+            if idx == 3 { k3 = lk; v3 = lv; }
+            idx = idx + 1;
+        }
+    }
+    if ok == 0 { return 0; }
+    let mut m: i32 = 0;
+    while m < 4 {
+        let mut src: i32 = m;
+        if n == 1 { src = 0; }
+        if n == 2 {
+            if m == 2 || m == 3 { src = m - 2; }
+        }
+        if n == 3 {
+            if m == 3 { src = 1; }
+        }
+        let mut sk: i32 = 1;
+        let mut sv: i32 = 0;
+        if src == 0 { sk = k0; sv = v0; }
+        if src == 1 { sk = k1; sv = v1; }
+        if src == 2 { sk = k2; sv = v2; }
+        if src == 3 { sk = k3; sv = v3; }
+        if kind == 0 {
+            set_margin_side(st, m, sk, sv);
+        } else if kind == 1 {
+            set_padding_side(st, m, sk, sv);
+        } else {
+            if sk == FK_PX() { set_border_side(st, m, sv); }
+        }
+        m = m + 1;
+    }
+    return 0;
+}
+
+// `border: 2px solid red` - first length token sets width, first color token sets border color.
+fn apply_border_shorthand(d: &dom::Dom, st: &mut Style, s: str, is_pool: i32,
+                          src_off: i32, vs: i32, ve: i32, spans: Buf) -> i32 {
+    let n: i32 = sd_tokens(d, s, is_pool, src_off, vs, ve, spans);
+    let mut i: i32 = 0;
+    let mut got_w: i32 = 0;
+    let mut got_c: i32 = 0;
+    while i < n {
+        let ts: i32 = dom::buf_get_u32_le(spans, i * 8);
+        let te: i32 = dom::buf_get_u32_le(spans, i * 8 + 4);
+        if got_w == 0 && sd_len_kind(d, s, is_pool, src_off, ts, te) == FK_PX() {
+            let bw: i32 = sd_len_val(d, s, is_pool, src_off, ts, te);
+            set_border_side(st, 0, bw);
+            set_border_side(st, 1, bw);
+            set_border_side(st, 2, bw);
+            set_border_side(st, 3, bw);
+            got_w = 1;
+        } else if got_c == 0 {
+            let col: i32 = parse_css_color(d, s, is_pool, src_off, ts, te);
+            if col >= 0 {
+                st.has_border_color = 1;
+                st.border_rgb = col;
+                got_c = 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn side_of(d: &dom::Dom, s: str, is_pool: i32, src_off: i32, a: i32, b: i32) -> i32 {
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "top") == 1 { return 0; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "right") == 1 { return 1; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "bottom") == 1 { return 2; }
+    if sd_eq_ci(d, s, is_pool, src_off, a, b, "left") == 1 { return 3; }
+    return -1;
+}
+
+// Applies one `name: value` declaration in [start, end).
+fn apply_decl(d: &dom::Dom, st: &mut Style, s: str, is_pool: i32, src_off: i32,
+              start: i32, end: i32, spans: Buf) -> i32 {
+    let mut colon: i32 = -1;
+    let mut i: i32 = start;
+    while i < end {
+        if sd_byte(d, s, src_off, i) == 58 && colon < 0 { colon = i; }
+        i = i + 1;
+    }
+    if colon <= start || colon >= end - 1 { return 0; }
+    let mut ns: i32 = start;
+    let mut ne: i32 = colon;
+    while ns < ne && is_space_i(sd_byte(d, s, src_off, ns)) == 1 { ns = ns + 1; }
+    while ne > ns && is_space_i(sd_byte(d, s, src_off, ne - 1)) == 1 { ne = ne - 1; }
+    let mut vs: i32 = colon + 1;
+    let mut ve: i32 = end;
+    while vs < ve && is_space_i(sd_byte(d, s, src_off, vs)) == 1 { vs = vs + 1; }
+    while ve > vs && is_space_i(sd_byte(d, s, src_off, ve - 1)) == 1 { ve = ve - 1; }
+    if ne <= ns || ve <= vs { return 0; }
+
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "display") == 1 {
+        if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "none") == 1 {
+            st.display = DISP_NONE();
+        } else if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "flex") == 1 {
+            st.display = DISP_FLEX();
+        } else if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "inline-block") == 1 {
+            st.display = DISP_INLINE_BLOCK();
+        } else {
+            st.display = DISP_BLOCK();
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "flex-direction") == 1 {
+        if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "column") == 1 {
+            st.flex_dir = FLEX_COL();
+        } else if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "row") == 1 {
+            st.flex_dir = FLEX_ROW();
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "gap") == 1 {
+        let lk: i32 = sd_len_kind(d, s, is_pool, src_off, vs, ve);
+        if lk == FK_PX() || lk == FK_PCT() {
+            st.gap_k = lk;
+            st.gap_v = sd_len_val(d, s, is_pool, src_off, vs, ve);
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "text-align") == 1 {
+        if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "center") == 1 {
+            st.text_align = ALIGN_CENTER();
+        } else if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "right") == 1 {
+            st.text_align = ALIGN_RIGHT();
+        } else if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "left") == 1 {
+            st.text_align = ALIGN_LEFT();
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "font-size") == 1 {
+        let lk: i32 = sd_len_kind(d, s, is_pool, src_off, vs, ve);
+        if lk == FK_PX() {
+            st.font_size = clamp_font_size(sd_len_val(d, s, is_pool, src_off, vs, ve));
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "line-height") == 1 {
+        if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "normal") == 1 {
+            st.has_line_h = 0;
+            st.line_h = 0;
+        } else {
+            let lk: i32 = sd_len_kind(d, s, is_pool, src_off, vs, ve);
+            if lk == FK_PX() {
+                let lh: i32 = sd_len_val(d, s, is_pool, src_off, vs, ve);
+                if lh > 0 && lh <= 1000 {
+                    st.has_line_h = 1;
+                    st.line_h = lh;
+                }
+            }
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "width") == 1 {
+        let lk: i32 = sd_len_kind(d, s, is_pool, src_off, vs, ve);
+        if lk == FK_PX() || lk == FK_PCT() || lk == FK_AUTO() {
+            st.width_k = lk;
+            st.width_v = sd_len_val(d, s, is_pool, src_off, vs, ve);
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "height") == 1 {
+        let lk: i32 = sd_len_kind(d, s, is_pool, src_off, vs, ve);
+        if lk == FK_PX() || lk == FK_PCT() || lk == FK_AUTO() {
+            st.height_k = lk;
+            st.height_v = sd_len_val(d, s, is_pool, src_off, vs, ve);
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "margin") == 1 {
+        return apply_box_shorthand(d, st, 0, s, is_pool, src_off, vs, ve, spans);
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "padding") == 1 {
+        return apply_box_shorthand(d, st, 1, s, is_pool, src_off, vs, ve, spans);
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "border") == 1 {
+        return apply_border_shorthand(d, st, s, is_pool, src_off, vs, ve, spans);
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "border-width") == 1 {
+        return apply_box_shorthand(d, st, 2, s, is_pool, src_off, vs, ve, spans);
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "overflow") == 1 {
+        if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "hidden") == 1 {
+            st.overflow = OVERFLOW_HIDDEN();
+        } else if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "visible") == 1 {
+            st.overflow = OVERFLOW_VISIBLE();
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "list-style-type") == 1 {
+        if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "none") == 1 {
+            st.has_list_style = 1;
+            st.list_style = LIST_STYLE_NONE();
+        } else if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "disc") == 1 {
+            st.has_list_style = 1;
+            st.list_style = LIST_STYLE_DISC();
+        } else if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "square") == 1 {
+            st.has_list_style = 1;
+            st.list_style = LIST_STYLE_SQUARE();
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "list-style") == 1 {
+        let ntok: i32 = sd_tokens(d, s, is_pool, src_off, vs, ve, spans);
+        let mut ti: i32 = 0;
+        while ti < ntok {
+            let ts: i32 = dom::buf_get_u32_le(spans, ti * 8);
+            let te: i32 = dom::buf_get_u32_le(spans, ti * 8 + 4);
+            if sd_eq_ci(d, s, is_pool, src_off, ts, te, "none") == 1 {
+                st.has_list_style = 1;
+                st.list_style = LIST_STYLE_NONE();
+                return 0;
+            }
+            if sd_eq_ci(d, s, is_pool, src_off, ts, te, "disc") == 1 {
+                st.has_list_style = 1;
+                st.list_style = LIST_STYLE_DISC();
+                return 0;
+            }
+            if sd_eq_ci(d, s, is_pool, src_off, ts, te, "square") == 1 {
+                st.has_list_style = 1;
+                st.list_style = LIST_STYLE_SQUARE();
+                return 0;
+            }
+            ti = ti + 1;
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "border-color") == 1 {
+        let col: i32 = parse_css_color(d, s, is_pool, src_off, vs, ve);
+        if col >= 0 {
+            st.has_border_color = 1;
+            st.border_rgb = col;
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "background-color") == 1 {
+        if sd_eq_ci(d, s, is_pool, src_off, vs, ve, "transparent") == 1 {
+            st.has_bg = 0;
+        } else {
+            let col: i32 = parse_css_color(d, s, is_pool, src_off, vs, ve);
+            if col >= 0 {
+                st.has_bg = 1;
+                st.bg_rgb = col;
+            }
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "background") == 1 {
+        let ntok: i32 = sd_tokens(d, s, is_pool, src_off, vs, ve, spans);
+        let mut ti: i32 = 0;
+        while ti < ntok {
+            let ts: i32 = dom::buf_get_u32_le(spans, ti * 8);
+            let te: i32 = dom::buf_get_u32_le(spans, ti * 8 + 4);
+            if sd_eq_ci(d, s, is_pool, src_off, ts, te, "transparent") == 1 {
+                st.has_bg = 0;
+                return 0;
+            }
+            let col: i32 = parse_css_color(d, s, is_pool, src_off, ts, te);
+            if col >= 0 {
+                st.has_bg = 1;
+                st.bg_rgb = col;
+                return 0;
+            }
+            ti = ti + 1;
+        }
+        return 0;
+    }
+    if sd_eq_ci(d, s, is_pool, src_off, ns, ne, "color") == 1 {
+        let col: i32 = parse_css_color(d, s, is_pool, src_off, vs, ve);
+        if col >= 0 {
+            st.has_fg = 1;
+            st.fg_rgb = col;
+        }
+        return 0;
+    }
+    if ne - ns > 7 && sd_eq_ci(d, s, is_pool, src_off, ns, ns + 6, "margin") == 1
+        && sd_byte(d, s, src_off, ns + 6) == 45 {
+        let side: i32 = side_of(d, s, is_pool, src_off, ns + 7, ne);
+        if side >= 0 { return apply_side_longhand(d, st, 0, side, s, is_pool, src_off, vs, ve, spans); }
+    }
+    if ne - ns > 8 && sd_eq_ci(d, s, is_pool, src_off, ns, ns + 7, "padding") == 1
+        && sd_byte(d, s, src_off, ns + 7) == 45 {
+        let side: i32 = side_of(d, s, is_pool, src_off, ns + 8, ne);
+        if side >= 0 { return apply_side_longhand(d, st, 1, side, s, is_pool, src_off, vs, ve, spans); }
+    }
+    if ne - ns > 7 && sd_eq_ci(d, s, is_pool, src_off, ns, ns + 6, "border") == 1
+        && sd_byte(d, s, src_off, ns + 6) == 45 {
+        let side: i32 = side_of(d, s, is_pool, src_off, ns + 7, ne);
+        if side >= 0 { return apply_side_longhand(d, st, 2, side, s, is_pool, src_off, vs, ve, spans); }
+    }
+    return 0;
+}
+
+// Applies `name: value; ...` declarations in [start, end) (CSS `/* */` comments
+// skipped). is_pool == 1: text is the DOM pool slice starting at src_off;
+// else text is the `s` string.
+pub fn apply_decls_range(d: &dom::Dom, st: &mut Style, s: str, is_pool: i32, src_off: i32,
+                         start: i32, end: i32, spans: Buf) -> i32 {
+    // base >= 0 selects the DOM pool slice; base < 0 selects str_byte(s, ..).
+    let mut base: i32 = -1;
+    if is_pool == 1 { base = src_off; }
+    let mut i: i32 = start;
+    while i < end {
+        if i + 1 < end && sd_byte(d, s, base, i) == 47 && sd_byte(d, s, base, i + 1) == 42 {
+            let mut c: i32 = i + 2;
+            while c + 1 < end && (sd_byte(d, s, base, c) != 42 || sd_byte(d, s, base, c + 1) != 47) {
+                c = c + 1;
+            }
+            if c + 1 < end { i = c + 2; } else { i = end; }
+        } else {
+            let mut e: i32 = i;
+            while e < end && sd_byte(d, s, base, e) != 59 { e = e + 1; }
+            let _r: i32 = apply_decl(d, st, s, is_pool, base, i, e, spans);
+            i = e + 1;
+        }
+    }
+    return 0;
+}
+
+// Matches one simple/compound selector (`*`, `tag`, `#id`, `.class`, `tag.cls#id`)
+// in DOM pool [sheet_off+s, sheet_off+e) against `node`.
+// Returns specificity (`id*10000 + class*100 + tag`) or -1 if no match / unsupported.
+fn match_sheet_selector(d: &dom::Dom, node: i32, tag_off: i32, tag_len: i32,
+                        sheet_off: i32, s: i32, e: i32) -> i32 {
+    if e <= s { return -1; }
+    let mut p: i32 = s;
+    let mut spec: i32 = 0;
+    let mut saw_any: i32 = 0;
+    // Optional leading '*' or tag name
+    let first: i32 = dom::pool_byte(d, sheet_off + p);
+    if first == 42 {
+        saw_any = 1;
+        p = p + 1;
+    } else if dom::ascii_is_alpha(first) == 1 {
+        let ts: i32 = p;
+        while p < e && dom::ascii_is_tag_char(dom::pool_byte(d, sheet_off + p)) == 1 {
+            p = p + 1;
+        }
+        let tlen: i32 = p - ts;
+        if tlen != tag_len || tag_len <= 0 { return -1; }
+        let mut k: i32 = 0;
+        while k < tag_len {
+            if dom::ascii_lower(dom::pool_byte(d, sheet_off + ts + k)) != dom::pool_byte(d, tag_off + k) {
+                return -1;
+            }
+            k = k + 1;
+        }
+        spec = spec + 1;
+        saw_any = 1;
+    }
+    // Zero or more `#id` or `.class` suffixes
+    while p < e {
+        let ch: i32 = dom::pool_byte(d, sheet_off + p);
+        if ch == 35 || ch == 46 {
+            p = p + 1;
+            let ks: i32 = p;
+            while p < e && dom::ascii_is_ident_char(dom::pool_byte(d, sheet_off + p)) == 1 {
+                p = p + 1;
+            }
+            let klen: i32 = p - ks;
+            if klen <= 0 { return -1; }
+            if ch == 35 {
+                let aid: i32 = dom::node_find_attr(d, node, "id");
+                if aid < 0 { return -1; }
+                let vo: i32 = dom::attr_val_off(d, aid);
+                let vl: i32 = dom::attr_val_len(d, aid);
+                if vl != klen { return -1; }
+                let mut k: i32 = 0;
+                while k < klen {
+                    if dom::pool_byte(d, vo + k) != dom::pool_byte(d, sheet_off + ks + k) {
+                        return -1;
+                    }
+                    k = k + 1;
+                }
+                spec = spec + 10000;
+            } else {
+                let aid: i32 = dom::node_find_attr(d, node, "class");
+                if aid < 0 { return -1; }
+                let vo: i32 = dom::attr_val_off(d, aid);
+                let vl: i32 = dom::attr_val_len(d, aid);
+                if pool_slice_has_pool_token(d, vo, vl, sheet_off + ks, klen) != 1 {
+                    return -1;
+                }
+                spec = spec + 100;
+            }
+            saw_any = 1;
+        } else {
+            return -1;
+        }
+    }
+    if saw_any == 0 { return -1; }
+    return spec;
+}
+
+fn pool_slice_has_pool_token(d: &dom::Dom, off: i32, len: i32, tok_off: i32, tok_len: i32) -> i32 {
+    if tok_len <= 0 { return 0; }
+    let mut i: i32 = 0;
+    while i < len {
+        while i < len && dom::ascii_is_ws(dom::pool_byte(d, off + i)) == 1 { i = i + 1; }
+        let start: i32 = i;
+        while i < len && dom::ascii_is_ws(dom::pool_byte(d, off + i)) == 0 { i = i + 1; }
+        if i - start == tok_len {
+            let mut same: i32 = 1;
+            let mut k: i32 = 0;
+            while k < tok_len {
+                if dom::pool_byte(d, off + start + k) != dom::pool_byte(d, tok_off + k) {
+                    same = 0;
+                    break;
+                }
+                k = k + 1;
+            }
+            if same == 1 { return 1; }
+        }
+    }
+    return 0;
+}
+
+fn push_matched_rule(rules_buf: Buf, spec: i32, order: i32, sheet_off: i32, decl_s: i32, decl_e: i32) -> i32 {
+    let n: i32 = buf_len(rules_buf) / RULE_STRIDE();
+    if n >= MAX_MATCHED_RULES() { return 0; }
+    if dom::buf_push_u32_le(rules_buf, spec) != 0 { return 0; }
+    if dom::buf_push_u32_le(rules_buf, order) != 0 { return 0; }
+    if dom::buf_push_u32_le(rules_buf, sheet_off) != 0 { return 0; }
+    if dom::buf_push_u32_le(rules_buf, decl_s) != 0 { return 0; }
+    if dom::buf_push_u32_le(rules_buf, decl_e) != 0 { return 0; }
+    return 0;
+}
+
+fn skip_sheet_ws_and_comments(d: &dom::Dom, sheet_off: i32, pos: i32, end: i32) -> i32 {
+    let mut p: i32 = pos;
+    while p < end {
+        let ch: i32 = dom::pool_byte(d, sheet_off + p);
+        if is_space_i(ch) == 1 {
+            p = p + 1;
+        } else if p + 1 < end && ch == 47 && dom::pool_byte(d, sheet_off + p + 1) == 42 {
+            p = p + 2;
+            while p + 1 < end && (dom::pool_byte(d, sheet_off + p) != 42 || dom::pool_byte(d, sheet_off + p + 1) != 47) {
+                p = p + 1;
+            }
+            if p + 1 < end { p = p + 2; } else { p = end; }
+        } else {
+            return p;
+        }
+    }
+    return p;
+}
+
+// Scans `sel_list { decls }` blocks of one stylesheet (DOM pool slice at sheet_off)
+// and appends matching rule records into `rules_buf`. Returns next source order id.
+fn collect_sheet_rules(d: &dom::Dom, node: i32, tag_off: i32, tag_len: i32,
+                       sheet_off: i32, sheet_len: i32, order_in: i32, rules_buf: Buf) -> i32 {
+    let mut i: i32 = 0;
+    let mut order: i32 = order_in;
+    while i < sheet_len {
+        i = skip_sheet_ws_and_comments(d, sheet_off, i, sheet_len);
+        if i >= sheet_len { return order; }
+        let mut b: i32 = i;
+        while b < sheet_len && dom::pool_byte(d, sheet_off + b) != 123 {
+            if b + 1 < sheet_len && dom::pool_byte(d, sheet_off + b) == 47
+                && dom::pool_byte(d, sheet_off + b + 1) == 42 {
+                b = skip_sheet_ws_and_comments(d, sheet_off, b, sheet_len);
+            } else {
+                b = b + 1;
+            }
+        }
+        if b >= sheet_len { return order; }
+        let mut c: i32 = b + 1;
+        while c < sheet_len && dom::pool_byte(d, sheet_off + c) != 125 { c = c + 1; }
+        // Evaluate comma-separated selectors in [i, b); keep highest matching specificity
+        let mut best_spec: i32 = -1;
+        let mut seg: i32 = i;
+        while seg < b {
+            let mut comma: i32 = seg;
+            while comma < b && dom::pool_byte(d, sheet_off + comma) != 44 { comma = comma + 1; }
+            let mut ss: i32 = skip_sheet_ws_and_comments(d, sheet_off, seg, comma);
+            let mut se: i32 = comma;
+            while se > ss && is_space_i(dom::pool_byte(d, sheet_off + se - 1)) == 1 { se = se - 1; }
+            let sp: i32 = match_sheet_selector(d, node, tag_off, tag_len, sheet_off, ss, se);
+            if sp > best_spec { best_spec = sp; }
+            seg = comma + 1;
+        }
+        if best_spec >= 0 {
+            let _pr: i32 = push_matched_rule(rules_buf, best_spec, order, sheet_off, b + 1, c);
+        }
+        order = order + 1;
+        i = c + 1;
+    }
+    return order;
+}
+
+fn rule_less(rules_buf: Buf, a: i32, b: i32) -> i32 {
+    let sa: i32 = dom::buf_get_u32_le(rules_buf, a * RULE_STRIDE());
+    let sb: i32 = dom::buf_get_u32_le(rules_buf, b * RULE_STRIDE());
+    if sa != sb {
+        if sa < sb { return 1; }
+        return 0;
+    }
+    let oa: i32 = dom::buf_get_u32_le(rules_buf, a * RULE_STRIDE() + 4);
+    let ob: i32 = dom::buf_get_u32_le(rules_buf, b * RULE_STRIDE() + 4);
+    if oa < ob { return 1; }
+    return 0;
+}
+
+fn swap_rules(rules_buf: Buf, a: i32, b: i32) -> i32 {
+    let ao: i32 = a * RULE_STRIDE();
+    let bo: i32 = b * RULE_STRIDE();
+    let mut k: i32 = 0;
+    while k < 5 {
+        let va: i32 = dom::buf_get_u32_le(rules_buf, ao + k * 4);
+        let vb: i32 = dom::buf_get_u32_le(rules_buf, bo + k * 4);
+        let _r1: i32 = dom::buf_set_u32_le(rules_buf, ao + k * 4, vb);
+        let _r2: i32 = dom::buf_set_u32_le(rules_buf, bo + k * 4, va);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// Applies every `<style>` element's matching rules sorted by (specificity, order).
+fn apply_sheets(d: &dom::Dom, node: i32, spans: Buf, rules_buf: Buf, st: &mut Style) -> i32 {
+    let _cl: i32 = buf_clear(rules_buf);
+    let tag_off: i32 = dom::node_name_off(d, node);
+    let tag_len: i32 = dom::node_name_len(d, node);
+    let mut order: i32 = 0;
+    let mut cur: i32 = dom::next_in_subtree(d, 0, 0);
+    while cur >= 0 {
+        if dom::node_tag_eq(d, cur, "style") == 1 {
+            let fc: i32 = dom::node_first_child(d, cur);
+            if fc >= 0 && dom::node_val_len(d, fc) > 0 && dom::node_val_len(d, fc) <= MAX_CSS_BYTES() {
+                order = collect_sheet_rules(d, node, tag_off, tag_len, dom::node_val_off(d, fc),
+                                            dom::node_val_len(d, fc), order, rules_buf);
+            }
+        }
+        cur = dom::next_in_subtree(d, 0, cur);
+    }
+    let count: i32 = buf_len(rules_buf) / RULE_STRIDE();
+    // Insertion sort by (specificity asc, source order asc)
+    let mut i: i32 = 1;
+    while i < count {
+        let mut j: i32 = i;
+        while j > 0 && rule_less(rules_buf, j, j - 1) == 1 {
+            let _sw: i32 = swap_rules(rules_buf, j, j - 1);
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    let mut idx: i32 = 0;
+    while idx < count {
+        let ro: i32 = idx * RULE_STRIDE();
+        let soff: i32 = dom::buf_get_u32_le(rules_buf, ro + 8);
+        let ds: i32 = dom::buf_get_u32_le(rules_buf, ro + 12);
+        let de: i32 = dom::buf_get_u32_le(rules_buf, ro + 16);
+        let _r: i32 = apply_decls_range(d, st, "", 1, soff, ds, de, spans);
+        idx = idx + 1;
+    }
+    return 0;
+}
+
+// Applies the inline `style="..."` attribute of `node` (DOM pool slice).
+fn apply_inline(d: &dom::Dom, node: i32, spans: Buf, st: &mut Style) -> i32 {
+    let sid: i32 = dom::node_find_attr(d, node, "style");
+    if sid < 0 { return 0; }
+    let vlen: i32 = dom::attr_val_len(d, sid);
+    if vlen <= 0 || vlen > MAX_CSS_BYTES() { return 0; }
+    let _r: i32 = apply_decls_range(d, st, "", 1, dom::attr_val_off(d, sid), 0, vlen, spans);
+    return 0;
+}
+
+fn parent_is_ul(d: &dom::Dom, node: i32) -> i32 {
+    let p: i32 = dom::node_parent(d, node);
+    if p >= 0 && dom::node_tag_eq(d, p, "ul") == 1 { return 1; }
+    return 0;
+}
+
+// Default UA styles for semantic HTML elements (Track B5).
+// Applied BEFORE author `<style>` sheets and inline `style` when `ua_defaults == 1`.
+pub fn apply_ua_defaults(d: &dom::Dom, node: i32, st: &mut Style) -> i32 {
+    if dom::node_tag_eq(d, node, "h1") == 1 {
+        st.font_size = 24;
+        set_margin_side(st, 0, FK_PX(), 12);
+        set_margin_side(st, 2, FK_PX(), 8);
+        return 0;
+    }
+    if dom::node_tag_eq(d, node, "h2") == 1 {
+        st.font_size = 16;
+        set_margin_side(st, 0, FK_PX(), 10);
+        set_margin_side(st, 2, FK_PX(), 6);
+        return 0;
+    }
+    if dom::node_tag_eq(d, node, "p") == 1 {
+        set_margin_side(st, 0, FK_PX(), 8);
+        set_margin_side(st, 2, FK_PX(), 8);
+        return 0;
+    }
+    if dom::node_tag_eq(d, node, "ul") == 1 {
+        set_margin_side(st, 0, FK_PX(), 8);
+        set_margin_side(st, 2, FK_PX(), 8);
+        set_padding_side(st, 3, FK_PX(), 20);
+        return 0;
+    }
+    if dom::node_tag_eq(d, node, "li") == 1 {
+        set_margin_side(st, 0, FK_PX(), 2);
+        set_margin_side(st, 2, FK_PX(), 2);
+        return 0;
+    }
+    if dom::node_tag_eq(d, node, "a") == 1 {
+        st.has_fg = 1;
+        st.fg_rgb = 238; // #0000ee classic link blue
+        return 0;
+    }
+    if dom::node_tag_eq(d, node, "pre") == 1 {
+        set_margin_side(st, 0, FK_PX(), 8);
+        set_margin_side(st, 2, FK_PX(), 8);
+        set_padding_side(st, 0, FK_PX(), 6);
+        set_padding_side(st, 1, FK_PX(), 8);
+        set_padding_side(st, 2, FK_PX(), 6);
+        set_padding_side(st, 3, FK_PX(), 8);
+        st.has_bg = 1;
+        st.bg_rgb = 15857145; // #f1f5f9
+        st.font_size = 12;
+        return 0;
+    }
+    if dom::node_tag_eq(d, node, "code") == 1 {
+        st.has_bg = 1;
+        st.bg_rgb = 15857145; // #f1f5f9
+        st.font_size = 12;
+        return 0;
+    }
+    return 0;
+}
+
+fn compute_style_ex(d: &dom::Dom, node: i32, inh: &Inherit, ua_defaults: i32,
+                    spans: Buf, rules_buf: Buf) -> Style {
+    let mut st: Style = default_style();
+    st.fg_rgb = inh.fg_rgb;
+    st.font_size = inh.font_size;
+    st.text_align = inh.text_align;
+    st.has_line_h = inh.has_line_h;
+    st.line_h = inh.line_h;
+    if ua_defaults == 1 {
+        let _ua: i32 = apply_ua_defaults(d, node, &mut st);
+    }
+    if dom::node_tag_eq(d, node, "li") == 1 && parent_is_ul(d, node) == 1 {
+        st.list_style = LIST_STYLE_DISC();
+    }
+    let _r: i32 = apply_sheets(d, node, spans, rules_buf, &mut st);
+    let _r2: i32 = apply_inline(d, node, spans, &mut st);
+    return st;
+}
+
+fn compute_style(d: &dom::Dom, node: i32, inh: &Inherit, spans: Buf, rules_buf: Buf) -> Style {
+    return compute_style_ex(d, node, inh, 0, spans, rules_buf);
+}
+
+// Computes the resolved bottom margin (in px) of `node` inside containing width `cbw`.
+// Used by the rasterizer to advance text cursor past sibling block elements.
+pub fn node_margin_bottom_ex(d: &dom::Dom, node: i32, cbw: i32, ua_defaults: i32,
+                             spans: Buf, rules_buf: Buf) -> i32 {
+    let inh: Inherit = default_inherit();
+    let st: Style = compute_style_ex(d, node, &inh, ua_defaults, spans, rules_buf);
+    return clamp_nonneg(resolve_len(st.mb_k, st.mb_v, cbw));
+}
+
+pub fn node_margin_bottom(d: &dom::Dom, node: i32, cbw: i32, spans: Buf, rules_buf: Buf) -> i32 {
+    return node_margin_bottom_ex(d, node, cbw, 0, spans, rules_buf);
+}
+// ---- Layout ----
+
+fn is_skip_tag(d: &dom::Dom, node: i32) -> i32 {
+    if dom::node_tag_eq(d, node, "head") == 1 { return 1; }
+    if dom::node_tag_eq(d, node, "script") == 1 { return 1; }
+    if dom::node_tag_eq(d, node, "style") == 1 { return 1; }
+    return 0;
+}
+
+// Resolves length (px/pct) against a reference width.
+pub fn resolve_len(k: i32, v: i32, ref_w: i32) -> i32 {
+    if k == FK_PCT() { return (v * ref_w) / 100; }
+    return v;
+}
+
+// Wraps raw text at `max_w` px; returns line count (>= 1 for text with content).
+fn text_line_count(d: &dom::Dom, off: i32, len: i32, max_w: i32, font_w: i32) -> i32 {
+    let mut cur_w: i32 = 0;
+    let mut lines: i32 = 1;
+    let mut i: i32 = 0;
+    while i < len {
+        let ch: i32 = dom::pool_byte(d, off + i);
+        if is_ws_i(ch) == 1 {
+            if cur_w > 0 {
+                cur_w = cur_w + font_w;
+                if cur_w > max_w {
+                    lines = lines + 1;
+                    cur_w = 0;
+                }
+            }
+        } else {
+            if cur_w + font_w > max_w && cur_w > 0 {
+                lines = lines + 1;
+                cur_w = 0;
+            }
+            cur_w = cur_w + font_w;
+        }
+        i = i + 1;
+    }
+    return lines;
+}
+
+fn text_has_content(d: &dom::Dom, off: i32, len: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < len {
+        if is_ws_i(dom::pool_byte(d, off + i)) == 0 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Resolves a computed style against the containing block width (height
+// percentages treat the containing block height as indefinite -> auto).
+pub fn lower_style(st: &Style, cbw: i32) -> Lowered {
+    return lower_style_ex(st, cbw, 0, 0);
+}
+
+// Resolves a computed style against the containing block content box.
+// cbh_def == 1 means cbh is a definite containing block height.
+pub fn lower_style_ex(st: &Style, cbw: i32, cbh: i32, cbh_def: i32) -> Lowered {
+    if st.display == DISP_NONE() {
+        return Lowered { visible: 0, ml: 0, bw: 0, bh: 0, cx: 0, cy: 0, cw: 0, ch: 0, has_h: 0, chrome_bottom: 0 };
+    }
+    let m_l: i32 = clamp_nonneg(resolve_len(st.ml_k, st.ml_v, cbw));
+    let m_r: i32 = clamp_nonneg(resolve_len(st.mr_k, st.mr_v, cbw));
+    let m_t: i32 = clamp_nonneg(resolve_len(st.mt_k, st.mt_v, cbw));
+    let p_l: i32 = clamp_nonneg(resolve_len(st.pl_k, st.pl_v, cbw));
+    let p_r: i32 = clamp_nonneg(resolve_len(st.pr_k, st.pr_v, cbw));
+    let p_t: i32 = clamp_nonneg(resolve_len(st.pt_k, st.pt_v, cbw));
+    let p_b: i32 = clamp_nonneg(resolve_len(st.pb_k, st.pb_v, cbw));
+    let mut cw: i32 = cbw - m_l - m_r - st.bl - st.br - p_l - p_r;
+    if st.width_k == FK_PX() {
+        cw = st.width_v - st.bl - st.br - p_l - p_r;
+    }
+    if st.width_k == FK_PCT() {
+        cw = (st.width_v * cbw) / 100 - st.bl - st.br - p_l - p_r;
+    }
+    if cw < 0 { cw = 0; }
+    let cx: i32 = st.bl + p_l;
+    let cy: i32 = st.bt + p_t;
+    let chrome_bottom: i32 = p_b + st.bb;
+    let bw: i32 = st.bl + p_l + cw + p_r + st.br;
+    let mut has_h: i32 = 0;
+    let mut bh: i32 = 0;
+    let mut ch: i32 = 0;
+    if st.height_k == FK_PX() {
+        has_h = 1;
+        bh = st.height_v;
+        ch = clamp_nonneg(st.height_v - st.bt - st.bb - p_t - p_b);
+    }
+    if st.height_k == FK_PCT() && cbh_def == 1 {
+        has_h = 1;
+        bh = (st.height_v * cbh) / 100;
+        ch = clamp_nonneg(bh - st.bt - st.bb - p_t - p_b);
+    }
+    return Lowered { visible: 1, ml: m_l, bw: bw, bh: bh, cx: cx, cy: cy, cw: cw, ch: ch, has_h: has_h, chrome_bottom: chrome_bottom };
+}
+// Intrinsic single-line content width estimate for auto-width inline-block elements.
+fn measure_inline_block_content_w(d: &dom::Dom, node: i32, fw: i32, max_cw: i32) -> i32 {
+    let mut best: i32 = 0;
+    let mut cur: i32 = dom::node_first_child(d, node);
+    while cur >= 0 {
+        if dom::node_kind(d, cur) == dom::NODE_TEXT() {
+            let off: i32 = dom::node_val_off(d, cur);
+            let len: i32 = dom::node_val_len(d, cur);
+            if text_has_content(d, off, len) == 1 {
+                let mut i: i32 = 0;
+                let mut cur_w: i32 = 0;
+                let mut last_w: i32 = 0;
+                while i < len {
+                    let ch: i32 = dom::pool_byte(d, off + i);
+                    if is_ws_i(ch) == 1 {
+                        if cur_w > 0 { cur_w = cur_w + fw; }
+                    } else {
+                        cur_w = cur_w + fw;
+                        last_w = cur_w;
+                    }
+                    i = i + 1;
+                }
+                if last_w > best { best = last_w; }
+            }
+        }
+        cur = dom::node_next_sibling(d, cur);
+    }
+    if best > max_cw { return max_cw; }
+    return best;
+}
+
+// Lays out children of a `display: flex; flex-direction: row` container.
+fn layout_flex_row(ly: &mut Layout, d: &dom::Dom, container_node: i32, parent_box: i32, depth: i32,
+                   ox: i32, oy: i32, rel_base: i32, cw: i32, cbh: i32, cbh_def: i32,
+                   inh: &Inherit, gap_px: i32, spans: Buf, rules_buf: Buf) -> i32 {
+    // Pass 1: count visible items, auto-width items, fixed outer widths & margins.
+    let mut n_items: i32 = 0;
+    let mut n_auto: i32 = 0;
+    let mut fixed_sum: i32 = 0;
+    let mut auto_margin_sum: i32 = 0;
+    let mut cur: i32 = dom::node_first_child(d, container_node);
+    while cur >= 0 {
+        if dom::node_kind(d, cur) == dom::NODE_ELEMENT() && is_skip_tag(d, cur) == 0 {
+            let cst: Style = compute_style_ex(d, cur, inh, ly.ua_defaults, spans, rules_buf);
+            let clo: Lowered = lower_style_ex(&cst, cw, cbh, cbh_def);
+            if clo.visible == 1 {
+                let mr: i32 = clamp_nonneg(resolve_len(cst.mr_k, cst.mr_v, cw));
+                if cst.width_k == FK_PX() || cst.width_k == FK_PCT() {
+                    fixed_sum = fixed_sum + clo.ml + clo.bw + mr;
+                } else {
+                    auto_margin_sum = auto_margin_sum + clo.ml + mr;
+                    n_auto = n_auto + 1;
+                }
+                n_items = n_items + 1;
+            }
+        }
+        cur = dom::node_next_sibling(d, cur);
+    }
+    if n_items == 0 { return 0; }
+    let total_gap: i32 = gap_px * (n_items - 1);
+    let mut rem: i32 = cw - fixed_sum - auto_margin_sum - total_gap;
+    if rem < 0 { rem = 0; }
+    let mut auto_bw: i32 = 0;
+    let mut auto_rem: i32 = 0;
+    if n_auto > 0 {
+        auto_bw = rem / n_auto;
+        auto_rem = rem % n_auto;
+    }
+
+    // Pass 2: place flex items left-to-right separated by gap_px.
+    let mut cur_x: i32 = 0;
+    let mut max_h: i32 = 0;
+    let mut auto_idx: i32 = 0;
+    cur = dom::node_first_child(d, container_node);
+    while cur >= 0 {
+        if dom::node_kind(d, cur) == dom::NODE_ELEMENT() && is_skip_tag(d, cur) == 0 {
+            let cst: Style = compute_style_ex(d, cur, inh, ly.ua_defaults, spans, rules_buf);
+            let clo: Lowered = lower_style_ex(&cst, cw, cbh, cbh_def);
+            if clo.visible == 1 {
+                let mt: i32 = clamp_nonneg(resolve_len(cst.mt_k, cst.mt_v, cw));
+                let mb: i32 = clamp_nonneg(resolve_len(cst.mb_k, cst.mb_v, cw));
+                let mr: i32 = clamp_nonneg(resolve_len(cst.mr_k, cst.mr_v, cw));
+                let mut item_override_bw: i32 = -1;
+                if cst.width_k != FK_PX() && cst.width_k != FK_PCT() {
+                    item_override_bw = auto_bw;
+                    if auto_idx < auto_rem { item_override_bw = item_override_bw + 1; }
+                    auto_idx = auto_idx + 1;
+                }
+                let abs_x: i32 = ox + cur_x + clo.ml;
+                let abs_y: i32 = oy + mt;
+                let rel: i32 = rel_base + mt;
+                let bx: i32 = layout_element_ex(ly, d, cur, &cst, parent_box, depth, abs_x, abs_y, rel,
+                                                cw, cbh, cbh_def, item_override_bw, spans, rules_buf);
+                if ly.err != 0 { return max_h; }
+                if bx >= 0 {
+                    let bw_actual: i32 = layout_box_w(ly.boxes, bx);
+                    let bh_actual: i32 = layout_box_h(ly.boxes, bx);
+                    let tot_h: i32 = mt + bh_actual + mb;
+                    if tot_h > max_h { max_h = tot_h; }
+                    cur_x = cur_x + clo.ml + bw_actual + mr + gap_px;
+                }
+            }
+        }
+        cur = dom::node_next_sibling(d, cur);
+    }
+    return max_h;
+}
+
+// Lays out children of `container_node` stacked inside a content box at
+// absolute origin (ox, oy) whose top relative to the parent border box is
+// `rel_base`. Returns the total stacked height (0 if no content).
+fn layout_flow(ly: &mut Layout, d: &dom::Dom, container_node: i32, parent_box: i32, depth: i32,
+               ox: i32, oy: i32, rel_base: i32, cw: i32, cbh: i32, cbh_def: i32,
+               inh: &Inherit, is_flex_col: i32, gap_px: i32,
+               spans: Buf, rules_buf: Buf) -> i32 {
+    let mut y: i32 = 0;
+    let mut col_items: i32 = 0;
+    let mut in_inline_row: i32 = 0;
+    let mut row_x: i32 = 0;
+    let mut row_h: i32 = 0;
+    let c_fw: i32 = ly.font_w * font_size_to_scale(inh.font_size);
+    let mut c_lh: i32 = ly.line_h * font_size_to_scale(inh.font_size);
+    if inh.has_line_h == 1 && inh.line_h > 0 { c_lh = inh.line_h; }
+
+    let mut cur: i32 = dom::node_first_child(d, container_node);
+    while cur >= 0 {
+        let kind: i32 = dom::node_kind(d, cur);
+        if kind == dom::NODE_ELEMENT() && is_skip_tag(d, cur) == 0 {
+            let cst: Style = compute_style_ex(d, cur, inh, ly.ua_defaults, spans, rules_buf);
+            let clo: Lowered = lower_style_ex(&cst, cw, cbh, cbh_def);
+            if clo.visible == 1 {
+                let mt: i32 = clamp_nonneg(resolve_len(cst.mt_k, cst.mt_v, cw));
+                let mb: i32 = clamp_nonneg(resolve_len(cst.mb_k, cst.mb_v, cw));
+                let mr: i32 = clamp_nonneg(resolve_len(cst.mr_k, cst.mr_v, cw));
+                if cst.display == DISP_INLINE_BLOCK() && is_flex_col == 0 {
+                    let mut ib_override_bw: i32 = -1;
+                    let mut ib_bw: i32 = clo.bw;
+                    if cst.width_k != FK_PX() && cst.width_k != FK_PCT() {
+                        let c_chrome_w: i32 = cst.bl + cst.br
+                            + clamp_nonneg(resolve_len(cst.pl_k, cst.pl_v, cw))
+                            + clamp_nonneg(resolve_len(cst.pr_k, cst.pr_v, cw));
+                        let max_ib_cw: i32 = clamp_nonneg(cw - clo.ml - mr - c_chrome_w);
+                        let est_cw: i32 = measure_inline_block_content_w(d, cur, eff_font_w(ly.font_w, &cst), max_ib_cw);
+                        ib_bw = c_chrome_w + est_cw;
+                        ib_override_bw = ib_bw;
+                    }
+                    if in_inline_row == 1 && row_x > 0 && row_x + clo.ml + ib_bw + mr > cw {
+                        y = y + row_h;
+                        row_x = 0;
+                        row_h = 0;
+                    }
+                    let abs_x: i32 = ox + row_x + clo.ml;
+                    let abs_y: i32 = oy + y + mt;
+                    let rel: i32 = rel_base + y + mt;
+                    let bx: i32 = layout_element_ex(ly, d, cur, &cst, parent_box, depth, abs_x, abs_y, rel,
+                                                    cw, cbh, cbh_def, ib_override_bw, spans, rules_buf);
+                    if ly.err != 0 { return y; }
+                    if bx >= 0 {
+                        let bw_actual: i32 = layout_box_w(ly.boxes, bx);
+                        let bh_actual: i32 = layout_box_h(ly.boxes, bx);
+                        row_x = row_x + clo.ml + bw_actual + mr;
+                        let tot_h: i32 = mt + bh_actual + mb;
+                        if tot_h > row_h { row_h = tot_h; }
+                        in_inline_row = 1;
+                    }
+                } else {
+                    if in_inline_row == 1 {
+                        y = y + row_h;
+                        row_x = 0;
+                        row_h = 0;
+                        in_inline_row = 0;
+                    }
+                    if is_flex_col == 1 && col_items > 0 {
+                        y = y + gap_px;
+                    }
+                    let abs_x: i32 = ox + clo.ml;
+                    let abs_y: i32 = oy + y + mt;
+                    let rel: i32 = rel_base + y + mt;
+                    let bx: i32 = layout_element_ex(ly, d, cur, &cst, parent_box, depth, abs_x, abs_y, rel,
+                                                    cw, cbh, cbh_def, -1, spans, rules_buf);
+                    if ly.err != 0 { return y; }
+                    if bx >= 0 {
+                        y = y + mt + layout_box_h(ly.boxes, bx) + mb;
+                        col_items = col_items + 1;
+                    }
+                }
+            }
+        } else if kind == dom::NODE_TEXT() {
+            let off: i32 = dom::node_val_off(d, cur);
+            let len: i32 = dom::node_val_len(d, cur);
+            if text_has_content(d, off, len) == 1 {
+                if in_inline_row == 1 {
+                    y = y + row_h;
+                    row_x = 0;
+                    row_h = 0;
+                    in_inline_row = 0;
+                }
+                let lines: i32 = text_line_count(d, off, len, cw, c_fw);
+                y = y + lines * c_lh;
+            }
+        }
+        cur = dom::node_next_sibling(d, cur);
+    }
+    if in_inline_row == 1 {
+        y = y + row_h;
+    }
+    return y;
+}
+
+fn layout_element_ex(ly: &mut Layout, d: &dom::Dom, node: i32, st: &Style, parent: i32, depth: i32,
+                     abs_x: i32, abs_y: i32, rel: i32, cbw: i32, cbh: i32, cbh_def: i32,
+                     override_bw: i32, spans: Buf, rules_buf: Buf) -> i32 {
+    let mut lo: Lowered = lower_style_ex(st, cbw, cbh, cbh_def);
+    if lo.visible == 0 { return -1; }
+    if override_bw >= 0 {
+        let p_l: i32 = clamp_nonneg(resolve_len(st.pl_k, st.pl_v, cbw));
+        let p_r: i32 = clamp_nonneg(resolve_len(st.pr_k, st.pr_v, cbw));
+        let chrome_w: i32 = st.bl + p_l + p_r + st.br;
+        let new_cw: i32 = clamp_nonneg(override_bw - chrome_w);
+        lo.cw = new_cw;
+        lo.bw = chrome_w + new_cw;
+    }
+    let bx: i32 = append_box(ly, node, parent, depth);
+    if bx < 0 { return -1; }
+    if append_style(ly, st) != 0 { return -1; }
+    if set_field(ly, bx, 3, abs_x) != 0 { return -1; }
+    if set_field(ly, bx, 4, abs_y) != 0 { return -1; }
+    if set_field(ly, bx, 5, lo.bw) != 0 { return -1; }
+    if set_field(ly, bx, 7, lo.cx) != 0 { return -1; }
+    if set_field(ly, bx, 8, rel) != 0 { return -1; }
+    if set_field(ly, bx, 9, lo.cw) != 0 { return -1; }
+    if set_field(ly, bx, 11, lo.cy) != 0 { return -1; }
+    let child_abs_x: i32 = abs_x + lo.cx;
+    let child_abs_y: i32 = abs_y + lo.cy;
+    let child_rel: i32 = rel + lo.cy;
+    let child_inh: Inherit = inherit_from_style(st);
+    let mut content_h: i32 = 0;
+    let gap_px: i32 = clamp_nonneg(resolve_len(st.gap_k, st.gap_v, lo.cw));
+    if st.display == DISP_FLEX() && st.flex_dir == FLEX_ROW() {
+        content_h = layout_flex_row(ly, d, node, bx, depth + 1, child_abs_x, child_abs_y,
+                                    child_rel, lo.cw, lo.ch, lo.has_h, &child_inh, gap_px,
+                                    spans, rules_buf);
+    } else {
+        let mut is_flex_col: i32 = 0;
+        if st.display == DISP_FLEX() && st.flex_dir == FLEX_COL() { is_flex_col = 1; }
+        content_h = layout_flow(ly, d, node, bx, depth + 1, child_abs_x, child_abs_y,
+                                child_rel, lo.cw, lo.ch, lo.has_h, &child_inh,
+                                is_flex_col, gap_px, spans, rules_buf);
+    }
+    if ly.err != 0 { return -1; }
+    let mut final_ch: i32 = content_h;
+    let mut final_h: i32 = lo.cy + content_h + lo.chrome_bottom;
+    if lo.has_h == 1 {
+        final_ch = lo.ch;
+        final_h = lo.bh;
+    }
+    if set_field(ly, bx, 6, final_h) != 0 { return -1; }
+    if set_field(ly, bx, 10, final_ch) != 0 { return -1; }
+    return bx;
+}
+
+fn find_root_container(d: &dom::Dom) -> i32 {
+    let html: i32 = selector::first_match_str(d, "html");
+    if html >= 0 { return html; }
+    let body: i32 = selector::first_match_str(d, "body");
+    if body >= 0 { return body; }
+    return 0;
+}
+
+pub fn layout_compute(d: &dom::Dom, viewport_w: i32, viewport_h: i32, boxes_out: Buf) -> i32 {
+    return layout_compute_ex(d, viewport_w, viewport_h, boxes_out, DEFAULT_FONT_W(), DEFAULT_LINE_H());
+}
+
+pub fn layout_compute_ex(d: &dom::Dom, viewport_w: i32, viewport_h: i32, boxes_out: Buf,
+                         font_w: i32, line_h: i32) -> i32 {
+    return layout_compute_internal(d, viewport_w, viewport_h, boxes_out, boxes_out, 0, 0, font_w, line_h);
+}
+
+pub fn layout_compute_ua(d: &dom::Dom, viewport_w: i32, viewport_h: i32, boxes_out: Buf) -> i32 {
+    return layout_compute_internal(d, viewport_w, viewport_h, boxes_out, boxes_out, 0, 1,
+                                   DEFAULT_FONT_W(), DEFAULT_LINE_H());
+}
+
+pub fn layout_compute_styled(d: &dom::Dom, viewport_w: i32, viewport_h: i32,
+                             boxes_out: Buf, styles_out: Buf) -> i32 {
+    return layout_compute_styled_ex(d, viewport_w, viewport_h, boxes_out, styles_out,
+                                    DEFAULT_FONT_W(), DEFAULT_LINE_H());
+}
+
+pub fn layout_compute_styled_ex(d: &dom::Dom, viewport_w: i32, viewport_h: i32,
+                                boxes_out: Buf, styles_out: Buf,
+                                font_w: i32, line_h: i32) -> i32 {
+    if buf_len(styles_out) < 0 { return ERR_INVALID(); }
+    return layout_compute_internal(d, viewport_w, viewport_h, boxes_out, styles_out, 1, 0, font_w, line_h);
+}
+
+pub fn layout_compute_styled_ua(d: &dom::Dom, viewport_w: i32, viewport_h: i32,
+                                boxes_out: Buf, styles_out: Buf) -> i32 {
+    return layout_compute_styled_ua_ex(d, viewport_w, viewport_h, boxes_out, styles_out,
+                                       DEFAULT_FONT_W(), DEFAULT_LINE_H());
+}
+
+pub fn layout_compute_styled_ua_ex(d: &dom::Dom, viewport_w: i32, viewport_h: i32,
+                                   boxes_out: Buf, styles_out: Buf,
+                                   font_w: i32, line_h: i32) -> i32 {
+    if buf_len(styles_out) < 0 { return ERR_INVALID(); }
+    return layout_compute_internal(d, viewport_w, viewport_h, boxes_out, styles_out, 1, 1, font_w, line_h);
+}
+
+fn layout_compute_internal(d: &dom::Dom, viewport_w: i32, viewport_h: i32,
+                           boxes_out: Buf, styles_out: Buf, has_styles: i32,
+                           ua_defaults: i32, font_w: i32, line_h: i32) -> i32 {
+    if dom::dom_status(d) != 0 { return ERR_INVALID(); }
+    if viewport_w <= 0 || viewport_h <= 0 { return ERR_VIEWPORT(); }
+    if font_w <= 0 || line_h <= 0 { return ERR_INVALID(); }
+    if buf_len(boxes_out) < 0 { return ERR_INVALID(); }
+    let _c: i32 = buf_clear(boxes_out);
+    if has_styles == 1 {
+        let _cs: i32 = buf_clear(styles_out);
+    }
+    let spans: Buf = buf_new(64);
+    if buf_len(spans) < 0 { return ERR_ALLOC(); }
+    let rules_buf: Buf = buf_new(MAX_MATCHED_RULES() * RULE_STRIDE());
+    if buf_len(rules_buf) < 0 {
+        let _fs: i32 = buf_free(spans);
+        return ERR_ALLOC();
+    }
+    let mut ly: Layout = Layout {
+        boxes: boxes_out,
+        styles: styles_out,
+        has_styles: has_styles,
+        ua_defaults: ua_defaults,
+        font_w: font_w,
+        line_h: line_h,
+        err: 0,
+    };
+    let root: i32 = find_root_container(d);
+    let root_inh: Inherit = default_inherit();
+    let _h: i32 = layout_flow(&mut ly, d, root, -1, 0, 0, 0, 0, viewport_w, viewport_h, 1,
+                              &root_inh, 0, 0, spans, rules_buf);
+    let _f1: i32 = buf_free(rules_buf);
+    let _f2: i32 = buf_free(spans);
+    if ly.err != 0 { return ly.err; }
+    return 0;
+}
+
+// ---- Interactive hit-testing & link inspection (B4) ----
+
+fn hit_max(a: i32, b: i32) -> i32 {
+    if a > b { return a; }
+    return b;
+}
+fn hit_min(a: i32, b: i32) -> i32 {
+    if a < b { return a; }
+    return b;
+}
+
+// Returns deepest painted box's DOM node index at viewport coordinate (x, y), or -1.
+// Respects parent border-box clipping (matching `render.sting` painter's order).
+pub fn layout_hit_test(d: &dom::Dom, boxes: Buf, x: i32, y: i32) -> i32 {
+    if dom::dom_status(d) != 0 { return -1; }
+    if x < 0 || y < 0 { return -1; }
+    let bcount: i32 = layout_box_count(boxes);
+    if bcount <= 0 { return -1; }
+    let clips: Buf = buf_new(bcount * 16 + 16);
+    if buf_len(clips) < 0 { return -1; }
+    let mut bi: i32 = 0;
+    while bi < bcount {
+        let bx: i32 = layout_box_x(boxes, bi);
+        let by: i32 = layout_box_y(boxes, bi);
+        let bw: i32 = layout_box_w(boxes, bi);
+        let bh: i32 = layout_box_h(boxes, bi);
+        let parent: i32 = layout_box_parent(boxes, bi);
+        let mut cx0: i32 = hit_max(bx, 0);
+        let mut cy0: i32 = hit_max(by, 0);
+        let mut cx1: i32 = bx + bw;
+        let mut cy1: i32 = by + bh;
+        if parent >= 0 {
+            let px0: i32 = dom::buf_get_u32_le(clips, parent * 16);
+            let py0: i32 = dom::buf_get_u32_le(clips, parent * 16 + 4);
+            let px1: i32 = dom::buf_get_u32_le(clips, parent * 16 + 8);
+            let py1: i32 = dom::buf_get_u32_le(clips, parent * 16 + 12);
+            cx0 = hit_max(cx0, px0);
+            cy0 = hit_max(cy0, py0);
+            cx1 = hit_min(cx1, px1);
+            cy1 = hit_min(cy1, py1);
+        }
+        if cx1 < cx0 { cx1 = cx0; }
+        if cy1 < cy0 { cy1 = cy0; }
+        let _p0: i32 = dom::buf_push_u32_le(clips, cx0);
+        let _p1: i32 = dom::buf_push_u32_le(clips, cy0);
+        let _p2: i32 = dom::buf_push_u32_le(clips, cx1);
+        let _p3: i32 = dom::buf_push_u32_le(clips, cy1);
+        bi = bi + 1;
+    }
+    let mut probe: i32 = bcount - 1;
+    while probe >= 0 {
+        let cx0: i32 = dom::buf_get_u32_le(clips, probe * 16);
+        let cy0: i32 = dom::buf_get_u32_le(clips, probe * 16 + 4);
+        let cx1: i32 = dom::buf_get_u32_le(clips, probe * 16 + 8);
+        let cy1: i32 = dom::buf_get_u32_le(clips, probe * 16 + 12);
+        if x >= cx0 && x < cx1 && y >= cy0 && y < cy1 {
+            let hit_node: i32 = layout_box_node(boxes, probe);
+            let _fc: i32 = buf_free(clips);
+            return hit_node;
+        }
+        probe = probe - 1;
+    }
+    let _fc: i32 = buf_free(clips);
+    return -1;
+}
+
+// Walks up ancestors from the hit node at (x, y) to find an enclosing `<a href="...">`.
+// Clears `out_href`. If found, writes href bytes into `out_href` and returns the `<a>`
+// DOM node index (>= 0); otherwise returns -1 (or negative error if output append fails).
+pub fn layout_link_at(d: &dom::Dom, boxes: Buf, x: i32, y: i32, out_href: Buf) -> i32 {
+    if dom::dom_status(d) != 0 || buf_len(out_href) < 0 { return ERR_INVALID(); }
+    let _cl: i32 = buf_clear(out_href);
+    let mut cur: i32 = layout_hit_test(d, boxes, x, y);
+    while cur >= 0 {
+        if dom::node_tag_eq(d, cur, "a") == 1 {
+            let aid: i32 = dom::node_find_attr(d, cur, "href");
+            if aid >= 0 {
+                let rc: i32 = dom::out_push_pool(out_href, d, dom::attr_val_off(d, aid), dom::attr_val_len(d, aid));
+                if rc != 0 { return rc; }
+                return cur;
+            }
+        }
+        cur = dom::node_parent(d, cur);
+    }
+    return -1;
+}
+
+// Counts boxes whose border-box extends beyond their parent's border-box (clipped).
+pub fn count_clipped_boxes(boxes: Buf) -> i32 {
+    let n: i32 = layout_box_count(boxes);
+    if n <= 0 { return 0; }
+    let mut count: i32 = 0;
+    let mut i: i32 = 0;
+    while i < n {
+        let parent: i32 = layout_box_parent(boxes, i);
+        if parent >= 0 {
+            let bx: i32 = layout_box_x(boxes, i);
+            let by: i32 = layout_box_y(boxes, i);
+            let bw: i32 = layout_box_w(boxes, i);
+            let bh: i32 = layout_box_h(boxes, i);
+            let px: i32 = layout_box_x(boxes, parent);
+            let py: i32 = layout_box_y(boxes, parent);
+            let pw: i32 = layout_box_w(boxes, parent);
+            let ph: i32 = layout_box_h(boxes, parent);
+            if bx < px || by < py || bx + bw > px + pw || by + bh > py + ph {
+                count = count + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+// Counts boxes styled with `overflow: hidden`.
+pub fn count_overflow_hidden_boxes(styles: Buf) -> i32 {
+    let n: i32 = layout_style_count(styles);
+    if n <= 0 { return 0; }
+    let mut count: i32 = 0;
+    let mut i: i32 = 0;
+    while i < n {
+        if layout_style_overflow(styles, i) == OVERFLOW_HIDDEN() {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+// ---- Layout dump serializer ----
+
+fn push_spaces(out: Buf, n: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < n {
+        let rc: i32 = buf_push(out, 32);
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Serializes one box as `<indent><tag> <x> <y> <w> <h>\n` (tag lowercased).
+pub fn append_box_line(d: &dom::Dom, boxes: Buf, bi: i32, out: Buf) -> i32 {
+    let depth: i32 = layout_box_depth(boxes, bi);
+    let r0: i32 = push_spaces(out, depth * 2);
+    if r0 != 0 { return r0; }
+    let node: i32 = layout_box_node(boxes, bi);
+    let r1: i32 = dom::out_push_pool(out, d, dom::node_name_off(d, node), dom::node_name_len(d, node));
+    if r1 != 0 { return r1; }
+    let r2: i32 = dom::out_push_str(out, " ");
+    if r2 != 0 { return r2; }
+    let r3: i32 = append_i32(out, layout_box_x(boxes, bi));
+    if r3 != 0 { return r3; }
+    let r4: i32 = dom::out_push_str(out, " ");
+    if r4 != 0 { return r4; }
+    let r5: i32 = append_i32(out, layout_box_y(boxes, bi));
+    if r5 != 0 { return r5; }
+    let r6: i32 = dom::out_push_str(out, " ");
+    if r6 != 0 { return r6; }
+    let r7: i32 = append_i32(out, layout_box_w(boxes, bi));
+    if r7 != 0 { return r7; }
+    let r8: i32 = dom::out_push_str(out, " ");
+    if r8 != 0 { return r8; }
+    let r9: i32 = append_i32(out, layout_box_h(boxes, bi));
+    if r9 != 0 { return r9; }
+    return buf_push(out, 10);
+}
+
+// Appends the decimal representation of `v` to `out`.
+pub fn append_i32(out: Buf, v: i32) -> i32 {
+    if v == 0 {
+        return buf_push(out, 48);
+    }
+    if v < 0 {
+        let rc0: i32 = buf_push(out, 45);
+        if rc0 != 0 { return rc0; }
+        return append_i32(out, 0 - v);
+    }
+    if v >= 10 {
+        let rc1: i32 = append_i32(out, v / 10);
+        if rc1 != 0 { return rc1; }
+    }
+    return buf_push(out, 48 + v % 10);
+}
+
+pub fn serialize_layout_dump(d: &dom::Dom, boxes: Buf, out: Buf) -> i32 {
+    if dom::dom_status(d) != 0 { return dom::dom_status(d); }
+    let n: i32 = layout_box_count(boxes);
+    if n < 0 { return n; }
+    let mut i: i32 = 0;
+    while i < n {
+        let rc: i32 = append_box_line(d, boxes, i, out);
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    return 0;
+}

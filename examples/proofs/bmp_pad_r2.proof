@@ -1,0 +1,23 @@
+# BMP row padding, case r = 2 (PLAN.md section 5 item 5).
+# Unpadded row length n = 4q + r with r = 2; padding is 2.
+# Then n + pad = (4q + 2) + 2 = 4q + 4 = 4(q + 1).
+# Only the polynomial identity is proved here; machine arithmetic is separate.
+# Expected outcome: proved
+proposition: n + pad = 4*(q + 1)
+types: q: int, r: int, n: int, pad: int
+assumption h_n: n = 4*q + r
+assumption h_r: r = 2
+assumption h_pad: pad = 2
+certificate: ff0906250f5b551e5bd67802e04d5c2ed01fd48a3ff8e92ee86e18dff88d2425
+steps:
+  s1: 4*q = 4*q by refl
+  s2: 4*q + r = 4*q + 2 by add_mono s1 h_r
+  s3: n = 4*q + r by given h_n
+  s4: n = 4*q + 2 by trans s3 s2
+  s5: pad = pad by refl
+  s6: n + pad = (4*q + 2) + pad by add_mono s4 s5
+  s7: 4*q + 2 = 4*q + 2 by refl
+  s8: (4*q + 2) + pad = (4*q + 2) + 2 by add_mono s7 h_pad
+  s9: n + pad = (4*q + 2) + 2 by trans s6 s8
+  s10: (4*q + 2) + 2 = 4*(q + 1) by normalize
+  s11: n + pad = 4*(q + 1) by trans s9 s10

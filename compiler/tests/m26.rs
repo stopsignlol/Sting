@@ -62,6 +62,7 @@ fn compile_run(src: &Path, backend: Option<&str>) -> i32 {
     code
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_if_else_matches_c() {
     let src = repo_root().join("examples/if_else.sting");
@@ -71,6 +72,7 @@ fn cranelift_if_else_matches_c() {
     assert_eq!(c, 5);
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_while_matches_c() {
     let src = repo_root().join("examples/while_countdown.sting");
@@ -80,6 +82,7 @@ fn cranelift_while_matches_c() {
     assert_eq!(c, 6);
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_return_42_still_exits_42() {
     let src = repo_root().join("examples/return_42.sting");
@@ -92,6 +95,7 @@ fn default_c_return_42_still_exits_42() {
     assert_eq!(compile_run(&src, None), 42);
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_rejects_traits_no_exe() {
     let src = repo_root().join("examples/trait_answer.sting");

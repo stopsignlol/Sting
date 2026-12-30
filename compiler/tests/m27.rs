@@ -1,3 +1,4 @@
+#![cfg(feature = "cranelift")]
 //! Cranelift i32 structs. C remains the default.
 
 use std::path::{Path, PathBuf};

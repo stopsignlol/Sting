@@ -1,0 +1,22 @@
+// Self-hosted Sting compiler driver template (Stage 1).
+//
+// Copy this file to a scratch directory next to `tok_reader.sting`,
+// `mini_lex.sting`, and `codegen.sting`, replace the three placeholders below with literal paths
+// (forward slashes work on Windows and POSIX), then compile with the seed
+// compiler:
+//
+//   sting driver.sting -o sting_stage1.exe
+//
+// Exit codes:
+//   0  C11 output written successfully
+//   1  token-stream error, syntax error, or semantic error
+//   3  input/output file failure
+//   4  internal buffer or limit failure
+
+mod tok_reader;
+mod mini_lex;
+mod codegen;
+
+fn main() -> i32 {
+    return codegen::compile_files("__SRC__", "__TOKS__", "__OUT_C__");
+}

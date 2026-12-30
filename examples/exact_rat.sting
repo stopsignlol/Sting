@@ -1,0 +1,265 @@
+// examples/exact_rat.sting
+// Exact normalized rational arithmetic over `i64` with full overflow checking.
+// Exercises: `copy struct`, inherent `impl`, structural `==`, `Result<Rat, i32>`,
+// postfix `?`, `match` on `Result`, checked `i64` add/sub/mul/abs (including
+// `i64::MIN` safety), algebraic property tests, and a 100-iter stress loop.
+// Error codes: 1 = zero denominator, 2 = div by zero, 3 = malformed divisor
+// (den == 0), 4 = i64 overflow.
+// Note: keeps `&self` receivers bound to locals (M81-safe without rvalue `&self` fix).
+// Pre-graduation snapshot (`app-exact-rat`, autodev_exact_rat.sting, attempt 3):
+//   check=6.34ms, build=245.6ms, run_med=2.073ms, stripped=26,760B, loc=335, nbnc=270.
+
+copy struct Rat {
+    num: i64,
+    den: i64,
+}
+
+fn i64_max() -> i64 { (922337203685477580 as i64) * (10 as i64) + (7 as i64) }
+fn i64_min() -> i64 { (0 as i64) - (922337203685477580 as i64) * (10 as i64) - (8 as i64) }
+
+fn checked_add_i64(a: i64, b: i64) -> Result<i64, i32> {
+    if b > (0 as i64) {
+        if a > i64_max() - b { return Err(4); }
+    } else if b < (0 as i64) {
+        if a < i64_min() - b { return Err(4); }
+    }
+    Ok(a + b)
+}
+
+fn checked_sub_i64(a: i64, b: i64) -> Result<i64, i32> {
+    if b < (0 as i64) {
+        if a > i64_max() + b { return Err(4); }
+    } else if b > (0 as i64) {
+        if a < i64_min() + b { return Err(4); }
+    }
+    Ok(a - b)
+}
+
+fn checked_mul_i64(a: i64, b: i64) -> Result<i64, i32> {
+    if a == (0 as i64) || b == (0 as i64) { return Ok(0 as i64); }
+    let mx = i64_max();
+    let mn = i64_min();
+    if a > (0 as i64) {
+        if b > (0 as i64) {
+            if a > mx / b { return Err(4); }
+        } else {
+            if b < mn / a { return Err(4); }
+        }
+    } else {
+        if b > (0 as i64) {
+            if a < mn / b { return Err(4); }
+        } else {
+            if a < mx / b { return Err(4); }
+        }
+    }
+    Ok(a * b)
+}
+
+// Caller guarantees v != i64_min().
+fn abs64(v: i64) -> i64 {
+    if v < (0 as i64) { (0 as i64) - v } else { v }
+}
+
+// Caller guarantees a != i64_min() and b != i64_min().
+fn gcd64(a: i64, b: i64) -> i64 {
+    let mut x = abs64(a);
+    let mut y = abs64(b);
+    while y != (0 as i64) {
+        let t = x % y;
+        x = y;
+        y = t;
+    }
+    x
+}
+
+// Sole invariant enforcer: den > 0, sign in num, gcd(|num|, den) == 1, no i64::MIN.
+fn norm(n: i64, d: i64) -> Result<Rat, i32> {
+    if d == (0 as i64) { return Err(1); }
+    let mn = i64_min();
+    if n == mn || d == mn { return Err(4); }
+    let mut num = n;
+    let mut den = d;
+    if den < (0 as i64) {
+        den = (0 as i64) - den;
+        num = (0 as i64) - num;
+    }
+    let g = gcd64(num, den);
+    if g > (1 as i64) {
+        num = num / g;
+        den = den / g;
+    }
+    Ok(Rat { num: num, den: den })
+}
+
+// Assert-checked unwrap shim (never swallows Err into 0/1).
+fn must(r: Result<Rat, i32>) -> Rat {
+    assert(r.is_ok());
+    r.unwrap_or(Rat { num: 0, den: 1 })
+}
+
+fn err_code(r: Result<Rat, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn reduced(r: Rat) -> i32 {
+    if r.den <= (0 as i64) { return 0; }
+    let mn = i64_min();
+    if r.num == mn || r.den == mn { return 0; }
+    if gcd64(r.num, r.den) == (1 as i64) { 1 } else { 0 }
+}
+
+impl Rat {
+    fn try_new(n: i64, d: i64) -> Result<Rat, i32> {
+        norm(n, d)
+    }
+
+    fn new(n: i64, d: i64) -> Self {
+        must(norm(n, d))
+    }
+
+    fn add(&self, o: Rat) -> Result<Rat, i32> {
+        if self.den == (0 as i64) || o.den == (0 as i64) { return Err(1); }
+        let t1 = checked_mul_i64(self.num, o.den)?;
+        let t2 = checked_mul_i64(o.num, self.den)?;
+        let n = checked_add_i64(t1, t2)?;
+        let d = checked_mul_i64(self.den, o.den)?;
+        norm(n, d)
+    }
+
+    fn sub(&self, o: Rat) -> Result<Rat, i32> {
+        if self.den == (0 as i64) || o.den == (0 as i64) { return Err(1); }
+        let t1 = checked_mul_i64(self.num, o.den)?;
+        let t2 = checked_mul_i64(o.num, self.den)?;
+        let n = checked_sub_i64(t1, t2)?;
+        let d = checked_mul_i64(self.den, o.den)?;
+        norm(n, d)
+    }
+
+    fn mul(&self, o: Rat) -> Result<Rat, i32> {
+        if self.den == (0 as i64) || o.den == (0 as i64) { return Err(1); }
+        let n = checked_mul_i64(self.num, o.num)?;
+        let d = checked_mul_i64(self.den, o.den)?;
+        norm(n, d)
+    }
+
+    fn div(&self, o: Rat) -> Result<Rat, i32> {
+        if o.num == (0 as i64) { return Err(2); }
+        if o.den == (0 as i64) { return Err(3); }
+        if self.den == (0 as i64) { return Err(1); }
+        let n = checked_mul_i64(self.num, o.den)?;
+        let d = checked_mul_i64(self.den, o.num)?;
+        norm(n, d)
+    }
+}
+
+fn main() -> i32 {
+    let a = Rat::new(3, 7);
+    let b = Rat::new(-2, 5);
+    let c = Rat::new(4, 9);
+    let one = Rat::new(1, 1);
+    let zero = Rat::new(0, 1);
+
+    // Normalization, sign folding, zero collapse, and reduced().
+    assert(Rat::new(1, -2) == Rat::new(-1, 2));
+    assert(Rat::new(6, -4) == Rat::new(-3, 2));
+    assert(Rat::new(21, 15) == Rat::new(7, 5));
+    assert(Rat::new(0, 7) == zero);
+    assert(a.num == 3 as i64 && a.den == 7 as i64);
+    assert(reduced(a) == 1);
+    assert(reduced(b) == 1);
+    assert(reduced(c) == 1);
+    assert(reduced(Rat { num: 0, den: 2 }) == 0);
+    assert(reduced(Rat { num: 2, den: -4 }) == 0);
+    assert(reduced(Rat { num: 1, den: 0 }) == 0);
+    let sg = must(norm(-6, 4));
+    assert(sg.num == -3 as i64 && sg.den == 2 as i64);
+    assert(must(norm(6, -4)) == sg);
+    let nn = must(norm(-1, -3));
+    assert(nn.num == 1 as i64 && nn.den == 3 as i64);
+    let zt = must(norm(0, 9));
+    assert(zt.num == 0 as i64 && zt.den == 1 as i64);
+
+    // Commutativity, associativity, distributivity, identities, inverses.
+    assert(must(a.add(b)) == must(b.add(a)));
+    assert(must(a.mul(b)) == must(b.mul(a)));
+    let ab = must(a.add(b));
+    let bc = must(b.add(c));
+    assert(must(ab.add(c)) == must(a.add(bc)));
+    let abm = must(a.mul(b));
+    let bcm = must(b.mul(c));
+    assert(must(abm.mul(c)) == must(a.mul(bcm)));
+    let acm = must(a.mul(c));
+    assert(must(a.mul(bc)) == must(abm.add(acm)));
+    assert(must(a.add(zero)) == a);
+    assert(must(a.mul(one)) == a);
+    assert(must(a.sub(a)) == zero);
+    assert(must(a.div(a)) == one);
+    assert(must(abm.div(b)) == a);
+    let diff = must(a.sub(b));
+    assert(must(diff.add(b)) == a);
+
+    // Zero-denominator / zero-divisor rejection with exact error codes.
+    let bad = Rat { num: 1, den: 0 };
+    let good = Rat::new(1, 2);
+    assert(err_code(Rat::try_new(3, 0)) == 1);
+    assert(err_code(norm(-4, 0)) == 1);
+    assert(err_code(bad.add(good)) == 1);
+    assert(err_code(bad.sub(good)) == 1);
+    assert(err_code(bad.mul(good)) == 1);
+    assert(err_code(bad.div(good)) == 1);
+    assert(err_code(good.div(bad)) == 3);
+    assert(err_code(good.div(zero)) == 2);
+    assert(must(good.add(good)) == one);
+
+    // Checked i64 overflow and i64::MIN rejection (returns Err(4), never traps).
+    let mx = i64_max();
+    let mn = i64_min();
+    let big = Rat::new((1000000 as i64) * (1000000 as i64), 1);
+    let rmax = Rat::new(mx, 1);
+    let rmin1 = Rat::new(mn + (1 as i64), 1);
+    assert(err_code(norm(mn, 1)) == 4);
+    assert(err_code(norm(1, mn)) == 4);
+    assert(err_code(norm(mn, -1)) == 4);
+    assert(err_code(big.mul(big)) == 4);
+    assert(err_code(rmax.add(one)) == 4);
+    assert(err_code(rmin1.sub(one)) == 4);
+    assert(err_code(rmax.div(good)) == 4);
+
+    // 100-iter algebraic property stress loop.
+    let neg_one = Rat::new(-1, 1);
+    for i in 0..100 {
+        let x = Rat::new((i * 37 % 101 - 50) as i64, (i * 13 % 47 + 1) as i64);
+        let y = Rat::new((i * 53 % 97 - 40) as i64, (i * 29 % 43 + 1) as i64);
+        let w = Rat::new((i * 71 % 89 - 30) as i64, (i * 17 % 41 + 1) as i64);
+        assert(reduced(x) == 1);
+        assert(reduced(y) == 1);
+        assert(reduced(w) == 1);
+
+        let xy = must(x.add(y));
+        let yw = must(y.add(w));
+        let xym = must(x.mul(y));
+        let ywm = must(y.mul(w));
+        let xwm = must(x.mul(w));
+        assert(xy == must(y.add(x)));
+        assert(xym == must(y.mul(x)));
+        assert(must(xy.add(w)) == must(x.add(yw)));
+        assert(must(xym.mul(w)) == must(x.mul(ywm)));
+        assert(must(x.mul(yw)) == must(xym.add(xwm)));
+
+        assert(reduced(xy) == 1);
+        assert(reduced(must(x.sub(y))) == 1);
+        assert(reduced(xym) == 1);
+        assert(must(xy.sub(x)) == y);
+        if y.num != (0 as i64) {
+            assert(must(xym.div(y)) == x);
+        }
+        let nx = must(x.mul(neg_one));
+        assert(must(nx.add(x)) == zero);
+    }
+
+    print_str("EXACT_RAT PASS\n");
+    0
+}

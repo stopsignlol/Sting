@@ -1,0 +1,1201 @@
+//! Pure-Sting Exact Automatic Differentiation Library (`autodiff.sting`).
+//!
+//! Zero external dependencies; zero floating point; all values, derivatives,
+//! gradients, and Hessians are computed over exact checked `i64` rationals
+//! (`Rat { num: i64, den: i64 }`, positive `den`, GCD-reduced, cross-reduced).
+//!
+//! Engines provided:
+//!   1. Forward-mode 1st-order Dual numbers:  `Dual { val: Rat, deriv: Rat }`
+//!      (`dual_const`, `dual_var`, `dual_neg`, `dual_add`, `dual_sub`,
+//!       `dual_mul`, `dual_div`, `dual_pow_int`)
+//!   2. Forward-mode 2nd-order Jets:          `Jet2 { val: Rat, d1: Rat, d2: Rat }`
+//!      (`jet2_const`, `jet2_var`, `jet2_neg`, `jet2_add`, `jet2_sub`,
+//!       `jet2_mul`, `jet2_div`, `jet2_pow_int`)
+//!      Computes exact `f(x)`, `f'(x)`, `f''(x)`, and exact Hessians via
+//!      directional polarization: `H[i,j] = (D_{e_i+e_j}^2 f - D_{e_i}^2 f - D_{e_j}^2 f) / 2`.
+//!   3. Reverse-mode computational-graph tape: `AdTape` (48 bytes/node in `Buf`)
+//!      (`ad_tape_new`, `ad_tape_free`, `ad_const`, `ad_var`, `ad_neg`,
+//!       `ad_add`, `ad_sub`, `ad_mul`, `ad_div`, `ad_pow_int`,
+//!       `ad_val`, `ad_grad`, `ad_backward`)
+//!
+//! Status codes:
+//!    0  ok
+//!   -1  overflow / invalid index / invalid capacity
+//!   -2  division by zero (including `0^n` for `n < 0`)
+//!   -3  tape capacity or `Buf` handle error
+//!
+//! Run the compiled `autodiff` binary -- exits 0 iff every self-test passes.
+
+extern "C" fn putchar(c: i32) -> i32;
+
+// ---------------------------------------------------------------------------
+// Section 1: Checked i64 Arithmetic & Exact i64 Rational (`Rat`)
+// ---------------------------------------------------------------------------
+
+pub fn i64_min() -> i64 { return -9223372036854775807 - 1; }
+pub fn i64_max() -> i64 { return 9223372036854775807; }
+
+pub struct I32Res {
+    status: i32,
+    val: i32,
+}
+
+pub struct I64Res {
+    status: i32,
+    val: i64,
+}
+
+fn ok_i32(v: i32) -> I32Res { return I32Res { status: 0, val: v }; }
+fn err_i32(code: i32) -> I32Res { return I32Res { status: code, val: 0 }; }
+fn ok_i64(v: i64) -> I64Res { return I64Res { status: 0, val: v }; }
+fn err_i64(code: i32) -> I64Res { return I64Res { status: code, val: 0 }; }
+
+fn i32_to_i64(v: i32) -> i64 {
+    if v == -2147483647 - 1 { return -2147483648; }
+    let mut neg: i32 = 0;
+    let mut u: i32 = v;
+    if u < 0 { neg = 1; u = -u; }
+    let mut r: i64 = 0;
+    let mut bit: i32 = 1;
+    let mut w: i64 = 1;
+    let mut k: i32 = 0;
+    while k < 31 {
+        if (u & bit) != 0 { r = r + w; }
+        if k < 30 { bit = bit << 1; w = w * 2; }
+        k = k + 1;
+    }
+    if neg != 0 { return -r; }
+    return r;
+}
+
+pub fn ck64_neg(a: i64) -> I64Res {
+    if a == i64_min() { return err_i64(-1); }
+    return ok_i64(-a);
+}
+
+pub fn ck64_abs(a: i64) -> I64Res {
+    if a == i64_min() { return err_i64(-1); }
+    if a < 0 { return ok_i64(-a); }
+    return ok_i64(a);
+}
+
+pub fn ck64_add(a: i64, b: i64) -> I64Res {
+    if b > 0 && a > i64_max() - b { return err_i64(-1); }
+    if b < 0 && a < i64_min() - b { return err_i64(-1); }
+    return ok_i64(a + b);
+}
+
+pub fn ck64_mul(a: i64, b: i64) -> I64Res {
+    if a == 0 || b == 0 { return ok_i64(0); }
+    if a > 0 {
+        if b > 0 {
+            if a > i64_max() / b { return err_i64(-1); }
+        } else {
+            if b < i64_min() / a { return err_i64(-1); }
+        }
+    } else {
+        if b > 0 {
+            if a < i64_min() / b { return err_i64(-1); }
+        } else {
+            if a < i64_max() / b { return err_i64(-1); }
+        }
+    }
+    return ok_i64(a * b);
+}
+
+pub fn ck64_gcd(a: i64, b: i64) -> I64Res {
+    if a == 0 && b == 0 { return ok_i64(0); }
+    if a == 0 { return ck64_abs(b); }
+    if b == 0 { return ck64_abs(a); }
+    let mut x: i64 = a;
+    if x > 0 { x = -x; }
+    let mut y: i64 = b;
+    if y > 0 { y = -y; }
+    while y != 0 {
+        let r: i64 = x % y;
+        x = y;
+        y = r;
+    }
+    if x == i64_min() { return err_i64(-1); }
+    return ok_i64(-x);
+}
+
+fn i32_low_byte(v: i32) -> i32 {
+    if v >= 0 { return v % 256; }
+    let r: i32 = v % 256;
+    if r == 0 { return 0; }
+    return r + 256;
+}
+
+fn buf_set_i32_le(buf: Buf, off: i32, v: i32) -> i32 {
+    let mut u: i32 = v;
+    let mut b0: i32 = 0;
+    let mut b1: i32 = 0;
+    let mut b2: i32 = 0;
+    let mut b3: i32 = 0;
+    if u >= 0 {
+        b0 = u % 256; u = u / 256;
+        b1 = u % 256; u = u / 256;
+        b2 = u % 256; b3 = u / 256;
+    } else if u == -2147483647 - 1 {
+        b3 = 128;
+    } else {
+        let m: i32 = -u;
+        b0 = m % 256; let q1: i32 = m / 256;
+        b1 = q1 % 256; let q2: i32 = q1 / 256;
+        b2 = q2 % 256; b3 = (q2 / 256) + 128;
+    }
+    if buf_set(buf, off, b0) != 0 { return -3; }
+    if buf_set(buf, off + 1, b1) != 0 { return -3; }
+    if buf_set(buf, off + 2, b2) != 0 { return -3; }
+    return buf_set(buf, off + 3, b3);
+}
+
+fn buf_get_i32_le(buf: Buf, off: i32) -> I32Res {
+    let b0: i32 = buf_get(buf, off);
+    let b1: i32 = buf_get(buf, off + 1);
+    let b2: i32 = buf_get(buf, off + 2);
+    let b3: i32 = buf_get(buf, off + 3);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 { return err_i32(-3); }
+    if b3 == 128 && b2 == 0 && b1 == 0 && b0 == 0 { return ok_i32(-2147483647 - 1); }
+    if b3 < 128 {
+        return ok_i32(((b3 * 256 + b2) * 256 + b1) * 256 + b0);
+    }
+    let mag: i32 = (((b3 - 128) * 256 + b2) * 256 + b1) * 256 + b0;
+    return ok_i32(-mag);
+}
+
+fn i64_byte_to_i32(x: i64) -> i32 {
+    let m: i64 = x % 256;
+    let mut r: i32 = 0;
+    if (m & 1) != 0 { r = r + 1; }
+    if (m & 2) != 0 { r = r + 2; }
+    if (m & 4) != 0 { r = r + 4; }
+    if (m & 8) != 0 { r = r + 8; }
+    if (m & 16) != 0 { r = r + 16; }
+    if (m & 32) != 0 { r = r + 32; }
+    if (m & 64) != 0 { r = r + 64; }
+    if (m & 128) != 0 { r = r + 128; }
+    return r;
+}
+
+fn byte_to_i64(b: i32) -> i64 {
+    let mut r: i64 = 0;
+    if (b & 1) != 0 { r = r + 1; }
+    if (b & 2) != 0 { r = r + 2; }
+    if (b & 4) != 0 { r = r + 4; }
+    if (b & 8) != 0 { r = r + 8; }
+    if (b & 16) != 0 { r = r + 16; }
+    if (b & 32) != 0 { r = r + 32; }
+    if (b & 64) != 0 { r = r + 64; }
+    if (b & 128) != 0 { r = r + 128; }
+    return r;
+}
+
+fn buf_set_i64_le(buf: Buf, off: i32, v: i64) -> i32 {
+    if v == i64_min() {
+        let mut i: i32 = 0;
+        while i < 7 {
+            if buf_set(buf, off + i, 0) != 0 { return -3; }
+            i = i + 1;
+        }
+        return buf_set(buf, off + 7, 128);
+    }
+    let mut mag: i64 = v;
+    let mut sign_bit: i32 = 0;
+    if mag < 0 { mag = -mag; sign_bit = 128; }
+    let mut i: i32 = 0;
+    while i < 7 {
+        if buf_set(buf, off + i, i64_byte_to_i32(mag)) != 0 { return -3; }
+        mag = mag / 256;
+        i = i + 1;
+    }
+    return buf_set(buf, off + 7, i64_byte_to_i32(mag) + sign_bit);
+}
+
+fn buf_get_i64_le(buf: Buf, off: i32) -> I64Res {
+    let b0: i32 = buf_get(buf, off);
+    let b1: i32 = buf_get(buf, off + 1);
+    let b2: i32 = buf_get(buf, off + 2);
+    let b3: i32 = buf_get(buf, off + 3);
+    let b4: i32 = buf_get(buf, off + 4);
+    let b5: i32 = buf_get(buf, off + 5);
+    let b6: i32 = buf_get(buf, off + 6);
+    let b7: i32 = buf_get(buf, off + 7);
+    if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 || b4 < 0 || b5 < 0 || b6 < 0 || b7 < 0 {
+        return err_i64(-3);
+    }
+    if b7 == 128 && b6 == 0 && b5 == 0 && b4 == 0 && b3 == 0 && b2 == 0 && b1 == 0 && b0 == 0 {
+        return ok_i64(i64_min());
+    }
+    let mut neg: i32 = 0;
+    let mut top: i32 = b7;
+    if top >= 128 { neg = 1; top = top - 128; }
+    let mut mag: i64 = byte_to_i64(top);
+    mag = mag * 256 + byte_to_i64(b6);
+    mag = mag * 256 + byte_to_i64(b5);
+    mag = mag * 256 + byte_to_i64(b4);
+    mag = mag * 256 + byte_to_i64(b3);
+    mag = mag * 256 + byte_to_i64(b2);
+    mag = mag * 256 + byte_to_i64(b1);
+    mag = mag * 256 + byte_to_i64(b0);
+    if neg != 0 { return ok_i64(-mag); }
+    return ok_i64(mag);
+}
+
+pub struct Rat {
+    num: i64,
+    den: i64,
+}
+
+pub struct RatRes {
+    status: i32,
+    val: Rat,
+}
+
+fn ok_rat(n: i64, d: i64) -> RatRes { return RatRes { status: 0, val: Rat { num: n, den: d } }; }
+fn err_rat(code: i32) -> RatRes { return RatRes { status: code, val: Rat { num: 0, den: 1 } }; }
+
+pub fn rat_i(n: i64) -> Rat { return Rat { num: n, den: 1 }; }
+pub fn rat_q(n: i64, d: i64) -> RatRes { return rat_new(n, d); }
+
+pub fn rat_new(num: i64, den: i64) -> RatRes {
+    if den == 0 { return err_rat(-2); }
+    if num == 0 { return ok_rat(0, 1); }
+    let gr: I64Res = ck64_gcd(num, den);
+    if gr.status != 0 { return err_rat(gr.status); }
+    let mut n: i64 = num / gr.val;
+    let mut d: i64 = den / gr.val;
+    if d < 0 {
+        let nr: I64Res = ck64_neg(n);
+        if nr.status != 0 { return err_rat(nr.status); }
+        let dr: I64Res = ck64_neg(d);
+        if dr.status != 0 { return err_rat(dr.status); }
+        n = nr.val;
+        d = dr.val;
+    }
+    return ok_rat(n, d);
+}
+
+pub fn rat_eq(an: i64, ad: i64, bn: i64, bd: i64) -> i32 {
+    if an == bn && ad == bd { return 1; }
+    return 0;
+}
+
+pub fn rat_neg_v(an: i64, ad: i64) -> RatRes {
+    if an == 0 { return ok_rat(0, 1); }
+    let nr: I64Res = ck64_neg(an);
+    if nr.status != 0 { return err_rat(nr.status); }
+    return ok_rat(nr.val, ad);
+}
+
+pub fn rat_add_v(an: i64, ad: i64, bn: i64, bd: i64) -> RatRes {
+    if an == 0 { return rat_new(bn, bd); }
+    if bn == 0 { return rat_new(an, ad); }
+    let gr: I64Res = ck64_gcd(ad, bd);
+    if gr.status != 0 { return err_rat(gr.status); }
+    let g: i64 = gr.val;
+    let d1: i64 = ad / g;
+    let d2: i64 = bd / g;
+    let t1: I64Res = ck64_mul(an, d2);
+    if t1.status != 0 { return err_rat(t1.status); }
+    let t2: I64Res = ck64_mul(bn, d1);
+    if t2.status != 0 { return err_rat(t2.status); }
+    let nr: I64Res = ck64_add(t1.val, t2.val);
+    if nr.status != 0 { return err_rat(nr.status); }
+    if nr.val == 0 { return ok_rat(0, 1); }
+    let g2r: I64Res = ck64_gcd(nr.val, g);
+    if g2r.status != 0 { return err_rat(g2r.status); }
+    let n_final: i64 = nr.val / g2r.val;
+    let dpr: I64Res = ck64_mul(d1, g / g2r.val);
+    if dpr.status != 0 { return err_rat(dpr.status); }
+    let denr: I64Res = ck64_mul(dpr.val, d2);
+    if denr.status != 0 { return err_rat(denr.status); }
+    return rat_new(n_final, denr.val);
+}
+
+pub fn rat_sub_v(an: i64, ad: i64, bn: i64, bd: i64) -> RatRes {
+    let nb: RatRes = rat_neg_v(bn, bd);
+    if nb.status != 0 { return err_rat(nb.status); }
+    return rat_add_v(an, ad, nb.val.num, nb.val.den);
+}
+
+pub fn rat_mul_v(an: i64, ad: i64, bn: i64, bd: i64) -> RatRes {
+    if an == 0 || bn == 0 { return ok_rat(0, 1); }
+    let g1: I64Res = ck64_gcd(an, bd);
+    if g1.status != 0 { return err_rat(g1.status); }
+    let g2: I64Res = ck64_gcd(bn, ad);
+    if g2.status != 0 { return err_rat(g2.status); }
+    let nr: I64Res = ck64_mul(an / g1.val, bn / g2.val);
+    if nr.status != 0 { return err_rat(nr.status); }
+    let dr: I64Res = ck64_mul(ad / g2.val, bd / g1.val);
+    if dr.status != 0 { return err_rat(dr.status); }
+    return ok_rat(nr.val, dr.val);
+}
+
+pub fn rat_div_v(an: i64, ad: i64, bn: i64, bd: i64) -> RatRes {
+    if bn == 0 { return err_rat(-2); }
+    if an == 0 { return ok_rat(0, 1); }
+    let mut rn: i64 = bd;
+    let mut rd: i64 = bn;
+    if rd < 0 {
+        let nr: I64Res = ck64_neg(rn);
+        if nr.status != 0 { return err_rat(nr.status); }
+        let dr: I64Res = ck64_neg(rd);
+        if dr.status != 0 { return err_rat(dr.status); }
+        rn = nr.val;
+        rd = dr.val;
+    }
+    return rat_mul_v(an, ad, rn, rd);
+}
+
+pub fn rat_pow_int_v(an: i64, ad: i64, exp: i32) -> RatRes {
+    if exp == 0 { return ok_rat(1, 1); }
+    let mut bn: i64 = an;
+    let mut bd: i64 = ad;
+    let mut e: i32 = exp;
+    if e < 0 {
+        if bn == 0 { return err_rat(-2); }
+        let mut tn: i64 = bd;
+        let mut td: i64 = bn;
+        if td < 0 {
+            let nr: I64Res = ck64_neg(tn);
+            if nr.status != 0 { return err_rat(nr.status); }
+            let dr: I64Res = ck64_neg(td);
+            if dr.status != 0 { return err_rat(dr.status); }
+            tn = nr.val;
+            td = dr.val;
+        }
+        bn = tn;
+        bd = td;
+        if e == -2147483647 - 1 { return err_rat(-1); }
+        e = -e;
+    }
+    let mut rn: i64 = 1;
+    let mut rd: i64 = 1;
+    while e > 0 {
+        if (e % 2) == 1 {
+            let pr: RatRes = rat_mul_v(rn, rd, bn, bd);
+            if pr.status != 0 { return err_rat(pr.status); }
+            rn = pr.val.num;
+            rd = pr.val.den;
+        }
+        e = e / 2;
+        if e > 0 {
+            let sq: RatRes = rat_mul_v(bn, bd, bn, bd);
+            if sq.status != 0 { return err_rat(sq.status); }
+            bn = sq.val.num;
+            bd = sq.val.den;
+        }
+    }
+    return ok_rat(rn, rd);
+}
+
+// ---------------------------------------------------------------------------
+// Section 2: Forward-Mode 1st-Order Dual Numbers (`Dual`)
+// ---------------------------------------------------------------------------
+
+pub struct Dual {
+    val: Rat,
+    deriv: Rat,
+}
+
+pub struct DualRes {
+    status: i32,
+    val: Dual,
+}
+
+fn ok_dual(vn: i64, vd: i64, dn: i64, dd: i64) -> DualRes {
+    return DualRes {
+        status: 0,
+        val: Dual { val: Rat { num: vn, den: vd }, deriv: Rat { num: dn, den: dd } },
+    };
+}
+
+fn err_dual(code: i32) -> DualRes {
+    return DualRes {
+        status: code,
+        val: Dual { val: Rat { num: 0, den: 1 }, deriv: Rat { num: 0, den: 1 } },
+    };
+}
+
+pub fn dual_const(n: i64, d: i64) -> DualRes {
+    let vr: RatRes = rat_new(n, d);
+    if vr.status != 0 { return err_dual(vr.status); }
+    return ok_dual(vr.val.num, vr.val.den, 0, 1);
+}
+
+pub fn dual_var(n: i64, d: i64) -> DualRes {
+    let vr: RatRes = rat_new(n, d);
+    if vr.status != 0 { return err_dual(vr.status); }
+    return ok_dual(vr.val.num, vr.val.den, 1, 1);
+}
+
+pub fn dual_var_seed(n: i64, d: i64, sn: i64, sd: i64) -> DualRes {
+    let vr: RatRes = rat_new(n, d);
+    if vr.status != 0 { return err_dual(vr.status); }
+    let sr: RatRes = rat_new(sn, sd);
+    if sr.status != 0 { return err_dual(sr.status); }
+    return ok_dual(vr.val.num, vr.val.den, sr.val.num, sr.val.den);
+}
+
+pub fn dual_neg(a: &Dual) -> DualRes {
+    let nv: RatRes = rat_neg_v(a.val.num, a.val.den);
+    if nv.status != 0 { return err_dual(nv.status); }
+    let nd: RatRes = rat_neg_v(a.deriv.num, a.deriv.den);
+    if nd.status != 0 { return err_dual(nd.status); }
+    return ok_dual(nv.val.num, nv.val.den, nd.val.num, nd.val.den);
+}
+
+pub fn dual_add(a: &Dual, b: &Dual) -> DualRes {
+    let vr: RatRes = rat_add_v(a.val.num, a.val.den, b.val.num, b.val.den);
+    if vr.status != 0 { return err_dual(vr.status); }
+    let dr: RatRes = rat_add_v(a.deriv.num, a.deriv.den, b.deriv.num, b.deriv.den);
+    if dr.status != 0 { return err_dual(dr.status); }
+    return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+}
+
+pub fn dual_sub(a: &Dual, b: &Dual) -> DualRes {
+    let vr: RatRes = rat_sub_v(a.val.num, a.val.den, b.val.num, b.val.den);
+    if vr.status != 0 { return err_dual(vr.status); }
+    let dr: RatRes = rat_sub_v(a.deriv.num, a.deriv.den, b.deriv.num, b.deriv.den);
+    if dr.status != 0 { return err_dual(dr.status); }
+    return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+}
+
+pub fn dual_mul(a: &Dual, b: &Dual) -> DualRes {
+    let vr: RatRes = rat_mul_v(a.val.num, a.val.den, b.val.num, b.val.den);
+    if vr.status != 0 { return err_dual(vr.status); }
+    let t1: RatRes = rat_mul_v(a.deriv.num, a.deriv.den, b.val.num, b.val.den);
+    if t1.status != 0 { return err_dual(t1.status); }
+    let t2: RatRes = rat_mul_v(a.val.num, a.val.den, b.deriv.num, b.deriv.den);
+    if t2.status != 0 { return err_dual(t2.status); }
+    let dr: RatRes = rat_add_v(t1.val.num, t1.val.den, t2.val.num, t2.val.den);
+    if dr.status != 0 { return err_dual(dr.status); }
+    return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+}
+
+pub fn dual_div(a: &Dual, b: &Dual) -> DualRes {
+    let vr: RatRes = rat_div_v(a.val.num, a.val.den, b.val.num, b.val.den);
+    if vr.status != 0 { return err_dual(vr.status); }
+    // (a' - (a/b)*b') / b
+    let qb: RatRes = rat_mul_v(vr.val.num, vr.val.den, b.deriv.num, b.deriv.den);
+    if qb.status != 0 { return err_dual(qb.status); }
+    let num: RatRes = rat_sub_v(a.deriv.num, a.deriv.den, qb.val.num, qb.val.den);
+    if num.status != 0 { return err_dual(num.status); }
+    let dr: RatRes = rat_div_v(num.val.num, num.val.den, b.val.num, b.val.den);
+    if dr.status != 0 { return err_dual(dr.status); }
+    return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+}
+
+pub fn dual_pow_int(a: &Dual, exp: i32) -> DualRes {
+    if exp == 0 {
+        return ok_dual(1, 1, 0, 1);
+    }
+    let vr: RatRes = rat_pow_int_v(a.val.num, a.val.den, exp);
+    if vr.status != 0 { return err_dual(vr.status); }
+    if a.deriv.num == 0 {
+        return ok_dual(vr.val.num, vr.val.den, 0, 1);
+    }
+    // d(a^n) = n * a^(n-1) * a'
+    let pm1: RatRes = rat_pow_int_v(a.val.num, a.val.den, exp - 1);
+    if pm1.status != 0 { return err_dual(pm1.status); }
+    let n_pm1: RatRes = rat_mul_v(i32_to_i64(exp), 1, pm1.val.num, pm1.val.den);
+    if n_pm1.status != 0 { return err_dual(n_pm1.status); }
+    let dr: RatRes = rat_mul_v(n_pm1.val.num, n_pm1.val.den, a.deriv.num, a.deriv.den);
+    if dr.status != 0 { return err_dual(dr.status); }
+    return ok_dual(vr.val.num, vr.val.den, dr.val.num, dr.val.den);
+}
+
+// ---------------------------------------------------------------------------
+// Section 3: Forward-Mode 2nd-Order Jets (`Jet2`: val, f', f'')
+// ---------------------------------------------------------------------------
+
+pub struct Jet2 {
+    val: Rat,
+    d1: Rat,
+    d2: Rat,
+}
+
+pub struct Jet2Res {
+    status: i32,
+    val: Jet2,
+}
+
+fn ok_jet2(vn: i64, vd: i64, d1n: i64, d1d: i64, d2n: i64, d2d: i64) -> Jet2Res {
+    return Jet2Res {
+        status: 0,
+        val: Jet2 {
+            val: Rat { num: vn, den: vd },
+            d1: Rat { num: d1n, den: d1d },
+            d2: Rat { num: d2n, den: d2d },
+        },
+    };
+}
+
+fn err_jet2(code: i32) -> Jet2Res {
+    return Jet2Res {
+        status: code,
+        val: Jet2 {
+            val: Rat { num: 0, den: 1 },
+            d1: Rat { num: 0, den: 1 },
+            d2: Rat { num: 0, den: 1 },
+        },
+    };
+}
+
+pub fn jet2_const(n: i64, d: i64) -> Jet2Res {
+    let vr: RatRes = rat_new(n, d);
+    if vr.status != 0 { return err_jet2(vr.status); }
+    return ok_jet2(vr.val.num, vr.val.den, 0, 1, 0, 1);
+}
+
+pub fn jet2_var(n: i64, d: i64, sn: i64, sd: i64) -> Jet2Res {
+    let vr: RatRes = rat_new(n, d);
+    if vr.status != 0 { return err_jet2(vr.status); }
+    let sr: RatRes = rat_new(sn, sd);
+    if sr.status != 0 { return err_jet2(sr.status); }
+    return ok_jet2(vr.val.num, vr.val.den, sr.val.num, sr.val.den, 0, 1);
+}
+
+pub fn jet2_add(a: &Jet2, b: &Jet2) -> Jet2Res {
+    let v: RatRes = rat_add_v(a.val.num, a.val.den, b.val.num, b.val.den);
+    if v.status != 0 { return err_jet2(v.status); }
+    let d1: RatRes = rat_add_v(a.d1.num, a.d1.den, b.d1.num, b.d1.den);
+    if d1.status != 0 { return err_jet2(d1.status); }
+    let d2: RatRes = rat_add_v(a.d2.num, a.d2.den, b.d2.num, b.d2.den);
+    if d2.status != 0 { return err_jet2(d2.status); }
+    return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, d2.val.num, d2.val.den);
+}
+
+pub fn jet2_sub(a: &Jet2, b: &Jet2) -> Jet2Res {
+    let v: RatRes = rat_sub_v(a.val.num, a.val.den, b.val.num, b.val.den);
+    if v.status != 0 { return err_jet2(v.status); }
+    let d1: RatRes = rat_sub_v(a.d1.num, a.d1.den, b.d1.num, b.d1.den);
+    if d1.status != 0 { return err_jet2(d1.status); }
+    let d2: RatRes = rat_sub_v(a.d2.num, a.d2.den, b.d2.num, b.d2.den);
+    if d2.status != 0 { return err_jet2(d2.status); }
+    return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, d2.val.num, d2.val.den);
+}
+
+pub fn jet2_mul(a: &Jet2, b: &Jet2) -> Jet2Res {
+    let v: RatRes = rat_mul_v(a.val.num, a.val.den, b.val.num, b.val.den);
+    if v.status != 0 { return err_jet2(v.status); }
+    // (ab)' = a'b + ab'
+    let p1: RatRes = rat_mul_v(a.d1.num, a.d1.den, b.val.num, b.val.den);
+    if p1.status != 0 { return err_jet2(p1.status); }
+    let p2: RatRes = rat_mul_v(a.val.num, a.val.den, b.d1.num, b.d1.den);
+    if p2.status != 0 { return err_jet2(p2.status); }
+    let d1: RatRes = rat_add_v(p1.val.num, p1.val.den, p2.val.num, p2.val.den);
+    if d1.status != 0 { return err_jet2(d1.status); }
+    // (ab)'' = a''b + 2 a' b' + a b''
+    let q1: RatRes = rat_mul_v(a.d2.num, a.d2.den, b.val.num, b.val.den);
+    if q1.status != 0 { return err_jet2(q1.status); }
+    let q2a: RatRes = rat_mul_v(a.d1.num, a.d1.den, b.d1.num, b.d1.den);
+    if q2a.status != 0 { return err_jet2(q2a.status); }
+    let q2: RatRes = rat_mul_v(2, 1, q2a.val.num, q2a.val.den);
+    if q2.status != 0 { return err_jet2(q2.status); }
+    let q3: RatRes = rat_mul_v(a.val.num, a.val.den, b.d2.num, b.d2.den);
+    if q3.status != 0 { return err_jet2(q3.status); }
+    let s1: RatRes = rat_add_v(q1.val.num, q1.val.den, q2.val.num, q2.val.den);
+    if s1.status != 0 { return err_jet2(s1.status); }
+    let d2: RatRes = rat_add_v(s1.val.num, s1.val.den, q3.val.num, q3.val.den);
+    if d2.status != 0 { return err_jet2(d2.status); }
+    return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, d2.val.num, d2.val.den);
+}
+
+pub fn jet2_div(a: &Jet2, b: &Jet2) -> Jet2Res {
+    // q = a / b
+    let q: RatRes = rat_div_v(a.val.num, a.val.den, b.val.num, b.val.den);
+    if q.status != 0 { return err_jet2(q.status); }
+    // q' = (a' - q b') / b
+    let qb1: RatRes = rat_mul_v(q.val.num, q.val.den, b.d1.num, b.d1.den);
+    if qb1.status != 0 { return err_jet2(qb1.status); }
+    let n1: RatRes = rat_sub_v(a.d1.num, a.d1.den, qb1.val.num, qb1.val.den);
+    if n1.status != 0 { return err_jet2(n1.status); }
+    let q1: RatRes = rat_div_v(n1.val.num, n1.val.den, b.val.num, b.val.den);
+    if q1.status != 0 { return err_jet2(q1.status); }
+    // q'' = (a'' - 2 q' b' - q b'') / b
+    let t1a: RatRes = rat_mul_v(q1.val.num, q1.val.den, b.d1.num, b.d1.den);
+    if t1a.status != 0 { return err_jet2(t1a.status); }
+    let t1: RatRes = rat_mul_v(2, 1, t1a.val.num, t1a.val.den);
+    if t1.status != 0 { return err_jet2(t1.status); }
+    let t2: RatRes = rat_mul_v(q.val.num, q.val.den, b.d2.num, b.d2.den);
+    if t2.status != 0 { return err_jet2(t2.status); }
+    let s1: RatRes = rat_sub_v(a.d2.num, a.d2.den, t1.val.num, t1.val.den);
+    if s1.status != 0 { return err_jet2(s1.status); }
+    let s2: RatRes = rat_sub_v(s1.val.num, s1.val.den, t2.val.num, t2.val.den);
+    if s2.status != 0 { return err_jet2(s2.status); }
+    let q2: RatRes = rat_div_v(s2.val.num, s2.val.den, b.val.num, b.val.den);
+    if q2.status != 0 { return err_jet2(q2.status); }
+    return ok_jet2(q.val.num, q.val.den, q1.val.num, q1.val.den, q2.val.num, q2.val.den);
+}
+
+pub fn jet2_pow_int(a: &Jet2, exp: i32) -> Jet2Res {
+    if exp == 0 {
+        return ok_jet2(1, 1, 0, 1, 0, 1);
+    }
+    let v: RatRes = rat_pow_int_v(a.val.num, a.val.den, exp);
+    if v.status != 0 { return err_jet2(v.status); }
+    let n64: i64 = i32_to_i64(exp);
+    // d1 = n * a^(n-1) * a'
+    let pm1: RatRes = rat_pow_int_v(a.val.num, a.val.den, exp - 1);
+    if pm1.status != 0 { return err_jet2(pm1.status); }
+    let c1: RatRes = rat_mul_v(n64, 1, pm1.val.num, pm1.val.den);
+    if c1.status != 0 { return err_jet2(c1.status); }
+    let d1: RatRes = rat_mul_v(c1.val.num, c1.val.den, a.d1.num, a.d1.den);
+    if d1.status != 0 { return err_jet2(d1.status); }
+    // d2 = n*(n-1)*a^(n-2)*(a')^2 + n*a^(n-1)*a''
+    let term2: RatRes = rat_mul_v(c1.val.num, c1.val.den, a.d2.num, a.d2.den);
+    if term2.status != 0 { return err_jet2(term2.status); }
+    if exp == 1 || a.d1.num == 0 {
+        return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, term2.val.num, term2.val.den);
+    }
+    let pm2: RatRes = rat_pow_int_v(a.val.num, a.val.den, exp - 2);
+    if pm2.status != 0 { return err_jet2(pm2.status); }
+    let nn1: I64Res = ck64_mul(n64, i32_to_i64(exp - 1));
+    if nn1.status != 0 { return err_jet2(nn1.status); }
+    let d1sq: RatRes = rat_mul_v(a.d1.num, a.d1.den, a.d1.num, a.d1.den);
+    if d1sq.status != 0 { return err_jet2(d1sq.status); }
+    let c2: RatRes = rat_mul_v(nn1.val, 1, pm2.val.num, pm2.val.den);
+    if c2.status != 0 { return err_jet2(c2.status); }
+    let term1: RatRes = rat_mul_v(c2.val.num, c2.val.den, d1sq.val.num, d1sq.val.den);
+    if term1.status != 0 { return err_jet2(term1.status); }
+    let d2: RatRes = rat_add_v(term1.val.num, term1.val.den, term2.val.num, term2.val.den);
+    if d2.status != 0 { return err_jet2(d2.status); }
+    return ok_jet2(v.val.num, v.val.den, d1.val.num, d1.val.den, d2.val.num, d2.val.den);
+}
+
+// ---------------------------------------------------------------------------
+// Section 4: Reverse-Mode Computational Graph Tape (`AdTape`)
+// ---------------------------------------------------------------------------
+
+// Node layout (48 bytes):
+//   0..4   op   (0=CONST, 1=VAR, 2=ADD, 3=SUB, 4=MUL, 5=DIV, 6=NEG, 7=POW_INT)
+//   4..8   a    parent 0 index (-1 if none)
+//   8..12  b    parent 1 index (-1 if none)
+//  12..16  exp  integer exponent (for POW_INT)
+//  16..32  val  Rat (num: i64 LE, den: i64 LE)
+//  32..48  grad Rat (num: i64 LE, den: i64 LE)
+
+fn op_const() -> i32 { return 0; }
+fn op_var() -> i32 { return 1; }
+fn op_add() -> i32 { return 2; }
+fn op_sub() -> i32 { return 3; }
+fn op_mul() -> i32 { return 4; }
+fn op_div() -> i32 { return 5; }
+fn op_neg() -> i32 { return 6; }
+fn op_pow_int() -> i32 { return 7; }
+
+pub struct AdTape {
+    len: i32,
+    cap: i32,
+    data: Buf,
+}
+
+pub struct AdTapeRes {
+    status: i32,
+    val: AdTape,
+}
+
+pub fn ad_tape_free(t: AdTape) -> i32 {
+    return buf_free(t.data);
+}
+
+pub fn ad_tape_new(cap_nodes: i32) -> AdTapeRes {
+    if cap_nodes <= 0 || cap_nodes > 4096 {
+        return AdTapeRes { status: -1, val: AdTape { len: 0, cap: 0, data: buf_new(8) } };
+    }
+    let bytes: i32 = cap_nodes * 48;
+    let b: Buf = buf_new(bytes);
+    let mut i: i32 = 0;
+    while i < bytes {
+        if buf_push(b, 0) != 0 {
+            let df: i32 = buf_free(b);
+            return AdTapeRes { status: -3, val: AdTape { len: 0, cap: 0, data: buf_new(8) } };
+        }
+        i = i + 1;
+    }
+    return AdTapeRes { status: 0, val: AdTape { len: 0, cap: cap_nodes, data: b } };
+}
+
+fn ad_node_off(id: i32) -> i32 { return id * 48; }
+
+fn ad_write_node(t: &mut AdTape, op: i32, a: i32, b: i32, exp: i32, vn: i64, vd: i64) -> I32Res {
+    if t.len >= t.cap { return err_i32(-3); }
+    let id: i32 = t.len;
+    let off: i32 = ad_node_off(id);
+    if buf_set_i32_le(t.data, off, op) != 0 { return err_i32(-3); }
+    if buf_set_i32_le(t.data, off + 4, a) != 0 { return err_i32(-3); }
+    if buf_set_i32_le(t.data, off + 8, b) != 0 { return err_i32(-3); }
+    if buf_set_i32_le(t.data, off + 12, exp) != 0 { return err_i32(-3); }
+    if buf_set_i64_le(t.data, off + 16, vn) != 0 { return err_i32(-3); }
+    if buf_set_i64_le(t.data, off + 24, vd) != 0 { return err_i32(-3); }
+    if buf_set_i64_le(t.data, off + 32, 0) != 0 { return err_i32(-3); }
+    if buf_set_i64_le(t.data, off + 40, 1) != 0 { return err_i32(-3); }
+    t.len = id + 1;
+    return ok_i32(id);
+}
+
+fn ad_val_raw(data: Buf, len: i32, id: i32) -> RatRes {
+    if id < 0 || id >= len { return err_rat(-1); }
+    let off: i32 = ad_node_off(id);
+    let n: I64Res = buf_get_i64_le(data, off + 16);
+    if n.status != 0 { return err_rat(n.status); }
+    let d: I64Res = buf_get_i64_le(data, off + 24);
+    if d.status != 0 { return err_rat(d.status); }
+    return ok_rat(n.val, d.val);
+}
+
+pub fn ad_val(t: &AdTape, id: i32) -> RatRes {
+    return ad_val_raw(t.data, t.len, id);
+}
+
+pub fn ad_grad(t: &AdTape, id: i32) -> RatRes {
+    if id < 0 || id >= t.len { return err_rat(-1); }
+    let off: i32 = ad_node_off(id);
+    let n: I64Res = buf_get_i64_le(t.data, off + 32);
+    if n.status != 0 { return err_rat(n.status); }
+    let d: I64Res = buf_get_i64_le(t.data, off + 40);
+    if d.status != 0 { return err_rat(d.status); }
+    return ok_rat(n.val, d.val);
+}
+
+fn ad_add_grad(t: &mut AdTape, id: i32, gn: i64, gd: i64) -> i32 {
+    if gn == 0 { return 0; }
+    let off: i32 = ad_node_off(id);
+    let cn: I64Res = buf_get_i64_le(t.data, off + 32);
+    let cd: I64Res = buf_get_i64_le(t.data, off + 40);
+    if cn.status != 0 || cd.status != 0 { return -3; }
+    let sr: RatRes = rat_add_v(cn.val, cd.val, gn, gd);
+    if sr.status != 0 { return sr.status; }
+    if buf_set_i64_le(t.data, off + 32, sr.val.num) != 0 { return -3; }
+    return buf_set_i64_le(t.data, off + 40, sr.val.den);
+}
+
+pub fn ad_const(t: &mut AdTape, n: i64, d: i64) -> I32Res {
+    let vr: RatRes = rat_new(n, d);
+    if vr.status != 0 { return err_i32(vr.status); }
+    return ad_write_node(t, op_const(), -1, -1, 0, vr.val.num, vr.val.den);
+}
+
+pub fn ad_var(t: &mut AdTape, n: i64, d: i64) -> I32Res {
+    let vr: RatRes = rat_new(n, d);
+    if vr.status != 0 { return err_i32(vr.status); }
+    return ad_write_node(t, op_var(), -1, -1, 0, vr.val.num, vr.val.den);
+}
+
+pub fn ad_neg(t: &mut AdTape, a: i32) -> I32Res {
+    let va: RatRes = ad_val_raw(t.data, t.len, a);
+    if va.status != 0 { return err_i32(va.status); }
+    let vr: RatRes = rat_neg_v(va.val.num, va.val.den);
+    if vr.status != 0 { return err_i32(vr.status); }
+    return ad_write_node(t, op_neg(), a, -1, 0, vr.val.num, vr.val.den);
+}
+
+pub fn ad_add(t: &mut AdTape, a: i32, b: i32) -> I32Res {
+    let va: RatRes = ad_val_raw(t.data, t.len, a);
+    if va.status != 0 { return err_i32(va.status); }
+    let vb: RatRes = ad_val_raw(t.data, t.len, b);
+    if vb.status != 0 { return err_i32(vb.status); }
+    let vr: RatRes = rat_add_v(va.val.num, va.val.den, vb.val.num, vb.val.den);
+    if vr.status != 0 { return err_i32(vr.status); }
+    return ad_write_node(t, op_add(), a, b, 0, vr.val.num, vr.val.den);
+}
+
+pub fn ad_sub(t: &mut AdTape, a: i32, b: i32) -> I32Res {
+    let va: RatRes = ad_val_raw(t.data, t.len, a);
+    if va.status != 0 { return err_i32(va.status); }
+    let vb: RatRes = ad_val_raw(t.data, t.len, b);
+    if vb.status != 0 { return err_i32(vb.status); }
+    let vr: RatRes = rat_sub_v(va.val.num, va.val.den, vb.val.num, vb.val.den);
+    if vr.status != 0 { return err_i32(vr.status); }
+    return ad_write_node(t, op_sub(), a, b, 0, vr.val.num, vr.val.den);
+}
+
+pub fn ad_mul(t: &mut AdTape, a: i32, b: i32) -> I32Res {
+    let va: RatRes = ad_val_raw(t.data, t.len, a);
+    if va.status != 0 { return err_i32(va.status); }
+    let vb: RatRes = ad_val_raw(t.data, t.len, b);
+    if vb.status != 0 { return err_i32(vb.status); }
+    let vr: RatRes = rat_mul_v(va.val.num, va.val.den, vb.val.num, vb.val.den);
+    if vr.status != 0 { return err_i32(vr.status); }
+    return ad_write_node(t, op_mul(), a, b, 0, vr.val.num, vr.val.den);
+}
+
+pub fn ad_div(t: &mut AdTape, a: i32, b: i32) -> I32Res {
+    let va: RatRes = ad_val_raw(t.data, t.len, a);
+    if va.status != 0 { return err_i32(va.status); }
+    let vb: RatRes = ad_val_raw(t.data, t.len, b);
+    if vb.status != 0 { return err_i32(vb.status); }
+    let vr: RatRes = rat_div_v(va.val.num, va.val.den, vb.val.num, vb.val.den);
+    if vr.status != 0 { return err_i32(vr.status); }
+    return ad_write_node(t, op_div(), a, b, 0, vr.val.num, vr.val.den);
+}
+
+pub fn ad_pow_int(t: &mut AdTape, a: i32, exp: i32) -> I32Res {
+    let va: RatRes = ad_val_raw(t.data, t.len, a);
+    if va.status != 0 { return err_i32(va.status); }
+    let vr: RatRes = rat_pow_int_v(va.val.num, va.val.den, exp);
+    if vr.status != 0 { return err_i32(vr.status); }
+    return ad_write_node(t, op_pow_int(), a, -1, exp, vr.val.num, vr.val.den);
+}
+
+pub fn ad_backward(t: &mut AdTape, root: i32) -> i32 {
+    if root < 0 || root >= t.len { return -1; }
+    // Zero all adjoints.
+    let mut z: i32 = 0;
+    while z < t.len {
+        let off: i32 = ad_node_off(z);
+        if buf_set_i64_le(t.data, off + 32, 0) != 0 { return -3; }
+        if buf_set_i64_le(t.data, off + 40, 1) != 0 { return -3; }
+        z = z + 1;
+    }
+    // Seed root adjoint = 1.
+    let roff: i32 = ad_node_off(root);
+    if buf_set_i64_le(t.data, roff + 32, 1) != 0 { return -3; }
+    if buf_set_i64_le(t.data, roff + 40, 1) != 0 { return -3; }
+
+    // Reverse sweep.
+    let mut i: i32 = root;
+    while i >= 0 {
+        let off: i32 = ad_node_off(i);
+        let gn_r: I64Res = buf_get_i64_le(t.data, off + 32);
+        let gd_r: I64Res = buf_get_i64_le(t.data, off + 40);
+        if gn_r.status != 0 || gd_r.status != 0 { return -3; }
+        let gn: i64 = gn_r.val;
+        let gd: i64 = gd_r.val;
+        if gn != 0 {
+            let op_r: I32Res = buf_get_i32_le(t.data, off);
+            let a_r: I32Res = buf_get_i32_le(t.data, off + 4);
+            let b_r: I32Res = buf_get_i32_le(t.data, off + 8);
+            let exp_r: I32Res = buf_get_i32_le(t.data, off + 12);
+            let op: i32 = op_r.val;
+            let pa: i32 = a_r.val;
+            let pb: i32 = b_r.val;
+
+            if op == op_add() {
+                let r1: i32 = ad_add_grad(t, pa, gn, gd);
+                if r1 != 0 { return r1; }
+                let r2: i32 = ad_add_grad(t, pb, gn, gd);
+                if r2 != 0 { return r2; }
+            } else if op == op_sub() {
+                let r1: i32 = ad_add_grad(t, pa, gn, gd);
+                if r1 != 0 { return r1; }
+                let ng: RatRes = rat_neg_v(gn, gd);
+                if ng.status != 0 { return ng.status; }
+                let r2: i32 = ad_add_grad(t, pb, ng.val.num, ng.val.den);
+                if r2 != 0 { return r2; }
+            } else if op == op_neg() {
+                let ng: RatRes = rat_neg_v(gn, gd);
+                if ng.status != 0 { return ng.status; }
+                let r1: i32 = ad_add_grad(t, pa, ng.val.num, ng.val.den);
+                if r1 != 0 { return r1; }
+            } else if op == op_mul() {
+                let va: RatRes = ad_val_raw(t.data, t.len, pa);
+                let vb: RatRes = ad_val_raw(t.data, t.len, pb);
+                let da: RatRes = rat_mul_v(gn, gd, vb.val.num, vb.val.den);
+                if da.status != 0 { return da.status; }
+                let db: RatRes = rat_mul_v(gn, gd, va.val.num, va.val.den);
+                if db.status != 0 { return db.status; }
+                let r1: i32 = ad_add_grad(t, pa, da.val.num, da.val.den);
+                if r1 != 0 { return r1; }
+                let r2: i32 = ad_add_grad(t, pb, db.val.num, db.val.den);
+                if r2 != 0 { return r2; }
+            } else if op == op_div() {
+                // z = a / b => dz/da = 1/b, dz/db = -z/b
+                let vz_n: I64Res = buf_get_i64_le(t.data, off + 16);
+                let vz_d: I64Res = buf_get_i64_le(t.data, off + 24);
+                let vb: RatRes = ad_val_raw(t.data, t.len, pb);
+                let da: RatRes = rat_div_v(gn, gd, vb.val.num, vb.val.den);
+                if da.status != 0 { return da.status; }
+                let z_over_b: RatRes = rat_div_v(vz_n.val, vz_d.val, vb.val.num, vb.val.den);
+                if z_over_b.status != 0 { return z_over_b.status; }
+                let neg_zb: RatRes = rat_neg_v(z_over_b.val.num, z_over_b.val.den);
+                if neg_zb.status != 0 { return neg_zb.status; }
+                let db: RatRes = rat_mul_v(gn, gd, neg_zb.val.num, neg_zb.val.den);
+                if db.status != 0 { return db.status; }
+                let r1: i32 = ad_add_grad(t, pa, da.val.num, da.val.den);
+                if r1 != 0 { return r1; }
+                let r2: i32 = ad_add_grad(t, pb, db.val.num, db.val.den);
+                if r2 != 0 { return r2; }
+            } else if op == op_pow_int() {
+                let exp: i32 = exp_r.val;
+                if exp != 0 {
+                    let va: RatRes = ad_val_raw(t.data, t.len, pa);
+                    let pm1: RatRes = rat_pow_int_v(va.val.num, va.val.den, exp - 1);
+                    if pm1.status != 0 { return pm1.status; }
+                    let n_pm1: RatRes = rat_mul_v(i32_to_i64(exp), 1, pm1.val.num, pm1.val.den);
+                    if n_pm1.status != 0 { return n_pm1.status; }
+                    let da: RatRes = rat_mul_v(gn, gd, n_pm1.val.num, n_pm1.val.den);
+                    if da.status != 0 { return da.status; }
+                    let r1: i32 = ad_add_grad(t, pa, da.val.num, da.val.den);
+                    if r1 != 0 { return r1; }
+                }
+            }
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Section 5: Self-Test Suite (cross-checked against Python fractions.Fraction)
+// ---------------------------------------------------------------------------
+
+fn eval_multi_dual(xn: i64, xd: i64, yn: i64, yd: i64, zn: i64, zd: i64, sx: i64, sy: i64, sz: i64) -> DualRes {
+    // h(x,y,z) = (x^2*y + y^3*z) / (x + z^2) - (x - 2*y)^3 * z^(-1)
+    let x: DualRes = dual_var_seed(xn, xd, sx, 1);
+    let y: DualRes = dual_var_seed(yn, yd, sy, 1);
+    let z: DualRes = dual_var_seed(zn, zd, sz, 1);
+    let c2: DualRes = dual_const(2, 1);
+    let x2: DualRes = dual_pow_int(&x.val, 2);
+    let x2y: DualRes = dual_mul(&x2.val, &y.val);
+    let y3: DualRes = dual_pow_int(&y.val, 3);
+    let y3z: DualRes = dual_mul(&y3.val, &z.val);
+    let num: DualRes = dual_add(&x2y.val, &y3z.val);
+    let z2: DualRes = dual_pow_int(&z.val, 2);
+    let den: DualRes = dual_add(&x.val, &z2.val);
+    let t1: DualRes = dual_div(&num.val, &den.val);
+    let two_y: DualRes = dual_mul(&c2.val, &y.val);
+    let xm2y: DualRes = dual_sub(&x.val, &two_y.val);
+    let xm2y3: DualRes = dual_pow_int(&xm2y.val, 3);
+    let zinv: DualRes = dual_pow_int(&z.val, -1);
+    let t2: DualRes = dual_mul(&xm2y3.val, &zinv.val);
+    return dual_sub(&t1.val, &t2.val);
+}
+
+fn eval_hessian_dir(xn: i64, yn: i64, zn: i64, sx: i64, sy: i64, sz: i64) -> Jet2Res {
+    // p(x,y,z) = x^2*y + y^2*z + z^2*x + x*y*z
+    let x: Jet2Res = jet2_var(xn, 1, sx, 1);
+    let y: Jet2Res = jet2_var(yn, 1, sy, 1);
+    let z: Jet2Res = jet2_var(zn, 1, sz, 1);
+    let x2: Jet2Res = jet2_pow_int(&x.val, 2);
+    let y2: Jet2Res = jet2_pow_int(&y.val, 2);
+    let z2: Jet2Res = jet2_pow_int(&z.val, 2);
+    let t1: Jet2Res = jet2_mul(&x2.val, &y.val);
+    let t2: Jet2Res = jet2_mul(&y2.val, &z.val);
+    let t3: Jet2Res = jet2_mul(&z2.val, &x.val);
+    let xy: Jet2Res = jet2_mul(&x.val, &y.val);
+    let t4: Jet2Res = jet2_mul(&xy.val, &z.val);
+    let s1: Jet2Res = jet2_add(&t1.val, &t2.val);
+    let s2: Jet2Res = jet2_add(&t3.val, &t4.val);
+    return jet2_add(&s1.val, &s2.val);
+}
+
+fn test_univariate_poly_quot_chain() -> i32 {
+    // 1. Polynomial: 3x^4 - 5x^3 + (7/2)x^2 - 11x + 13 at x = 2/3
+    //    Exact: f = 19/3, f' = -85/9, f'' = 3
+    let x: Jet2Res = jet2_var(2, 3, 1, 1);
+    let c3: Jet2Res = jet2_const(3, 1);
+    let c5: Jet2Res = jet2_const(5, 1);
+    let c7h: Jet2Res = jet2_const(7, 2);
+    let c11: Jet2Res = jet2_const(11, 1);
+    let c13: Jet2Res = jet2_const(13, 1);
+    let x4: Jet2Res = jet2_pow_int(&x.val, 4);
+    let x3: Jet2Res = jet2_pow_int(&x.val, 3);
+    let x2: Jet2Res = jet2_pow_int(&x.val, 2);
+    let p1: Jet2Res = jet2_mul(&c3.val, &x4.val);
+    let p2: Jet2Res = jet2_mul(&c5.val, &x3.val);
+    let p3: Jet2Res = jet2_mul(&c7h.val, &x2.val);
+    let p4: Jet2Res = jet2_mul(&c11.val, &x.val);
+    let s1: Jet2Res = jet2_sub(&p1.val, &p2.val);
+    let s2: Jet2Res = jet2_add(&s1.val, &p3.val);
+    let s3: Jet2Res = jet2_sub(&s2.val, &p4.val);
+    let poly: Jet2Res = jet2_add(&s3.val, &c13.val);
+    if poly.status != 0 { return 101; }
+    if rat_eq(poly.val.val.num, poly.val.val.den, 19, 3) != 1 { return 102; }
+    if rat_eq(poly.val.d1.num, poly.val.d1.den, -85, 9) != 1 { return 103; }
+    if rat_eq(poly.val.d2.num, poly.val.d2.den, 3, 1) != 1 { return 104; }
+
+    // 2. Quotient: (2x^2 + 3x - 1) / (5x^2 - x + 7) at x = -3/5
+    //    Exact: f = -52/235, f' = -223/2209
+    let qx: DualRes = dual_var(-3, 5);
+    let q2: DualRes = dual_const(2, 1);
+    let q3: DualRes = dual_const(3, 1);
+    let q1: DualRes = dual_const(1, 1);
+    let q5: DualRes = dual_const(5, 1);
+    let q7: DualRes = dual_const(7, 1);
+    let qx2: DualRes = dual_pow_int(&qx.val, 2);
+    let u1: DualRes = dual_mul(&q2.val, &qx2.val);
+    let u2: DualRes = dual_mul(&q3.val, &qx.val);
+    let u3: DualRes = dual_add(&u1.val, &u2.val);
+    let u: DualRes = dual_sub(&u3.val, &q1.val);
+    let v1: DualRes = dual_mul(&q5.val, &qx2.val);
+    let v2: DualRes = dual_sub(&v1.val, &qx.val);
+    let v: DualRes = dual_add(&v2.val, &q7.val);
+    let quot: DualRes = dual_div(&u.val, &v.val);
+    if quot.status != 0 { return 110; }
+    if rat_eq(quot.val.val.num, quot.val.val.den, -52, 235) != 1 { return 111; }
+    if rat_eq(quot.val.deriv.num, quot.val.deriv.den, -223, 2209) != 1 { return 112; }
+
+    // 3. Chain rule & negative power: (x^2 + 1/3)^(-2) - 2*(x^2 + 1/3)^3 at x = 1/2
+    //    Exact: g = 107609/42336, g' = -99751/8232, g'' = 593051/28812
+    let cx: Jet2Res = jet2_var(1, 2, 1, 1);
+    let c13_r: Jet2Res = jet2_const(1, 3);
+    let c2_r: Jet2Res = jet2_const(2, 1);
+    let cx2: Jet2Res = jet2_pow_int(&cx.val, 2);
+    let t: Jet2Res = jet2_add(&cx2.val, &c13_r.val);
+    let tm2: Jet2Res = jet2_pow_int(&t.val, -2);
+    let t3: Jet2Res = jet2_pow_int(&t.val, 3);
+    let two_t3: Jet2Res = jet2_mul(&c2_r.val, &t3.val);
+    let ch: Jet2Res = jet2_sub(&tm2.val, &two_t3.val);
+    if ch.status != 0 { return 120; }
+    if rat_eq(ch.val.val.num, ch.val.val.den, 107609, 42336) != 1 { return 121; }
+    if rat_eq(ch.val.d1.num, ch.val.d1.den, -99751, 8232) != 1 { return 122; }
+    if rat_eq(ch.val.d2.num, ch.val.d2.den, 593051, 28812) != 1 { return 123; }
+
+    // Cross-check chain rule against reverse-mode AdTape
+    let tr: AdTapeRes = ad_tape_new(32);
+    if tr.status != 0 { let df: i32 = buf_free(tr.val.data); return 124; }
+    let mut tape: AdTape = tr.val;
+    let id_x: I32Res = ad_var(&mut tape, 1, 2);
+    let id_c13: I32Res = ad_const(&mut tape, 1, 3);
+    let id_c2: I32Res = ad_const(&mut tape, 2, 1);
+    let id_x2: I32Res = ad_pow_int(&mut tape, id_x.val, 2);
+    let id_t: I32Res = ad_add(&mut tape, id_x2.val, id_c13.val);
+    let id_tm2: I32Res = ad_pow_int(&mut tape, id_t.val, -2);
+    let id_t3: I32Res = ad_pow_int(&mut tape, id_t.val, 3);
+    let id_2t3: I32Res = ad_mul(&mut tape, id_c2.val, id_t3.val);
+    let id_g: I32Res = ad_sub(&mut tape, id_tm2.val, id_2t3.val);
+    let bw: i32 = ad_backward(&mut tape, id_g.val);
+    let gv: RatRes = ad_val(&tape, id_g.val);
+    let gd: RatRes = ad_grad(&tape, id_x.val);
+    let df_t: i32 = ad_tape_free(tape);
+    if bw != 0 { return 125; }
+    if rat_eq(gv.val.num, gv.val.den, 107609, 42336) != 1 { return 126; }
+    if rat_eq(gd.val.num, gd.val.den, -99751, 8232) != 1 { return 127; }
+    return 0;
+}
+
+fn test_multivariate_grad_and_hessian() -> i32 {
+    // Compare forward Dual vs reverse AdTape vs exact Python symbolic gradient:
+    //   h(x,y,z) = (x^2*y + y^3*z) / (x + z^2) - (x - 2*y)^3 * z^(-1)
+    //   at (1/2, -1/3, 2):
+    //   h  = -3223/3888
+    //   hx = -36881/17496, hy = 463/108, hz = 29383/69984
+    let fx: DualRes = eval_multi_dual(1, 2, -1, 3, 2, 1, 1, 0, 0);
+    let fy: DualRes = eval_multi_dual(1, 2, -1, 3, 2, 1, 0, 1, 0);
+    let fz: DualRes = eval_multi_dual(1, 2, -1, 3, 2, 1, 0, 0, 1);
+    if fx.status != 0 || fy.status != 0 || fz.status != 0 { return 201; }
+    if rat_eq(fx.val.val.num, fx.val.val.den, -3223, 3888) != 1 { return 202; }
+    if rat_eq(fx.val.deriv.num, fx.val.deriv.den, -36881, 17496) != 1 { return 203; }
+    if rat_eq(fy.val.deriv.num, fy.val.deriv.den, 463, 108) != 1 { return 204; }
+    if rat_eq(fz.val.deriv.num, fz.val.deriv.den, 29383, 69984) != 1 { return 205; }
+
+    // Same function on reverse-mode tape (SINGLE backward pass gets all 3 partials!)
+    let tr: AdTapeRes = ad_tape_new(64);
+    if tr.status != 0 { let df: i32 = buf_free(tr.val.data); return 210; }
+    let mut t: AdTape = tr.val;
+    let ix: I32Res = ad_var(&mut t, 1, 2);
+    let iy: I32Res = ad_var(&mut t, -1, 3);
+    let iz: I32Res = ad_var(&mut t, 2, 1);
+    let ic2: I32Res = ad_const(&mut t, 2, 1);
+    let ix2: I32Res = ad_pow_int(&mut t, ix.val, 2);
+    let ix2y: I32Res = ad_mul(&mut t, ix2.val, iy.val);
+    let iy3: I32Res = ad_pow_int(&mut t, iy.val, 3);
+    let iy3z: I32Res = ad_mul(&mut t, iy3.val, iz.val);
+    let inum: I32Res = ad_add(&mut t, ix2y.val, iy3z.val);
+    let iz2: I32Res = ad_pow_int(&mut t, iz.val, 2);
+    let iden: I32Res = ad_add(&mut t, ix.val, iz2.val);
+    let it1: I32Res = ad_div(&mut t, inum.val, iden.val);
+    let i2y: I32Res = ad_mul(&mut t, ic2.val, iy.val);
+    let ixm2y: I32Res = ad_sub(&mut t, ix.val, i2y.val);
+    let ixm2y3: I32Res = ad_pow_int(&mut t, ixm2y.val, 3);
+    let izinv: I32Res = ad_pow_int(&mut t, iz.val, -1);
+    let it2: I32Res = ad_mul(&mut t, ixm2y3.val, izinv.val);
+    let ih: I32Res = ad_sub(&mut t, it1.val, it2.val);
+    let bw: i32 = ad_backward(&mut t, ih.val);
+    let hv: RatRes = ad_val(&t, ih.val);
+    let gx: RatRes = ad_grad(&t, ix.val);
+    let gy: RatRes = ad_grad(&t, iy.val);
+    let gz: RatRes = ad_grad(&t, iz.val);
+    let df: i32 = ad_tape_free(t);
+    if bw != 0 { return 211; }
+    if rat_eq(hv.val.num, hv.val.den, fx.val.val.num, fx.val.val.den) != 1 { return 212; }
+    if rat_eq(gx.val.num, gx.val.den, fx.val.deriv.num, fx.val.deriv.den) != 1 { return 213; }
+    if rat_eq(gy.val.num, gy.val.den, fy.val.deriv.num, fy.val.deriv.den) != 1 { return 214; }
+    if rat_eq(gz.val.num, gz.val.den, fz.val.deriv.num, fz.val.deriv.den) != 1 { return 215; }
+
+    // Exact 3x3 Hessian of p(x,y,z) = x^2*y + y^2*z + z^2*x + x*y*z at (2, -3, 5)
+    // Exact: [[-6, 9, 7], [9, 10, -4], [7, -4, 4]]
+    let dxx: Jet2Res = eval_hessian_dir(2, -3, 5, 1, 0, 0);
+    let dyy: Jet2Res = eval_hessian_dir(2, -3, 5, 0, 1, 0);
+    let dzz: Jet2Res = eval_hessian_dir(2, -3, 5, 0, 0, 1);
+    let dxy: Jet2Res = eval_hessian_dir(2, -3, 5, 1, 1, 0);
+    let dxz: Jet2Res = eval_hessian_dir(2, -3, 5, 1, 0, 1);
+    let dyz: Jet2Res = eval_hessian_dir(2, -3, 5, 0, 1, 1);
+    let hxx: i64 = dxx.val.d2.num / dxx.val.d2.den;
+    let hyy: i64 = dyy.val.d2.num / dyy.val.d2.den;
+    let hzz: i64 = dzz.val.d2.num / dzz.val.d2.den;
+    let hxy_r: RatRes = rat_div_v(dxy.val.d2.num - hxx - hyy, 1, 2, 1);
+    let hxz_r: RatRes = rat_div_v(dxz.val.d2.num - hxx - hzz, 1, 2, 1);
+    let hyz_r: RatRes = rat_div_v(dyz.val.d2.num - hyy - hzz, 1, 2, 1);
+    if hxx != -6 || hyy != 10 || hzz != 4 { return 220; }
+    if rat_eq(hxy_r.val.num, hxy_r.val.den, 9, 1) != 1 { return 221; }
+    if rat_eq(hxz_r.val.num, hxz_r.val.den, 7, 1) != 1 { return 222; }
+    if rat_eq(hyz_r.val.num, hyz_r.val.den, -4, 1) != 1 { return 223; }
+    return 0;
+}
+
+fn test_errors_and_leak() -> i32 {
+    // Forward div-by-zero & 0^neg
+    let one: DualRes = dual_var(1, 1);
+    let zero: DualRes = dual_const(0, 1);
+    if dual_div(&one.val, &zero.val).status != -2 { return 301; }
+    if dual_pow_int(&zero.val, -1).status != -2 { return 302; }
+    let jz: Jet2Res = jet2_var(0, 1, 1, 1);
+    let j1: Jet2Res = jet2_const(1, 1);
+    if jet2_div(&j1.val, &jz.val).status != -2 { return 303; }
+    if jet2_pow_int(&jz.val, -2).status != -2 { return 304; }
+    if rat_new(1, 0).status != -2 { return 305; }
+    if ck64_mul(i64_max(), 2).status != -1 { return 306; }
+
+    // Tape div-by-zero, 0^neg, capacity exhaustion, invalid index
+    let tr: AdTapeRes = ad_tape_new(2);
+    if tr.status != 0 {
+        let df: i32 = buf_free(tr.val.data);
+        return 310;
+    } else {
+        let mut t: AdTape = tr.val;
+        let a: I32Res = ad_var(&mut t, 1, 1);
+        let z: I32Res = ad_const(&mut t, 0, 1);
+        let mut rc: i32 = 0;
+        if ad_div(&mut t, a.val, z.val).status != -2 { rc = 311; }
+        if rc == 0 && ad_pow_int(&mut t, z.val, -1).status != -2 { rc = 312; }
+        if rc == 0 && ad_add(&mut t, a.val, z.val).status != -3 { rc = 313; }
+        if rc == 0 && ad_val(&t, 99).status != -1 { rc = 314; }
+        let df0: i32 = ad_tape_free(t);
+        if rc != 0 { return rc; }
+    }
+
+    // 100-cycle Buf leak check (exceeds STING_BUF_MAX = 64)
+    let mut i: i32 = 0;
+    while i < 100 {
+        let lr: AdTapeRes = ad_tape_new(8);
+        if lr.status != 0 { let df: i32 = buf_free(lr.val.data); return 400 + i; }
+        let mut lt: AdTape = lr.val;
+        let lx: I32Res = ad_var(&mut lt, i32_to_i64(i + 2), 1);
+        let ly: I32Res = ad_pow_int(&mut lt, lx.val, 3);
+        let lbw: i32 = ad_backward(&mut lt, ly.val);
+        let lg: RatRes = ad_grad(&lt, lx.val);
+        let want: i64 = 3 * i32_to_i64(i + 2) * i32_to_i64(i + 2);
+        let df: i32 = buf_free(lt.data);
+        if lbw != 0 || rat_eq(lg.val.num, lg.val.den, want, 1) != 1 {
+            return 450 + i;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn main() -> i32 {
+    let mut rc: i32 = test_univariate_poly_quot_chain();
+    if rc != 0 { return rc; }
+    rc = test_multivariate_grad_and_hessian();
+    if rc != 0 { return rc; }
+    rc = test_errors_and_leak();
+    if rc != 0 { return rc; }
+    let d: i32 = println("autodiff: PASS (dual, jet2, tape_reverse, poly, quot, chain, multi_grad, hessian_3x3, errors, leak_100)");
+    return 0;
+}

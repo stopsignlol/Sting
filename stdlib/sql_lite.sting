@@ -1,0 +1,555 @@
+// stdlib/sql_lite.sting
+// Pure-Sting parameterized relational in-memory table & transaction engine.
+// Typed schema (Int / Text / Bool), O(1) open-addressing unique primary-key
+// hash index (`pk_slots: Buf`), injection-proof bound parameters (`ParamVal`),
+// atomic BEGIN / COMMIT / ROLLBACK via undo log (incl. text pool rewind),
+// equality & range scans, and sorted projection.
+// Pure `needs()` throughout.
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_DUPLICATE_PK
+//   2 = ERR_NOT_FOUND
+//   3 = ERR_TYPE_MISMATCH
+//   4 = ERR_TX_ACTIVE
+//   5 = ERR_NO_TX
+//   6 = ERR_BAD_SCHEMA
+//   7 = ERR_BUF_FAILED
+
+pub const COL_INT: i32 = 1;
+pub const COL_TEXT: i32 = 2;
+pub const COL_BOOL: i32 = 3;
+
+pub const SQL_ERR_DUP_PK: i32 = 1;
+pub const SQL_ERR_NOT_FOUND: i32 = 2;
+pub const SQL_ERR_TYPE: i32 = 3;
+pub const SQL_ERR_TX_ACTIVE: i32 = 4;
+pub const SQL_ERR_NO_TX: i32 = 5;
+pub const SQL_ERR_SCHEMA: i32 = 6;
+pub const SQL_ERR_BUF: i32 = 7;
+
+const PK_CAP: i32 = 256; // power of 2; 16 B per slot -> 4096 B
+
+pub copy struct ParamVal {
+    kind: i32,
+    i_val: i64,
+    s_val: str,
+    b_val: bool,
+}
+
+pub fn param_int(v: i64) -> ParamVal needs() {
+    return ParamVal { kind: COL_INT, i_val: v, s_val: "", b_val: false };
+}
+
+pub fn param_text(s: str) -> ParamVal needs() {
+    return ParamVal { kind: COL_TEXT, i_val: 0, s_val: s, b_val: false };
+}
+
+pub fn param_bool(b: bool) -> ParamVal needs() {
+    return ParamVal { kind: COL_BOOL, i_val: 0, s_val: "", b_val: b };
+}
+
+pub copy struct Row {
+    alive: i32,
+    pk: i64,
+    c_int: i64,
+    text_off: i32,
+    text_len: i32,
+    c_bool: i32,
+}
+
+// Row record layout in `rows: Buf` (32 B LE):
+//   0: alive (i32), 4: text_off (i32), 8: text_len (i32), 12: c_bool (i32),
+//   16: pk (u64), 24: c_int (u64)
+// Undo record layout in `undo: Buf` (36 B LE):
+//   0: kind (1=ins, 2=upd, 3=del), 4: row_idx, 8..36: old Row (28 B: alive,
+//   text_off, text_len, c_bool, pk, c_int) -> padded to 40 B for clean indexing.
+// PK hash slot layout in `pk_slots: Buf` (16 B LE):
+//   0: state (0=empty, 1=used, 2=tombstone), 4: row_idx, 8: pk (u64)
+
+pub struct Table {
+    col_count: i32,
+    live_count: i32,
+    row_count: i32,
+    in_tx: i32,
+    tx_pool_mark: i32,
+    pool_cap: i32,
+    rows: Buf,
+    pk_slots: Buf,
+    undo: Buf,
+    undo_count: i32,
+    pool: Buf,
+}
+
+fn buf_set_u32_le(b: Buf, off: i32, v: u32) -> i32 needs() {
+    let m: u32 = 255;
+    let s8: u32 = 8;
+    let s16: u32 = 16;
+    let s24: u32 = 24;
+    if buf_set(b, off, (v & m) as i32) != 0 { return -1; }
+    if buf_set(b, off + 1, ((v >> s8) & m) as i32) != 0 { return -1; }
+    if buf_set(b, off + 2, ((v >> s16) & m) as i32) != 0 { return -1; }
+    if buf_set(b, off + 3, ((v >> s24) & m) as i32) != 0 { return -1; }
+    return 0;
+}
+
+fn buf_get_u32_le(b: Buf, off: i32) -> u32 needs() {
+    let s8: u32 = 8;
+    let s16: u32 = 16;
+    let s24: u32 = 24;
+    let b0: u32 = buf_get(b, off) as u32;
+    let b1: u32 = buf_get(b, off + 1) as u32;
+    let b2: u32 = buf_get(b, off + 2) as u32;
+    let b3: u32 = buf_get(b, off + 3) as u32;
+    return b0 | (b1 << s8) | (b2 << s16) | (b3 << s24);
+}
+
+fn buf_set_i64_le(b: Buf, off: i32, v: i64) -> i32 needs() {
+    let u: u64 = v as u64;
+    let s32: u64 = 32;
+    if buf_set_u32_le(b, off, u as u32) != 0 { return -1; }
+    return buf_set_u32_le(b, off + 4, (u >> s32) as u32);
+}
+
+fn buf_get_i64_le(b: Buf, off: i32) -> i64 needs() {
+    let lo: u64 = buf_get_u32_le(b, off) as u64;
+    let hi: u64 = buf_get_u32_le(b, off + 4) as u64;
+    let s32: u64 = 32;
+    return (lo | (hi << s32)) as i64;
+}
+
+fn buf_push_zero_n(b: Buf, n: i32) -> i32 needs() {
+    let mut i: i32 = 0;
+    while i < n {
+        if buf_push(b, 0) != 0 { return -1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn store_row(b: Buf, off: i32, r: Row) -> i32 needs() {
+    if buf_set_u32_le(b, off, r.alive as u32) != 0 { return -1; }
+    if buf_set_u32_le(b, off + 4, r.text_off as u32) != 0 { return -1; }
+    if buf_set_u32_le(b, off + 8, r.text_len as u32) != 0 { return -1; }
+    if buf_set_u32_le(b, off + 12, r.c_bool as u32) != 0 { return -1; }
+    if buf_set_i64_le(b, off + 16, r.pk) != 0 { return -1; }
+    return buf_set_i64_le(b, off + 24, r.c_int);
+}
+
+fn load_row(b: Buf, off: i32) -> Row needs() {
+    return Row {
+        alive: buf_get_u32_le(b, off) as i32,
+        text_off: buf_get_u32_le(b, off + 4) as i32,
+        text_len: buf_get_u32_le(b, off + 8) as i32,
+        c_bool: buf_get_u32_le(b, off + 12) as i32,
+        pk: buf_get_i64_le(b, off + 16),
+        c_int: buf_get_i64_le(b, off + 24),
+    };
+}
+
+fn pk_hash_slot(pk: i64) -> i32 needs() {
+    let u: u64 = pk as u64;
+    let s17: u64 = 17;
+    let mixed: u64 = u ^ (u >> s17);
+    let mask: u64 = (PK_CAP - 1) as u64;
+    return (mixed & mask) as i32;
+}
+
+fn pk_find(slots: Buf, pk: i64) -> i32 needs() {
+    let start: i32 = pk_hash_slot(pk);
+    let mut step: i32 = 0;
+    while step < PK_CAP {
+        let idx: i32 = (start + step) % PK_CAP;
+        let off: i32 = idx * 16;
+        let st: i32 = buf_get_u32_le(slots, off) as i32;
+        if st == 0 { return -1; }
+        if st == 1 && buf_get_i64_le(slots, off + 8) == pk {
+            return buf_get_u32_le(slots, off + 4) as i32;
+        }
+        step = step + 1;
+    }
+    return -1;
+}
+
+fn pk_can_insert(slots: Buf, pk: i64) -> i32 needs() {
+    let start: i32 = pk_hash_slot(pk);
+    let mut has_free: i32 = 0;
+    let mut step: i32 = 0;
+    while step < PK_CAP {
+        let idx: i32 = (start + step) % PK_CAP;
+        let off: i32 = idx * 16;
+        let st: i32 = buf_get_u32_le(slots, off) as i32;
+        if st == 1 && buf_get_i64_le(slots, off + 8) == pk { return SQL_ERR_DUP_PK; }
+        if st == 0 { return 0; }
+        if st == 2 { has_free = 1; }
+        step = step + 1;
+    }
+    if has_free == 1 { return 0; }
+    return SQL_ERR_BUF;
+}
+
+fn pk_insert(slots: Buf, pk: i64, row_idx: i32) -> i32 needs() {
+    let start: i32 = pk_hash_slot(pk);
+    let mut tomb: i32 = -1;
+    let mut step: i32 = 0;
+    while step < PK_CAP {
+        let idx: i32 = (start + step) % PK_CAP;
+        let off: i32 = idx * 16;
+        let st: i32 = buf_get_u32_le(slots, off) as i32;
+        if st == 1 && buf_get_i64_le(slots, off + 8) == pk { return SQL_ERR_DUP_PK; }
+        if st == 2 && tomb < 0 { tomb = idx; }
+        if st == 0 {
+            let mut tgt: i32 = idx;
+            if tomb >= 0 { tgt = tomb; }
+            let toff: i32 = tgt * 16;
+            if buf_set_u32_le(slots, toff, 1) != 0 { return SQL_ERR_BUF; }
+            if buf_set_u32_le(slots, toff + 4, row_idx as u32) != 0 { return SQL_ERR_BUF; }
+            if buf_set_i64_le(slots, toff + 8, pk) != 0 { return SQL_ERR_BUF; }
+            return 0;
+        }
+        step = step + 1;
+    }
+    if tomb >= 0 {
+        let toff: i32 = tomb * 16;
+        if buf_set_u32_le(slots, toff, 1) != 0 { return SQL_ERR_BUF; }
+        if buf_set_u32_le(slots, toff + 4, row_idx as u32) != 0 { return SQL_ERR_BUF; }
+        if buf_set_i64_le(slots, toff + 8, pk) != 0 { return SQL_ERR_BUF; }
+        return 0;
+    }
+    return SQL_ERR_BUF;
+}
+
+fn pk_remove(slots: Buf, pk: i64) -> i32 needs() {
+    let start: i32 = pk_hash_slot(pk);
+    let mut step: i32 = 0;
+    while step < PK_CAP {
+        let idx: i32 = (start + step) % PK_CAP;
+        let off: i32 = idx * 16;
+        let st: i32 = buf_get_u32_le(slots, off) as i32;
+        if st == 0 { return 0; }
+        if st == 1 && buf_get_i64_le(slots, off + 8) == pk {
+            if buf_set_u32_le(slots, off, 2) != 0 { return SQL_ERR_BUF; }
+            return 0;
+        }
+        step = step + 1;
+    }
+    return 0;
+}
+
+pub fn table_new(col_count: i32, pool_cap: i32) -> Result<Table, i32> needs() {
+    if col_count != 3 { return Err(SQL_ERR_SCHEMA); }
+    let mut cap: i32 = pool_cap;
+    if cap < 64 { cap = 64; }
+    let pool: Buf = buf_new(cap);
+    let rows: Buf = buf_new(16384);
+    let pk_slots: Buf = buf_new(PK_CAP * 16 + 16);
+    let undo: Buf = buf_new(16384);
+    if buf_len(pool) < 0 || buf_len(rows) < 0 || buf_len(pk_slots) < 0 || buf_len(undo) < 0 {
+        buf_free(pool); buf_free(rows); buf_free(pk_slots); buf_free(undo);
+        return Err(SQL_ERR_BUF);
+    }
+    if buf_push_zero_n(pk_slots, PK_CAP * 16) != 0 {
+        buf_free(pool); buf_free(rows); buf_free(pk_slots); buf_free(undo);
+        return Err(SQL_ERR_BUF);
+    }
+    return Ok(Table {
+        col_count: col_count,
+        live_count: 0,
+        row_count: 0,
+        in_tx: 0,
+        tx_pool_mark: 0,
+        pool_cap: cap,
+        rows: rows,
+        pk_slots: pk_slots,
+        undo: undo,
+        undo_count: 0,
+        pool: pool,
+    });
+}
+
+pub fn table_free(t: &mut Table) -> i32 needs() {
+    let a: i32 = buf_free(t.pool);
+    let b: i32 = buf_free(t.rows);
+    let c: i32 = buf_free(t.pk_slots);
+    let d: i32 = buf_free(t.undo);
+    t.live_count = 0;
+    t.row_count = 0;
+    t.undo_count = 0;
+    t.in_tx = 0;
+    if a != 0 || b != 0 || c != 0 || d != 0 { return -1; }
+    return 0;
+}
+
+fn push_undo(t: &mut Table, kind: i32, row_idx: i32, old: Row) -> i32 needs() {
+    let off: i32 = t.undo_count * 40;
+    if buf_push_zero_n(t.undo, 40) != 0 { return SQL_ERR_BUF; }
+    if buf_set_u32_le(t.undo, off, kind as u32) != 0 { return SQL_ERR_BUF; }
+    if buf_set_u32_le(t.undo, off + 4, row_idx as u32) != 0 { return SQL_ERR_BUF; }
+    if store_row(t.undo, off + 8, old) != 0 { return SQL_ERR_BUF; }
+    t.undo_count = t.undo_count + 1;
+    return 0;
+}
+
+fn intern_text(t: &mut Table, s: str) -> Result<i32, i32> needs() {
+    let off: i32 = buf_len(t.pool);
+    let n: i32 = str_len(s);
+    let mut i: i32 = 0;
+    while i < n {
+        if buf_push(t.pool, str_byte(s, i)) != 0 { return Err(SQL_ERR_BUF); }
+        i = i + 1;
+    }
+    return Ok(off);
+}
+
+pub fn row_text(t: &Table, r: Row) -> String needs() {
+    return buf_to_str(t.pool, r.text_off, r.text_len);
+}
+
+pub fn row_text_eq(t: &Table, r: Row, target: str) -> i32 needs() {
+    let n: i32 = str_len(target);
+    if r.text_len != n { return 0; }
+    let mut i: i32 = 0;
+    while i < n {
+        if buf_get(t.pool, r.text_off + i) != str_byte(target, i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn check_params(p_int: ParamVal, p_text: ParamVal, p_bool: ParamVal) -> i32 needs() {
+    if p_int.kind != COL_INT { return SQL_ERR_TYPE; }
+    if p_text.kind != COL_TEXT { return SQL_ERR_TYPE; }
+    if p_bool.kind != COL_BOOL { return SQL_ERR_TYPE; }
+    return 0;
+}
+
+pub fn begin(t: &mut Table) -> Result<(), i32> needs() {
+    if t.in_tx == 1 { return Err(SQL_ERR_TX_ACTIVE); }
+    t.in_tx = 1;
+    t.tx_pool_mark = buf_len(t.pool);
+    let _c: i32 = buf_clear(t.undo);
+    t.undo_count = 0;
+    return Ok(());
+}
+
+pub fn commit(t: &mut Table) -> Result<(), i32> needs() {
+    if t.in_tx == 0 { return Err(SQL_ERR_NO_TX); }
+    t.in_tx = 0;
+    let _c: i32 = buf_clear(t.undo);
+    t.undo_count = 0;
+    return Ok(());
+}
+
+pub fn rollback(t: &mut Table) -> Result<(), i32> needs() {
+    if t.in_tx == 0 { return Err(SQL_ERR_NO_TX); }
+    let mut i: i32 = t.undo_count - 1;
+    while i >= 0 {
+        let uoff: i32 = i * 40;
+        let kind: i32 = buf_get_u32_le(t.undo, uoff) as i32;
+        let ridx: i32 = buf_get_u32_le(t.undo, uoff + 4) as i32;
+        let old: Row = load_row(t.undo, uoff + 8);
+        let roff: i32 = ridx * 32;
+        if kind == 1 {
+            let dead: Row = Row { alive: 0, pk: old.pk, c_int: 0, text_off: 0, text_len: 0, c_bool: 0 };
+            if store_row(t.rows, roff, dead) != 0 { return Err(SQL_ERR_BUF); }
+            let _rm: i32 = pk_remove(t.pk_slots, old.pk);
+            t.live_count = t.live_count - 1;
+        } else if kind == 2 {
+            if store_row(t.rows, roff, old) != 0 { return Err(SQL_ERR_BUF); }
+        } else if kind == 3 {
+            if store_row(t.rows, roff, old) != 0 { return Err(SQL_ERR_BUF); }
+            let _in: i32 = pk_insert(t.pk_slots, old.pk, ridx);
+            t.live_count = t.live_count + 1;
+        }
+        i = i - 1;
+    }
+    // Restore text pool to pre-transaction length.
+    if buf_len(t.pool) > t.tx_pool_mark {
+        let np: Buf = buf_new(t.pool_cap);
+        if buf_len(np) < 0 { return Err(SQL_ERR_BUF); }
+        let mut k: i32 = 0;
+        while k < t.tx_pool_mark {
+            if buf_push(np, buf_get(t.pool, k)) != 0 { buf_free(np); return Err(SQL_ERR_BUF); }
+            k = k + 1;
+        }
+        let _f: i32 = buf_free(t.pool);
+        t.pool = np;
+    }
+    let _c: i32 = buf_clear(t.undo);
+    t.undo_count = 0;
+    t.in_tx = 0;
+    return Ok(());
+}
+
+pub fn insert(t: &mut Table, pk: i64, p_int: ParamVal, p_text: ParamVal, p_bool: ParamVal) -> Result<(), i32> needs() {
+    let chk: i32 = check_params(p_int, p_text, p_bool);
+    if chk != 0 { return Err(chk); }
+    let cap_chk: i32 = pk_can_insert(t.pk_slots, pk);
+    if cap_chk != 0 { return Err(cap_chk); }
+    let mut toff: i32 = 0;
+    match intern_text(t, p_text.s_val) {
+        Ok(v) => { toff = v; }
+        Err(e) => { return Err(e); }
+    }
+    let mut bv: i32 = 0;
+    if p_bool.b_val { bv = 1; }
+    let row: Row = Row {
+        alive: 1,
+        pk: pk,
+        c_int: p_int.i_val,
+        text_off: toff,
+        text_len: str_len(p_text.s_val),
+        c_bool: bv,
+    };
+    let ridx: i32 = t.row_count;
+    if buf_push_zero_n(t.rows, 32) != 0 { return Err(SQL_ERR_BUF); }
+    if store_row(t.rows, ridx * 32, row) != 0 { return Err(SQL_ERR_BUF); }
+    let pr: i32 = pk_insert(t.pk_slots, pk, ridx);
+    if pr != 0 { return Err(pr); }
+    t.row_count = ridx + 1;
+    t.live_count = t.live_count + 1;
+    if t.in_tx == 1 {
+        let ur: i32 = push_undo(t, 1, ridx, row);
+        if ur != 0 { return Err(ur); }
+    }
+    return Ok(());
+}
+
+pub fn get_by_pk(t: &Table, pk: i64) -> Option<Row> needs() {
+    let ridx: i32 = pk_find(t.pk_slots, pk);
+    if ridx < 0 { return None; }
+    let r: Row = load_row(t.rows, ridx * 32);
+    if r.alive == 1 { return Some(r); }
+    return None;
+}
+
+pub fn update_by_pk(t: &mut Table, pk: i64, p_int: ParamVal, p_text: ParamVal, p_bool: ParamVal) -> Result<(), i32> needs() {
+    let chk: i32 = check_params(p_int, p_text, p_bool);
+    if chk != 0 { return Err(chk); }
+    let ridx: i32 = pk_find(t.pk_slots, pk);
+    if ridx < 0 { return Err(SQL_ERR_NOT_FOUND); }
+    let old: Row = load_row(t.rows, ridx * 32);
+    if old.alive == 0 { return Err(SQL_ERR_NOT_FOUND); }
+    let mut toff: i32 = 0;
+    match intern_text(t, p_text.s_val) {
+        Ok(v) => { toff = v; }
+        Err(e) => { return Err(e); }
+    }
+    let mut bv: i32 = 0;
+    if p_bool.b_val { bv = 1; }
+    let next_r: Row = Row {
+        alive: 1,
+        pk: pk,
+        c_int: p_int.i_val,
+        text_off: toff,
+        text_len: str_len(p_text.s_val),
+        c_bool: bv,
+    };
+    if t.in_tx == 1 {
+        let ur: i32 = push_undo(t, 2, ridx, old);
+        if ur != 0 { return Err(ur); }
+    }
+    if store_row(t.rows, ridx * 32, next_r) != 0 { return Err(SQL_ERR_BUF); }
+    return Ok(());
+}
+
+pub fn delete_by_pk(t: &mut Table, pk: i64) -> Result<(), i32> needs() {
+    let ridx: i32 = pk_find(t.pk_slots, pk);
+    if ridx < 0 { return Err(SQL_ERR_NOT_FOUND); }
+    let old: Row = load_row(t.rows, ridx * 32);
+    if old.alive == 0 { return Err(SQL_ERR_NOT_FOUND); }
+    if t.in_tx == 1 {
+        let ur: i32 = push_undo(t, 3, ridx, old);
+        if ur != 0 { return Err(ur); }
+    }
+    let dead: Row = Row { alive: 0, pk: pk, c_int: 0, text_off: 0, text_len: 0, c_bool: 0 };
+    if store_row(t.rows, ridx * 32, dead) != 0 { return Err(SQL_ERR_BUF); }
+    let _rm: i32 = pk_remove(t.pk_slots, pk);
+    t.live_count = t.live_count - 1;
+    return Ok(());
+}
+
+pub fn scan_eq(t: &Table, param: ParamVal, out_pks: Buf) -> i32 needs() {
+    let _c: i32 = buf_clear(out_pks);
+    let mut count: i32 = 0;
+    let mut i: i32 = 0;
+    while i < t.row_count {
+        let r: Row = load_row(t.rows, i * 32);
+        if r.alive == 1 {
+            let mut hit: i32 = 0;
+            if param.kind == COL_INT && r.c_int == param.i_val { hit = 1; }
+            else if param.kind == COL_TEXT && row_text_eq(t, r, param.s_val) == 1 { hit = 1; }
+            else if param.kind == COL_BOOL {
+                let mut want: i32 = 0;
+                if param.b_val { want = 1; }
+                if r.c_bool == want { hit = 1; }
+            }
+            if hit == 1 {
+                let off: i32 = count * 8;
+                if buf_push_zero_n(out_pks, 8) != 0 { return -1; }
+                if buf_set_i64_le(out_pks, off, r.pk) != 0 { return -1; }
+                count = count + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+pub fn scan_range_int(t: &Table, lo: ParamVal, hi: ParamVal, out_pks: Buf) -> Result<i32, i32> needs() {
+    if lo.kind != COL_INT || hi.kind != COL_INT { return Err(SQL_ERR_TYPE); }
+    let _c: i32 = buf_clear(out_pks);
+    let mut count: i32 = 0;
+    let mut i: i32 = 0;
+    while i < t.row_count {
+        let r: Row = load_row(t.rows, i * 32);
+        if r.alive == 1 && r.c_int >= lo.i_val && r.c_int <= hi.i_val {
+            let off: i32 = count * 8;
+            if buf_push_zero_n(out_pks, 8) != 0 { return Err(SQL_ERR_BUF); }
+            if buf_set_i64_le(out_pks, off, r.pk) != 0 { return Err(SQL_ERR_BUF); }
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return Ok(count);
+}
+
+pub fn pk_out_get(out_pks: Buf, idx: i32) -> i64 needs() {
+    return buf_get_i64_le(out_pks, idx * 8);
+}
+
+pub fn sort_by_int_asc(t: &Table, out_pks: Buf) -> i32 needs() {
+    let _c: i32 = buf_clear(out_pks);
+    let mut m: i32 = 0;
+    let mut i: i32 = 0;
+    while i < t.row_count {
+        let r: Row = load_row(t.rows, i * 32);
+        if r.alive == 1 {
+            let off: i32 = m * 8;
+            if buf_push_zero_n(out_pks, 8) != 0 { return -1; }
+            if buf_set_i64_le(out_pks, off, r.pk) != 0 { return -1; }
+            m = m + 1;
+        }
+        i = i + 1;
+    }
+    let mut a: i32 = 1;
+    while a < m {
+        let key_pk: i64 = buf_get_i64_le(out_pks, a * 8);
+        let key_ri: i32 = pk_find(t.pk_slots, key_pk);
+        let key_int: i64 = load_row(t.rows, key_ri * 32).c_int;
+        let mut b: i32 = a - 1;
+        while b >= 0 {
+            let cur_pk: i64 = buf_get_i64_le(out_pks, b * 8);
+            let cur_ri: i32 = pk_find(t.pk_slots, cur_pk);
+            let cur_int: i64 = load_row(t.rows, cur_ri * 32).c_int;
+            if cur_int > key_int || (cur_int == key_int && cur_pk > key_pk) {
+                if buf_set_i64_le(out_pks, (b + 1) * 8, cur_pk) != 0 { return -1; }
+                b = b - 1;
+            } else {
+                break;
+            }
+        }
+        if buf_set_i64_le(out_pks, (b + 1) * 8, key_pk) != 0 { return -1; }
+        a = a + 1;
+    }
+    return m;
+}

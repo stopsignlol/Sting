@@ -1,0 +1,197 @@
+// stdlib/csv_test.sting
+// Test harness for stdlib/csv.sting (checked i64 parser, row parser, checked sums, stats).
+mod csv;
+
+fn is_ok_i64(r: Result<i64, i32>, want: i64) -> bool {
+    match r {
+        Ok(v) => if v == want { true } else { false },
+        Err(_) => false,
+    }
+}
+
+fn is_err_code_i64(r: Result<i64, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_ok_i32(r: Result<i32, i32>, want: i32) -> bool {
+    match r {
+        Ok(v) => if v == want { true } else { false },
+        Err(_) => false,
+    }
+}
+
+fn is_err_code_i32(r: Result<i32, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_err_code_unit(r: Result<(), i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn check_row_err_atomic(line: str, want_err: i32) {
+    let mut out = Vec::new::<i64>();
+    out.push(99 as i64);
+    assert(is_err_code_i32(csv::parse_i64_row(line, &mut out), want_err));
+    assert(out.len() == 1 && out[0] == (99 as i64));
+}
+
+fn run_stress_iter(iter: i32, st: &mut csv::CsvStats) {
+    let mut line = String::new();
+    if iter < 34 {
+        line.push_str("10,20,30");
+    } else if iter < 67 {
+        line.push_str("-40,5");
+    } else if iter == 80 {
+        line.push_str("1,x,3");
+    } else {
+        line.push_str("7,8,9,10");
+    }
+    let mut cols = Vec::new::<i64>();
+    let pr = csv::parse_i64_row(line.as_str(), &mut cols);
+    if iter == 80 {
+        assert(is_err_code_i32(pr, 2));
+        assert(cols.len() == 0);
+    } else {
+        assert(pr.is_ok());
+    }
+    match st.add_row(line.as_str()) {
+        Ok(_) => { assert(iter != 80); },
+        Err(e) => {
+            assert(iter == 80 && e == 2);
+            st.bad_rows += 1;
+        },
+    };
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let max_i64: i64 = 9223372036854775807;
+    let min_i64: i64 = -9223372036854775808;
+    let min_plus_1: i64 = -9223372036854775807;
+
+    // 1. Valid i64 fields including exact i64::MAX and i64::MIN.
+    assert(is_ok_i64(csv::parse_i64("0"), 0 as i64));
+    assert(is_ok_i64(csv::parse_i64("-0"), 0 as i64));
+    assert(is_ok_i64(csv::parse_i64("+0"), 0 as i64));
+    assert(is_ok_i64(csv::parse_i64("123"), 123 as i64));
+    assert(is_ok_i64(csv::parse_i64("-45"), -45 as i64));
+    assert(is_ok_i64(csv::parse_i64("+7"), 7 as i64));
+    assert(is_ok_i64(csv::parse_i64("007"), 7 as i64));
+    assert(is_ok_i64(csv::parse_i64("-007"), -7 as i64));
+    assert(is_ok_i64(csv::parse_i64("9223372036854775807"), max_i64));
+    assert(is_ok_i64(csv::parse_i64("+9223372036854775807"), max_i64));
+    assert(is_ok_i64(csv::parse_i64("-9223372036854775807"), min_plus_1));
+    assert(is_ok_i64(csv::parse_i64("-9223372036854775808"), min_i64));
+    passed += 12;
+
+    // 2. Exact overflow / underflow rejections (Err(3)).
+    assert(is_err_code_i64(csv::parse_i64("9223372036854775808"), 3));
+    assert(is_err_code_i64(csv::parse_i64("99999999999999999999"), 3));
+    assert(is_err_code_i64(csv::parse_i64("-9223372036854775809"), 3));
+    assert(is_err_code_i64(csv::parse_i64("-99999999999999999999"), 3));
+    passed += 4;
+
+    // 3. Empty, sign-only, non-digit, whitespace, and bad-range rejections.
+    assert(is_err_code_i64(csv::parse_i64(""), 1));
+    assert(is_err_code_i64(csv::parse_i64("+"), 1));
+    assert(is_err_code_i64(csv::parse_i64("-"), 1));
+    assert(is_err_code_i64(csv::parse_i64(" "), 2));
+    assert(is_err_code_i64(csv::parse_i64(" 1"), 2));
+    assert(is_err_code_i64(csv::parse_i64("1 "), 2));
+    assert(is_err_code_i64(csv::parse_i64("12a"), 2));
+    assert(is_err_code_i64(csv::parse_i64("1,2"), 2));
+    assert(is_err_code_i64(csv::parse_i64("--1"), 2));
+    assert(is_err_code_i64(csv::parse_i64("+-1"), 2));
+    assert(is_err_code_i64(csv::parse_i64("-+1"), 2));
+    assert(is_err_code_i64(csv::parse_i64("++1"), 2));
+    assert(is_err_code_i64(csv::parse_i64("1.0"), 2));
+    assert(is_err_code_i64(csv::parse_i64_range("123", -1, 2), 4));
+    assert(is_err_code_i64(csv::parse_i64_range("123", 2, 1), 4));
+    assert(is_err_code_i64(csv::parse_i64_range("123", 0, 4), 4));
+    passed += 16;
+
+    // 4. Checked i64 addition boundary checks (zero traps).
+    assert(is_ok_i64(csv::checked_add_i64(max_i64, 0 as i64), max_i64));
+    assert(is_err_code_i64(csv::checked_add_i64(max_i64, 1 as i64), 3));
+    assert(is_err_code_i64(csv::checked_add_i64(1 as i64, max_i64), 3));
+    assert(is_ok_i64(csv::checked_add_i64(min_i64, 0 as i64), min_i64));
+    assert(is_err_code_i64(csv::checked_add_i64(min_i64, -1 as i64), 3));
+    assert(is_err_code_i64(csv::checked_add_i64(-1 as i64, min_i64), 3));
+    assert(is_ok_i64(csv::checked_add_i64(min_i64, max_i64), -1 as i64));
+    assert(is_ok_i64(csv::checked_add_i64(max_i64, min_i64), -1 as i64));
+    assert(is_ok_i64(csv::checked_add_i64(min_i64, 1 as i64), min_plus_1));
+    passed += 9;
+
+    // 5. Row parsing (valid + fixed-column + atomic errors).
+    let mut vals = Vec::new::<i64>();
+    assert(is_ok_i32(csv::parse_i64_row("10,-20,30", &mut vals), 3));
+    assert(vals.len() == 3 && vals[0] == (10 as i64) && vals[1] == (-20 as i64) && vals[2] == (30 as i64));
+    assert(is_ok_i32(csv::parse_i64_row_cols("42", 1, &mut vals), 1));
+    assert(vals.len() == 4 && vals[3] == (42 as i64));
+    assert(is_err_code_i32(csv::parse_i64_row_cols("1,2", 3, &mut vals), 5));
+    assert(is_err_code_i32(csv::parse_i64_row_cols("1,2", 0, &mut vals), 5));
+    assert(vals.len() == 4);
+
+    check_row_err_atomic("", 1);
+    check_row_err_atomic("1,x,3", 2);
+    check_row_err_atomic("1,,3", 1);
+    check_row_err_atomic("1,2,", 1);
+    check_row_err_atomic(",1,2", 1);
+    check_row_err_atomic("1,9223372036854775808", 3);
+    passed += 10;
+
+    // 6. Checked row sums (including i64::MAX + 1 and i64::MIN - 1 without trapping).
+    assert(is_ok_i64(csv::row_sum_i64("1,2,3"), 6 as i64));
+    assert(is_ok_i64(csv::row_sum_i64("-40,5"), -35 as i64));
+    assert(is_ok_i64(csv::row_sum_i64("-9223372036854775808,9223372036854775807"), -1 as i64));
+    assert(is_err_code_i64(csv::row_sum_i64("9223372036854775807,1"), 3));
+    assert(is_err_code_i64(csv::row_sum_i64("-9223372036854775808,-1"), 3));
+    assert(is_err_code_i64(csv::row_sum_i64(""), 1));
+    assert(is_err_code_i64(csv::row_sum_i64("1,x,3"), 2));
+    assert(is_err_code_i64(csv::row_sum_i64("1,,3"), 1));
+    assert(is_err_code_i64(csv::row_sum_i64("1,2,"), 1));
+    passed += 9;
+
+    // 7. CsvStats atomicity on overflow and malformed rows.
+    let mut guard = csv::CsvStats::new();
+    assert(guard.add_value(max_i64).is_ok());
+    assert(is_err_code_unit(guard.add_value(1 as i64), 3));
+    assert(guard.fields == 1 && guard.sum == max_i64 && guard.min == max_i64 && guard.max == max_i64);
+
+    let mut row_guard = csv::CsvStats::new();
+    assert(is_ok_i32(row_guard.add_row("10,20"), 2));
+    assert(is_err_code_i32(row_guard.add_row("9223372036854775807,1"), 3));
+    assert(is_err_code_i32(row_guard.add_row("1,bad"), 2));
+    assert(row_guard.rows == 1 && row_guard.fields == 2);
+    assert(row_guard.sum == (30 as i64) && row_guard.min == (10 as i64) && row_guard.max == (20 as i64));
+    assert(row_guard.is_clean());
+    passed += 2;
+
+    // 8. 100-iteration auto-Drop stress loop (String & Vec auto-freed each iteration).
+    let mut st = csv::CsvStats::new();
+    for i in 0..100 {
+        run_stress_iter(i, &mut st);
+    }
+    assert(st.rows == 99);
+    assert(st.fields == 296);
+    assert(st.sum == (1973 as i64));
+    assert(st.min == (-40 as i64));
+    assert(st.max == (30 as i64));
+    assert(st.bad_rows == 1);
+    assert(!st.is_clean());
+    passed += 1;
+
+    print_str("csv_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

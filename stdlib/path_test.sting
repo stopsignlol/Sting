@@ -1,0 +1,201 @@
+// stdlib/path_test.sting
+// Test harness for stdlib/path.sting (safe POSIX path utils + traversal defense).
+mod path;
+
+fn is_err_code(r: Result<(), i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn check_norm(input: str, want: str) {
+    let mut out = String::new();
+    match path::normalize(input, &mut out) {
+        Ok(_) => { assert(str_eq(out.as_str(), want) == 1); },
+        Err(_) => { assert(false); },
+    };
+}
+
+fn check_norm_err(input: str, want_err: i32) {
+    let mut out = String::from("keep");
+    assert(is_err_code(path::normalize(input, &mut out), want_err));
+    assert(str_eq(out.as_str(), "keep") == 1);
+}
+
+fn check_join(base: str, rel: str, want: str) {
+    let mut out = String::new();
+    match path::join(base, rel, &mut out) {
+        Ok(_) => { assert(str_eq(out.as_str(), want) == 1); },
+        Err(_) => { assert(false); },
+    };
+}
+
+fn check_join_err(base: str, rel: str, want_err: i32) {
+    let mut out = String::from("keep");
+    assert(is_err_code(path::join(base, rel, &mut out), want_err));
+    assert(str_eq(out.as_str(), "keep") == 1);
+}
+
+fn check_dirname(p: str, want: str) {
+    let mut out = String::new();
+    match path::dirname(p, &mut out) {
+        Ok(_) => { assert(str_eq(out.as_str(), want) == 1); },
+        Err(_) => { assert(false); },
+    };
+}
+
+fn check_basename(p: str, want: str) {
+    let mut out = String::new();
+    match path::basename(p, &mut out) {
+        Ok(_) => { assert(str_eq(out.as_str(), want) == 1); },
+        Err(_) => { assert(false); },
+    };
+}
+
+fn check_ext(p: str, want: str) {
+    let mut out = String::new();
+    match path::extension(p, &mut out) {
+        Ok(_) => { assert(str_eq(out.as_str(), want) == 1); },
+        Err(_) => { assert(false); },
+    };
+}
+
+fn run_stress_iter(iter: i32) {
+    let mut p = String::from("/srv/data//sub/");
+    if iter % 2 == 0 {
+        p.push_str("a/../file.tar.gz");
+    } else {
+        p.push_str("./dir/item.json");
+    }
+    let mut norm = String::new();
+    let mut dir = String::new();
+    let mut base = String::new();
+    let mut ext = String::new();
+    match path::normalize(p.as_str(), &mut norm) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    match path::dirname(norm.as_str(), &mut dir) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    match path::basename(norm.as_str(), &mut base) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    match path::extension(norm.as_str(), &mut ext) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    if iter % 2 == 0 {
+        assert(str_eq(norm.as_str(), "/srv/data/sub/file.tar.gz") == 1);
+        assert(str_eq(dir.as_str(), "/srv/data/sub") == 1);
+        assert(str_eq(base.as_str(), "file.tar.gz") == 1);
+        assert(str_eq(ext.as_str(), "gz") == 1);
+    } else {
+        assert(str_eq(norm.as_str(), "/srv/data/sub/dir/item.json") == 1);
+        assert(str_eq(dir.as_str(), "/srv/data/sub/dir") == 1);
+        assert(str_eq(base.as_str(), "item.json") == 1);
+        assert(str_eq(ext.as_str(), "json") == 1);
+    }
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+
+    // 1. is_abs.
+    assert(!path::is_abs(""));
+    assert(!path::is_abs("a/b"));
+    assert(path::is_abs("/"));
+    assert(path::is_abs("/etc/hosts"));
+    passed += 4;
+
+    // 2. normalize valid cases.
+    check_norm("/", "/");
+    check_norm("///", "/");
+    check_norm("/.", "/");
+    check_norm("/a/..", "/");
+    check_norm("/a/b/../c/", "/a/c");
+    check_norm("/a//b///./c", "/a/b/c");
+    check_norm(".", ".");
+    check_norm("./", ".");
+    check_norm("a/..", ".");
+    check_norm("a/b/..", "a");
+    check_norm("a/./b//c/", "a/b/c");
+    passed += 11;
+
+    // 3. normalize rejections (atomic): empty, CTL, backslash, traversal.
+    check_norm_err("", 1);
+    check_norm_err("/../etc", 4);
+    check_norm_err("../etc", 4);
+    check_norm_err("a/../../b", 4);
+    check_norm_err("/a/b/../../../c", 4);
+    check_norm_err("a\\b", 2);
+    check_norm_err("/a\nb", 2);
+    check_norm_err("/a\rb", 2);
+    let mut ctl = String::from("/a");
+    ctl.push_byte(7);
+    check_norm_err(ctl.as_str(), 2);
+    let mut del_p = String::from("/a");
+    del_p.push_byte(127);
+    check_norm_err(del_p.as_str(), 2);
+    passed += 10;
+
+    // 4. Sandboxed join valid + traversal rejections.
+    check_join("/srv/data", "logs/app.log", "/srv/data/logs/app.log");
+    check_join("/srv/data/", "a/../b", "/srv/data/b");
+    check_join("/", "etc/hosts", "/etc/hosts");
+    check_join("/srv", ".", "/srv");
+    check_join(".", "a/b", "a/b");
+    check_join_err("/srv/data", "../etc/passwd", 4);
+    check_join_err("/srv/data", "a/../../etc/passwd", 4);
+    check_join_err("/srv/data", "/etc/passwd", 4);
+    check_join_err("", "a", 1);
+    check_join_err("/srv", "", 1);
+    check_join_err("/srv", "a\\b", 2);
+    passed += 11;
+
+    // 5. dirname, basename, extension.
+    check_dirname("/a/b/c.tar.gz", "/a/b");
+    check_dirname("/etc", "/");
+    check_dirname("/", "/");
+    check_dirname("file.txt", ".");
+    check_dirname(".", ".");
+    check_dirname("/a/b/c/", "/a/b");
+
+    check_basename("/a/b/c.tar.gz", "c.tar.gz");
+    check_basename("/a/b/c/", "c");
+    check_basename("/", "/");
+    check_basename("file.txt", "file.txt");
+    check_basename(".", ".");
+
+    check_ext("/a/b/c.tar.gz", "gz");
+    check_ext("file.txt", "txt");
+    check_ext(".bashrc", "");
+    check_ext(".config.json", "json");
+    check_ext("foo.", "");
+    check_ext("Makefile", "");
+    check_ext("/", "");
+    check_ext(".", "");
+    passed += 19;
+
+    // 6. Error propagation in dirname/basename/extension.
+    let mut dummy = String::from("stay");
+    assert(is_err_code(path::dirname("../bad", &mut dummy), 4));
+    assert(is_err_code(path::basename("../bad", &mut dummy), 4));
+    assert(is_err_code(path::extension("../bad", &mut dummy), 4));
+    assert(str_eq(dummy.as_str(), "stay") == 1);
+    passed += 3;
+
+    // 7. 100-iteration auto-Drop stress loop (String & Vec auto-freed).
+    for i in 0..100 {
+        run_stress_iter(i);
+    }
+    passed += 1;
+
+    print_str("path_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

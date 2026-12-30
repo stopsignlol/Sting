@@ -1,0 +1,757 @@
+// tools/bin_inspect/wasm_disasm_cfg.sting
+// Pure-Sting offline WebAssembly MVP function-body decoder + basic-block/CFG builder.
+// Supports core MVP opcodes (control flow, locals, i32 const/arith/cmp),
+// flat Vec<i32> edge arenas, balanced block-stack & branch-depth checks,
+// unreachable-block detection, cyclomatic complexity (E - N + 2P), and
+// compact text / Graphviz DOT dumps.
+// Strictly read-only and offline. Pure M80/M81 baseline (no M83 builtins).
+// Pure ASCII source.
+//
+// Error codes (`Result<WasmCfg, i32>`):
+//   1 = ERR_RANGE          (invalid Buf or empty/out-of-bounds [start, end))
+//   2 = ERR_LEB_TRUNC      (truncated ULEB128/SLEB128 immediate)
+//   3 = ERR_LEB_OVERFLOW   (ULEB128/SLEB128 exceeded 32-bit width)
+//   4 = ERR_BAD_OPCODE     (unsupported/unknown opcode byte)
+//   5 = ERR_BAD_BLOCKTYPE  (invalid block/loop/if blocktype byte)
+//   6 = ERR_UNBALANCED     (extra else/end, missing else target, or missing end)
+//   7 = ERR_BAD_BR_DEPTH   (br/br_if/br_table depth >= control stack depth)
+//   8 = ERR_TRAILING_BYTES (bytes remain after outer function-body end)
+//   9 = ERR_STACK_LIMIT    (control nesting > 1024)
+
+pub struct WasmCfg {
+    op_off: Vec<i32>,
+    op_code: Vec<i32>,
+    op_imm: Vec<i32>,
+    op_aux: Vec<i32>,
+    op_aux2: Vec<i32>,
+    br_targets: Vec<i32>,
+    bb_start: Vec<i32>,
+    bb_end: Vec<i32>,
+    bb_edge_head: Vec<i32>,
+    bb_edge_count: Vec<i32>,
+    bb_reachable: Vec<i32>,
+    edges_from: Vec<i32>,
+    edges_to: Vec<i32>,
+    num_instrs: i32,
+    num_blocks: i32,
+    num_edges: i32,
+    unreachable_blocks: i32,
+    cyclomatic: i32,
+}
+
+copy struct DecLebU32 {
+    value: u32,
+    next_pos: i32,
+}
+
+copy struct DecLebI32 {
+    value: i32,
+    next_pos: i32,
+}
+
+struct DecodeWork {
+    op_off: Vec<i32>,
+    op_code: Vec<i32>,
+    op_imm: Vec<i32>,
+    op_aux: Vec<i32>,
+    op_aux2: Vec<i32>,
+    br_targets: Vec<i32>,
+    // Control stack frames: kind 0=fn, 1=block, 2=loop, 3=if
+    stk_kind: Vec<i32>,
+    stk_open_pc: Vec<i32>,
+    stk_else_pc: Vec<i32>,
+    // Forward-branch patches pointing to closing `end` pc of a stack frame:
+    // patch_depth stores stk_depth (index into stk_*), patch_slot stores index
+    // into either op_aux (if patch_is_tbl == 0) or br_targets (if 1).
+    patch_depth: Vec<i32>,
+    patch_is_tbl: Vec<i32>,
+    patch_slot: Vec<i32>,
+}
+
+struct CfgWork {
+    bb_start: Vec<i32>,
+    bb_end: Vec<i32>,
+    bb_edge_head: Vec<i32>,
+    bb_edge_count: Vec<i32>,
+    bb_reachable: Vec<i32>,
+    edges_from: Vec<i32>,
+    edges_to: Vec<i32>,
+    leader: Vec<i32>,
+    pc_to_bb: Vec<i32>,
+}
+
+fn new_decode_work() -> DecodeWork {
+    DecodeWork {
+        op_off: Vec::new::<i32>(),
+        op_code: Vec::new::<i32>(),
+        op_imm: Vec::new::<i32>(),
+        op_aux: Vec::new::<i32>(),
+        op_aux2: Vec::new::<i32>(),
+        br_targets: Vec::new::<i32>(),
+        stk_kind: Vec::new::<i32>(),
+        stk_open_pc: Vec::new::<i32>(),
+        stk_else_pc: Vec::new::<i32>(),
+        patch_depth: Vec::new::<i32>(),
+        patch_is_tbl: Vec::new::<i32>(),
+        patch_slot: Vec::new::<i32>(),
+    }
+}
+
+fn new_cfg_work() -> CfgWork {
+    CfgWork {
+        bb_start: Vec::new::<i32>(),
+        bb_end: Vec::new::<i32>(),
+        bb_edge_head: Vec::new::<i32>(),
+        bb_edge_count: Vec::new::<i32>(),
+        bb_reachable: Vec::new::<i32>(),
+        edges_from: Vec::new::<i32>(),
+        edges_to: Vec::new::<i32>(),
+        leader: Vec::new::<i32>(),
+        pc_to_bb: Vec::new::<i32>(),
+    }
+}
+
+fn rd_u8(b: Buf, pos: i32, end: i32, err_code: i32) -> Result<i32, i32> {
+    if pos < 0 || pos >= end {
+        return Err(err_code);
+    }
+    let v: i32 = buf_get(b, pos);
+    if v < 0 {
+        return Err(err_code);
+    }
+    Ok(v & 0xFF)
+}
+
+fn dec_uleb_u32(b: Buf, off: i32, end: i32) -> Result<DecLebU32, i32> {
+    if off < 0 || off >= end {
+        return Err(2);
+    }
+    let mut result: u32 = 0 as u32;
+    let mut shift: u32 = 0 as u32;
+    let mut pos: i32 = off;
+    let mut count: i32 = 0;
+    while count < 5 {
+        if pos >= end {
+            return Err(2);
+        }
+        let byte: i32 = rd_u8(b, pos, end, 2)?;
+        pos += 1;
+        if count == 4 && (byte & 0xF0) != 0 {
+            return Err(3);
+        }
+        let low: u32 = (byte & 0x7F) as u32;
+        result = result | (low << shift);
+        if (byte & 0x80) == 0 {
+            return Ok(DecLebU32 { value: result, next_pos: pos });
+        }
+        shift += 7 as u32;
+        count += 1;
+    }
+    Err(3)
+}
+
+fn dec_sleb_i32(b: Buf, off: i32, end: i32) -> Result<DecLebI32, i32> {
+    if off < 0 || off >= end {
+        return Err(2);
+    }
+    let mut result: u32 = 0 as u32;
+    let mut shift: u32 = 0 as u32;
+    let mut pos: i32 = off;
+    let mut count: i32 = 0;
+    while count < 5 {
+        if pos >= end {
+            return Err(2);
+        }
+        let byte: i32 = rd_u8(b, pos, end, 2)?;
+        pos += 1;
+        if count == 4 {
+            // Continuation bit must be 0, and bits 3..6 must all match sign bit 3.
+            if (byte & 0x80) != 0 {
+                return Err(3);
+            }
+            let top: i32 = byte & 0xF8;
+            if top != 0 && top != 0x78 {
+                return Err(3);
+            }
+        }
+        let low: u32 = (byte & 0x7F) as u32;
+        result = result | (low << shift);
+        shift += 7 as u32;
+        if (byte & 0x80) == 0 {
+            if shift < (32 as u32) && (byte & 0x40) != 0 {
+                let mask: u32 = (0xFFFFFFFF as u32) << shift;
+                result = result | mask;
+            }
+            return Ok(DecLebI32 { value: result as i32, next_pos: pos });
+        }
+        count += 1;
+    }
+    Err(3)
+}
+
+fn is_valid_blocktype(bt: i32) -> i32 {
+    if bt == 0x40 { return 1; }                                        // empty
+    if bt == 0x7F || bt == 0x7E || bt == 0x7D || bt == 0x7C { return 1; }
+    if bt == 0x7B || bt == 0x70 || bt == 0x6F { return 1; }
+    0
+}
+
+fn push_instr(w: &mut DecodeWork, off: i32, op: i32, imm: i32, aux: i32, aux2: i32) -> i32 {
+    let pc: i32 = w.op_code.len();
+    w.op_off.push(off);
+    w.op_code.push(op);
+    w.op_imm.push(imm);
+    w.op_aux.push(aux);
+    w.op_aux2.push(aux2);
+    pc
+}
+
+fn record_branch(w: &mut DecodeWork, depth: u32, is_tbl: i32, slot: i32) -> Result<i32, i32> {
+    let stk_len: i32 = w.stk_kind.len();
+    if depth >= (stk_len as u32) {
+        return Err(7);
+    }
+    let frame_idx: i32 = (stk_len - 1) - (depth as i32);
+    let kind: i32 = w.stk_kind[frame_idx];
+    if kind == 0 {
+        // Branch to function frame exits the function (target -1).
+        return Ok(-1);
+    }
+    if kind == 2 {
+        // Branch to loop continues at loop header instruction.
+        return Ok(w.stk_open_pc[frame_idx]);
+    }
+    // Forward branch to block/if resolves to closing `end` pc during pop.
+    w.patch_depth.push(frame_idx);
+    w.patch_is_tbl.push(is_tbl);
+    w.patch_slot.push(slot);
+    Ok(-2)
+}
+
+fn resolve_patches(w: &mut DecodeWork, frame_idx: i32, end_pc: i32) {
+    let np: i32 = w.patch_depth.len();
+    let mut i: i32 = 0;
+    while i < np {
+        if w.patch_depth[i] == frame_idx {
+            let slot: i32 = w.patch_slot[i];
+            if w.patch_is_tbl[i] == 1 {
+                w.br_targets[slot] = end_pc;
+            } else {
+                w.op_aux[slot] = end_pc;
+            }
+            w.patch_depth[i] = -1;
+        }
+        i += 1;
+    }
+}
+
+fn add_edge_unique(cw: &mut CfgWork, src: i32, dst: i32) {
+    if src < 0 || dst < 0 {
+        return;
+    }
+    let m: i32 = cw.edges_from.len();
+    let mut i: i32 = m - 1;
+    while i >= 0 && cw.edges_from[i] == src {
+        if cw.edges_to[i] == dst {
+            return;
+        }
+        i -= 1;
+    }
+    cw.edges_from.push(src);
+    cw.edges_to.push(dst);
+}
+
+fn is_uncond_term(op: i32) -> i32 {
+    if op == 0x00 || op == 0x0C || op == 0x0E || op == 0x0F || op == 0x05 {
+        return 1; // unreachable, br, br_table, return, else
+    }
+    0
+}
+
+fn mark_dead_after_term(w: &DecodeWork, cw: &mut CfgWork, pc: i32) {
+    let n: i32 = w.op_code.len();
+    let next: i32 = pc + 1;
+    if next < n && w.op_code[next] != 0x0B {
+        cw.leader[next] = 1;
+    }
+}
+
+pub fn decode_wasm_cfg(b: Buf, start: i32, end: i32) -> Result<WasmCfg, i32> {
+    let blen: i32 = buf_len(b);
+    if blen < 0 || start < 0 || end > blen || start >= end {
+        return Err(1);
+    }
+
+    let mut w: DecodeWork = new_decode_work();
+    // Implicit outer function frame.
+    w.stk_kind.push(0);
+    w.stk_open_pc.push(-1);
+    w.stk_else_pc.push(-1);
+
+    let mut pos: i32 = start;
+    let mut done: i32 = 0;
+
+    while pos < end && done == 0 {
+        let op_off: i32 = pos;
+        let op: i32 = rd_u8(b, pos, end, 2)?;
+        pos += 1;
+
+        if op == 0x00 || op == 0x01 || op == 0x0F {
+            // unreachable, nop, return
+            push_instr(&mut w, op_off, op, 0, -1, 0);
+        } else if op == 0x02 || op == 0x03 || op == 0x04 {
+            // block / loop / if <blocktype>
+            if w.stk_kind.len() >= 1024 {
+                return Err(9);
+            }
+            let bt: i32 = rd_u8(b, pos, end, 2)?;
+            pos += 1;
+            if is_valid_blocktype(bt) == 0 {
+                return Err(5);
+            }
+            let kind: i32 = if op == 0x02 { 1 } else if op == 0x03 { 2 } else { 3 };
+            let pc: i32 = push_instr(&mut w, op_off, op, -1, -1, bt);
+            w.stk_kind.push(kind);
+            w.stk_open_pc.push(pc);
+            w.stk_else_pc.push(-1);
+        } else if op == 0x05 {
+            // else
+            let top: i32 = w.stk_kind.len() - 1;
+            if top < 1 || w.stk_kind[top] != 3 || w.stk_else_pc[top] >= 0 {
+                return Err(6);
+            }
+            let pc: i32 = push_instr(&mut w, op_off, op, 0, -1, 0);
+            let if_pc: i32 = w.stk_open_pc[top];
+            w.op_imm[if_pc] = pc; // record else pc on matching `if`
+            w.stk_else_pc[top] = pc;
+        } else if op == 0x0B {
+            // end
+            let top: i32 = w.stk_kind.len() - 1;
+            if top < 0 {
+                return Err(6);
+            }
+            let kind: i32 = w.stk_kind[top];
+            let open_pc: i32 = w.stk_open_pc[top];
+            let else_pc: i32 = w.stk_else_pc[top];
+            let pc: i32 = push_instr(&mut w, op_off, op, open_pc, kind, 0);
+            if open_pc >= 0 {
+                w.op_aux[open_pc] = pc; // opener's closing end pc
+            }
+            if else_pc >= 0 {
+                w.op_aux[else_pc] = pc; // else's closing end pc
+            }
+            resolve_patches(&mut w, top, pc);
+            w.stk_kind.pop();
+            w.stk_open_pc.pop();
+            w.stk_else_pc.pop();
+            if kind == 0 {
+                done = 1;
+            }
+        } else if op == 0x0C || op == 0x0D {
+            // br / br_if <label_idx>
+            let d: DecLebU32 = dec_uleb_u32(b, pos, end)?;
+            pos = d.next_pos;
+            let pc: i32 = push_instr(&mut w, op_off, op, d.value as i32, -1, 0);
+            let target_pc: i32 = record_branch(&mut w, d.value, 0, pc)?;
+            w.op_aux[pc] = target_pc;
+        } else if op == 0x0E {
+            // br_table <vec(label_idx)> <default_label_idx>
+            let cnt_l: DecLebU32 = dec_uleb_u32(b, pos, end)?;
+            pos = cnt_l.next_pos;
+            if cnt_l.value > (4096 as u32) {
+                return Err(3);
+            }
+            let tbl_start: i32 = w.br_targets.len();
+            let total_u32: u32 = cnt_l.value + (1 as u32);
+            let mut k: u32 = 0 as u32;
+            while k < total_u32 {
+                let d: DecLebU32 = dec_uleb_u32(b, pos, end)?;
+                pos = d.next_pos;
+                let slot: i32 = w.br_targets.len();
+                w.br_targets.push(-1);
+                let target_pc: i32 = record_branch(&mut w, d.value, 1, slot)?;
+                w.br_targets[slot] = target_pc;
+                k += 1 as u32;
+            }
+            push_instr(&mut w, op_off, op, cnt_l.value as i32, tbl_start, total_u32 as i32);
+        } else if op == 0x10 || op == 0x20 || op == 0x21 || op == 0x22 {
+            // call, local.get, local.set, local.tee <u32 idx>
+            let idx_l: DecLebU32 = dec_uleb_u32(b, pos, end)?;
+            pos = idx_l.next_pos;
+            push_instr(&mut w, op_off, op, idx_l.value as i32, 0, 0);
+        } else if op == 0x41 {
+            // i32.const <i32 sleb128>
+            let imm_l: DecLebI32 = dec_sleb_i32(b, pos, end)?;
+            pos = imm_l.next_pos;
+            push_instr(&mut w, op_off, op, imm_l.value, 0, 0);
+        } else if op == 0x45 || op == 0x46 || op == 0x48 || op == 0x6A || op == 0x6B || op == 0x6C {
+            // i32.eqz, i32.eq, i32.lt_s, i32.add, i32.sub, i32.mul
+            push_instr(&mut w, op_off, op, 0, 0, 0);
+        } else {
+            return Err(4);
+        }
+    }
+
+    if done == 0 || w.stk_kind.len() != 0 {
+        return Err(6);
+    }
+    if pos != end {
+        return Err(8);
+    }
+
+    // Pass 2: Basic-block leader discovery & CSR edge arena construction.
+    let n: i32 = w.op_code.len();
+    let mut cw: CfgWork = new_cfg_work();
+    for _ in 0..n {
+        cw.leader.push(0);
+        cw.pc_to_bb.push(-1);
+    }
+    cw.leader[0] = 1;
+
+    let mut pc: i32 = 0;
+    while pc < n {
+        let op: i32 = w.op_code[pc];
+        if op == 0x03 {
+            // Loop header starts its own block.
+            cw.leader[pc] = 1;
+        } else if op == 0x04 {
+            // `if`: then-body, optional else-body, and closing merge `end`.
+            if pc + 1 < n { cw.leader[pc + 1] = 1; }
+            let else_pc: i32 = w.op_imm[pc];
+            let end_pc: i32 = w.op_aux[pc];
+            if else_pc >= 0 && else_pc + 1 < n {
+                cw.leader[else_pc + 1] = 1;
+            }
+            if end_pc >= 0 && end_pc < n {
+                cw.leader[end_pc] = 1;
+            }
+        } else if op == 0x02 {
+            // `block`: closing `end` is a merge leader.
+            let end_pc: i32 = w.op_aux[pc];
+            if end_pc >= 0 && end_pc < n {
+                cw.leader[end_pc] = 1;
+            }
+        } else if op == 0x0C {
+            let tgt: i32 = w.op_aux[pc];
+            if tgt >= 0 && tgt < n { cw.leader[tgt] = 1; }
+            mark_dead_after_term(&w, &mut cw, pc);
+        } else if op == 0x0D {
+            let tgt: i32 = w.op_aux[pc];
+            if tgt >= 0 && tgt < n { cw.leader[tgt] = 1; }
+            if pc + 1 < n { cw.leader[pc + 1] = 1; }
+        } else if op == 0x0E {
+            let tbl_s: i32 = w.op_aux[pc];
+            let tbl_n: i32 = w.op_aux2[pc];
+            let mut k: i32 = 0;
+            while k < tbl_n {
+                let tgt: i32 = w.br_targets[tbl_s + k];
+                if tgt >= 0 && tgt < n { cw.leader[tgt] = 1; }
+                k += 1;
+            }
+            mark_dead_after_term(&w, &mut cw, pc);
+        } else if op == 0x00 || op == 0x0F || op == 0x05 {
+            mark_dead_after_term(&w, &mut cw, pc);
+        }
+        pc += 1;
+    }
+
+    // Build basic blocks from leaders.
+    let mut i: i32 = 0;
+    while i < n {
+        if cw.leader[i] == 1 {
+            let bb: i32 = cw.bb_start.len();
+            let mut j: i32 = i + 1;
+            while j < n && cw.leader[j] == 0 {
+                j += 1;
+            }
+            cw.bb_start.push(i);
+            cw.bb_end.push(j);
+            cw.bb_edge_head.push(0);
+            cw.bb_edge_count.push(0);
+            cw.bb_reachable.push(0);
+            let mut p: i32 = i;
+            while p < j {
+                cw.pc_to_bb[p] = bb;
+                p += 1;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    let num_blocks: i32 = cw.bb_start.len();
+    let mut bb: i32 = 0;
+    while bb < num_blocks {
+        let head: i32 = cw.edges_from.len();
+        cw.bb_edge_head[bb] = head;
+        let s: i32 = cw.bb_start[bb];
+        let e: i32 = cw.bb_end[bb];
+
+        // Scan block until the first unconditional terminator (ignore dead ops after it).
+        let mut terminated: i32 = 0;
+        let mut p: i32 = s;
+        while p < e && terminated == 0 {
+            let op: i32 = w.op_code[p];
+            if op == 0x04 {
+                // `if`: edge to then-branch and to else-branch (or closing end).
+                if p + 1 < n {
+                    let dst_then: i32 = cw.pc_to_bb[p + 1];
+                    add_edge_unique(&mut cw, bb, dst_then);
+                }
+                let else_pc: i32 = w.op_imm[p];
+                let end_pc: i32 = w.op_aux[p];
+                if else_pc >= 0 && else_pc + 1 < n {
+                    let dst_else: i32 = cw.pc_to_bb[else_pc + 1];
+                    add_edge_unique(&mut cw, bb, dst_else);
+                } else if end_pc >= 0 && end_pc < n {
+                    let dst_end: i32 = cw.pc_to_bb[end_pc];
+                    add_edge_unique(&mut cw, bb, dst_end);
+                }
+                terminated = 1;
+            } else if op == 0x05 {
+                // `else`: end of then-branch jumps to matching closing `end`.
+                let end_pc: i32 = w.op_aux[p];
+                if end_pc >= 0 && end_pc < n {
+                    let dst_end: i32 = cw.pc_to_bb[end_pc];
+                    add_edge_unique(&mut cw, bb, dst_end);
+                }
+                terminated = 1;
+            } else if op == 0x0C {
+                let tgt: i32 = w.op_aux[p];
+                if tgt >= 0 && tgt < n {
+                    let dst_tgt: i32 = cw.pc_to_bb[tgt];
+                    add_edge_unique(&mut cw, bb, dst_tgt);
+                }
+                terminated = 1;
+            } else if op == 0x0D {
+                let tgt: i32 = w.op_aux[p];
+                if tgt >= 0 && tgt < n {
+                    let dst_tgt: i32 = cw.pc_to_bb[tgt];
+                    add_edge_unique(&mut cw, bb, dst_tgt);
+                }
+                if p + 1 < n {
+                    let dst_next: i32 = cw.pc_to_bb[p + 1];
+                    add_edge_unique(&mut cw, bb, dst_next);
+                }
+                terminated = 1;
+            } else if op == 0x0E {
+                let tbl_s: i32 = w.op_aux[p];
+                let tbl_n: i32 = w.op_aux2[p];
+                let mut k: i32 = 0;
+                while k < tbl_n {
+                    let tgt: i32 = w.br_targets[tbl_s + k];
+                    if tgt >= 0 && tgt < n {
+                        let dst_tgt: i32 = cw.pc_to_bb[tgt];
+                        add_edge_unique(&mut cw, bb, dst_tgt);
+                    }
+                    k += 1;
+                }
+                terminated = 1;
+            } else if is_uncond_term(op) == 1 {
+                terminated = 1;
+            }
+            p += 1;
+        }
+        if terminated == 0 && e < n {
+            let dst_fall: i32 = cw.pc_to_bb[e];
+            add_edge_unique(&mut cw, bb, dst_fall);
+        }
+        cw.bb_edge_count[bb] = cw.edges_from.len() - head;
+        bb += 1;
+    }
+
+    // Iterative BFS reachability from entry block 0.
+    let mut queue: Vec<i32> = Vec::new::<i32>();
+    if num_blocks > 0 {
+        cw.bb_reachable[0] = 1;
+        queue.push(0);
+    }
+    let mut qhead: i32 = 0;
+    while qhead < queue.len() {
+        let cur: i32 = queue[qhead];
+        qhead += 1;
+        let eh: i32 = cw.bb_edge_head[cur];
+        let ec: i32 = cw.bb_edge_count[cur];
+        let mut k: i32 = 0;
+        while k < ec {
+            let nxt: i32 = cw.edges_to[eh + k];
+            if cw.bb_reachable[nxt] == 0 {
+                cw.bb_reachable[nxt] = 1;
+                queue.push(nxt);
+            }
+            k += 1;
+        }
+    }
+
+    let mut unreachable_blocks: i32 = 0;
+    for bidx in 0..num_blocks {
+        if cw.bb_reachable[bidx] == 0 {
+            unreachable_blocks += 1;
+        }
+    }
+    let num_edges: i32 = cw.edges_from.len();
+    let cyclomatic: i32 = num_edges - num_blocks + 2;
+
+    Ok(WasmCfg {
+        op_off: w.op_off,
+        op_code: w.op_code,
+        op_imm: w.op_imm,
+        op_aux: w.op_aux,
+        op_aux2: w.op_aux2,
+        br_targets: w.br_targets,
+        bb_start: cw.bb_start,
+        bb_end: cw.bb_end,
+        bb_edge_head: cw.bb_edge_head,
+        bb_edge_count: cw.bb_edge_count,
+        bb_reachable: cw.bb_reachable,
+        edges_from: cw.edges_from,
+        edges_to: cw.edges_to,
+        num_instrs: n,
+        num_blocks: num_blocks,
+        num_edges: num_edges,
+        unreachable_blocks: unreachable_blocks,
+        cyclomatic: cyclomatic,
+    })
+}
+
+fn opcode_name(op: i32) -> str {
+    match op {
+        0x00 => "unreachable",
+        0x01 => "nop",
+        0x02 => "block",
+        0x03 => "loop",
+        0x04 => "if",
+        0x05 => "else",
+        0x0B => "end",
+        0x0C => "br",
+        0x0D => "br_if",
+        0x0E => "br_table",
+        0x0F => "return",
+        0x10 => "call",
+        0x20 => "local.get",
+        0x21 => "local.set",
+        0x22 => "local.tee",
+        0x41 => "i32.const",
+        0x45 => "i32.eqz",
+        0x46 => "i32.eq",
+        0x48 => "i32.lt_s",
+        0x6A => "i32.add",
+        0x6B => "i32.sub",
+        0x6C => "i32.mul",
+        _ => "unknown",
+    }
+}
+
+fn append_str(out: &mut String, s: str) {
+    let n: i32 = str_len(s);
+    for i in 0..n {
+        out.push_byte(str_byte(s, i));
+    }
+}
+
+fn append_i32_dec(out: &mut String, v: i32) {
+    if v == -2147483647 - 1 {
+        append_str(out, "-2147483648");
+        return;
+    }
+    let mut n: i32 = v;
+    if n < 0 {
+        out.push_byte(45); // '-'
+        n = 0 - n;
+    }
+    if n == 0 {
+        out.push_byte(48);
+        return;
+    }
+    let mut rev: Vec<i32> = Vec::new::<i32>();
+    while n > 0 {
+        rev.push(48 + (n % 10));
+        n = n / 10;
+    }
+    let mut i: i32 = rev.len() - 1;
+    while i >= 0 {
+        out.push_byte(rev[i]);
+        i -= 1;
+    }
+}
+
+pub fn format_cfg_text(cfg: &WasmCfg, out: &mut String) {
+    append_str(out, "cfg blocks=");
+    append_i32_dec(out, cfg.num_blocks);
+    append_str(out, " edges=");
+    append_i32_dec(out, cfg.num_edges);
+    append_str(out, " unreach=");
+    append_i32_dec(out, cfg.unreachable_blocks);
+    append_str(out, " cc=");
+    append_i32_dec(out, cfg.cyclomatic);
+    out.push_byte(10);
+
+    let mut bb: i32 = 0;
+    while bb < cfg.num_blocks {
+        append_str(out, "BB");
+        append_i32_dec(out, bb);
+        append_str(out, " [");
+        append_i32_dec(out, cfg.bb_start[bb]);
+        append_str(out, "..");
+        append_i32_dec(out, cfg.bb_end[bb]);
+        append_str(out, ") reach=");
+        append_i32_dec(out, cfg.bb_reachable[bb]);
+        append_str(out, " ->");
+        let eh: i32 = cfg.bb_edge_head[bb];
+        let ec: i32 = cfg.bb_edge_count[bb];
+        if ec == 0 {
+            append_str(out, " exit");
+        } else {
+            let mut k: i32 = 0;
+            while k < ec {
+                append_str(out, " BB");
+                append_i32_dec(out, cfg.edges_to[eh + k]);
+                k += 1;
+            }
+        }
+        out.push_byte(10);
+        let mut p: i32 = cfg.bb_start[bb];
+        while p < cfg.bb_end[bb] {
+            append_str(out, "  ");
+            append_i32_dec(out, p);
+            append_str(out, ": ");
+            let op: i32 = cfg.op_code[p];
+            append_str(out, opcode_name(op));
+            if op == 0x0C || op == 0x0D || op == 0x10 || op == 0x20 || op == 0x21 || op == 0x22 || op == 0x41 {
+                out.push_byte(32);
+                append_i32_dec(out, cfg.op_imm[p]);
+            }
+            out.push_byte(10);
+            p += 1;
+        }
+        bb += 1;
+    }
+}
+
+pub fn format_cfg_dot(cfg: &WasmCfg, out: &mut String) {
+    append_str(out, "digraph wasm_cfg {\n");
+    let mut bb: i32 = 0;
+    while bb < cfg.num_blocks {
+        append_str(out, "  BB");
+        append_i32_dec(out, bb);
+        if cfg.bb_reachable[bb] == 0 {
+            append_str(out, " [style=dashed];\n");
+        } else {
+            append_str(out, ";\n");
+        }
+        let eh: i32 = cfg.bb_edge_head[bb];
+        let ec: i32 = cfg.bb_edge_count[bb];
+        let mut k: i32 = 0;
+        while k < ec {
+            append_str(out, "  BB");
+            append_i32_dec(out, bb);
+            append_str(out, " -> BB");
+            append_i32_dec(out, cfg.edges_to[eh + k]);
+            append_str(out, ";\n");
+            k += 1;
+        }
+        bb += 1;
+    }
+    append_str(out, "}\n");
+}

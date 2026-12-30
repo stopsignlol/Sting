@@ -1,0 +1,70 @@
+// DESIGN PROTOTYPE (not yet compiled) — bmp_decode + std::binary Cursor + Drop + ==.
+// Imports unified std::binary LE readers/writers (stdlib helper cost counted separately in report).
+// Strict 1:1 behavioral and test-assertion match to bmp_m66.sting / bmp_rs.
+
+use std::binary::Cursor;
+
+struct BmpInfo {
+    status: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    pixel_bytes: i32,
+    pixel_offset: i32,
+}
+
+impl BmpInfo {
+    fn fail(status: i32) -> Self {
+        Self { status, width: 0, height: 0, stride: 0, pixel_bytes: 0, pixel_offset: 0 }
+    }
+}
+
+fn decode_inner(buf: &[u8]) -> Result<BmpInfo, i32> {
+    let file_len = buf.len();
+    if file_len < 54 { return Err(2); }
+    let mut c = Cursor::new(buf);
+    if c.u8(6)? != b'B' || c.u8(6)? != b'M' { return Err(1); }
+    let declared = c.i32_from_u32_le(6, 3)?;
+    c.skip(4, 6)?; // reserved
+    let pixel_offset = c.i32_from_u32_le(6, 7)?;
+    if c.u32_le(4)? != 40 { return Err(4); }
+    let width = c.i32_from_u32_le(6, 4)?;
+    let height = c.i32_from_u32_le(6, 4)?;
+    if width <= 0 || height <= 0 { return Err(4); }
+    if c.u16_le(4)? != 1 || c.u16_le(4)? != 24 || c.u32_le(4)? != 0 { return Err(4); }
+    if pixel_offset < 54 || pixel_offset > file_len { return Err(7); }
+    if width > 100_000_000 || height > 100_000_000 { return Err(5); }
+
+    let unpadded = width.checked_mul(3) or Err(5)?;
+    let stride = (unpadded + 3) / 4 * 4;
+    let pixel_bytes = stride.checked_mul(height) or Err(5)?;
+    if pixel_bytes > file_len - pixel_offset { return Err(2); }
+    if declared < 54 { return Err(3); }
+    if declared > file_len { return Err(2); }
+    if declared < pixel_bytes || pixel_offset > declared - pixel_bytes { return Err(8); }
+    Ok(BmpInfo { status: 0, width, height, stride, pixel_bytes, pixel_offset })
+}
+
+fn decode_bmp(buf: &[u8]) -> BmpInfo {
+    decode_inner(buf).unwrap_or_else(BmpInfo::fail)
+}
+
+fn main() -> i32 {
+    let mut b = Buf::zeros(78);
+    b[0..2] = b"BM";
+    b.put_u32_le(2, 78); b.put_u32_le(10, 54); b.put_u32_le(14, 40);
+    b.put_u32_le(18, 3); b.put_u32_le(22, 2);
+    b.put_u16_le(26, 1); b.put_u16_le(28, 24);
+
+    assert(decode_bmp(&b) == BmpInfo { status: 0, width: 3, height: 2, stride: 12, pixel_bytes: 24, pixel_offset: 54 });
+
+    let mut bad_sig = b.clone();
+    bad_sig[0] = b'X';
+    assert(decode_bmp(&bad_sig).status == 1);
+    assert(decode_bmp(&b[..77]).status == 2);
+    assert(decode_bmp(&b[..10]).status == 2);
+
+    b.put_u32_le(10, 10);
+    assert(decode_bmp(&b).status == 7);
+    0
+}

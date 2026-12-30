@@ -286,8 +286,14 @@ fn tcp_two_arg_form_is_sting_error() {
 
 #[test]
 fn spawn_with_args_is_rejected() {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fail/spawn.sting");
+    // M94 enables `spawn f(args...)` for `Copy` non-ref, non-closure args;
+    // verify wrong arity is still rejected as a sting error.
+    let src = write_src(
+        "spawn_bad_arity",
+        "fn foo(x: i32) -> i32 {\n    return x;\n}\n\nfn main() -> i32 {\n    return spawn foo(1, 2);\n}\n",
+    );
     assert_sting_error(&src, "spawn", "spawn");
+    let _ = std::fs::remove_file(&src);
 }
 
 #[test]
@@ -372,7 +378,11 @@ fn http_get_local_404() {
     handle.join().expect("listener thread");
     let code = run.status.code().expect("exit code");
     let stderr = String::from_utf8_lossy(&run.stderr);
+    #[cfg(windows)]
     assert_eq!(code, 404, "http_get 404 stderr:\n{stderr}");
+    // POSIX process exit codes are truncated to the low 8 bits (404 & 0xff == 148).
+    #[cfg(not(windows))]
+    assert_eq!(code, 404 & 0xff, "http_get 404 stderr:\n{stderr}");
 }
 
 #[test]

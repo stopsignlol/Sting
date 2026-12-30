@@ -1,0 +1,329 @@
+// Standalone diagnostic renderer written 100% in Sting.
+//
+// Reads a canonical token/error stream produced by selfhost/lexer, finds any
+// `E <errcode> <hexstart> <hexend> <line> <col> <scan> <message>` record(s),
+// and renders them to stdout in either:
+//   - Human format:  error: <file>:<line>:<col>: <message>
+//   - JSON format:   {"file":"...","line":L,"column":C,"severity":"error","message":"..."}
+//
+// The JSON schema and string escaping match compiler/src/diag.rs.
+//
+// Usage:
+//   sting-diag <tokens.toks>
+//   sting-diag --json <tokens.toks>
+//   sting-diag <tokens.toks> --json
+//
+// Exit codes:
+//   0  no error records found
+//   1  one or more error records rendered
+//   2  bad command-line arguments
+//   3  input file failure
+
+extern "C" fn putchar(c: i32) -> i32;
+
+fn put_str(s: str) -> i32 {
+    let n: i32 = str_len(s);
+    let mut i: i32 = 0;
+    while i < n {
+        putchar(str_byte(s, i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn put_range(src: Buf, start: i32, end: i32) -> i32 {
+    let mut i: i32 = start;
+    while i < end {
+        putchar(buf_get(src, i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn put_hex_digit(d: i32) -> i32 {
+    if d < 10 {
+        putchar(48 + d);
+    } else {
+        putchar(87 + d);
+    }
+    return 0;
+}
+
+fn put_dec(v: i32) -> i32 {
+    if v < 0 {
+        putchar(45);
+        // Avoid overflow for INT32_MIN; line/col are always non-negative.
+        if v == -2147483647 - 1 {
+            put_str("2147483648");
+            return 0;
+        }
+        return put_dec(0 - v);
+    }
+    if v == 0 {
+        putchar(48);
+        return 0;
+    }
+    let mut count: i32 = 0;
+    let mut x: i32 = v;
+    while x > 0 {
+        x = x / 10;
+        count = count + 1;
+    }
+    let mut scale: i32 = 1;
+    let mut k: i32 = 1;
+    while k < count {
+        scale = scale * 10;
+        k = k + 1;
+    }
+    let mut rest: i32 = v;
+    while scale > 0 {
+        let d: i32 = rest / scale;
+        rest = rest - d * scale;
+        putchar(48 + d);
+        scale = scale / 10;
+    }
+    return 0;
+}
+
+fn put_json_byte(b: i32) -> i32 {
+    if b == 34 {
+        put_str("\\\"");
+    } else if b == 92 {
+        put_str("\\\\");
+    } else if b == 10 {
+        put_str("\\n");
+    } else if b == 13 {
+        put_str("\\r");
+    } else if b == 9 {
+        put_str("\\t");
+    } else if b >= 0 && b < 32 {
+        let hi: i32 = b / 16;
+        let lo: i32 = b - hi * 16;
+        put_str("\\u00");
+        put_hex_digit(hi);
+        put_hex_digit(lo);
+    } else {
+        putchar(b);
+    }
+    return 0;
+}
+
+fn put_json_str(s: str) -> i32 {
+    let n: i32 = str_len(s);
+    putchar(34);
+    let mut i: i32 = 0;
+    while i < n {
+        put_json_byte(str_byte(s, i));
+        i = i + 1;
+    }
+    putchar(34);
+    return 0;
+}
+
+fn put_json_range(src: Buf, start: i32, end: i32) -> i32 {
+    putchar(34);
+    let mut i: i32 = start;
+    while i < end {
+        put_json_byte(buf_get(src, i));
+        i = i + 1;
+    }
+    putchar(34);
+    return 0;
+}
+
+fn is_digit(b: i32) -> i32 {
+    if b >= 48 && b <= 57 {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_hex(b: i32) -> i32 {
+    if b >= 48 && b <= 57 { return 1; }
+    if b >= 97 && b <= 102 { return 1; }
+    if b >= 65 && b <= 70 { return 1; }
+    return 0;
+}
+
+struct Cursor {
+    pos: i32,
+}
+
+fn skip_space(src: Buf, cur: &mut Cursor, end: i32) -> i32 {
+    if cur.pos >= end || buf_get(src, cur.pos) != 32 {
+        return -1;
+    }
+    cur.pos = cur.pos + 1;
+    return 0;
+}
+
+fn parse_dec_field(src: Buf, cur: &mut Cursor, end: i32) -> i32 {
+    let start: i32 = cur.pos;
+    let mut v: i32 = 0;
+    while cur.pos < end {
+        let b: i32 = buf_get(src, cur.pos);
+        if is_digit(b) == 0 {
+            break;
+        }
+        let d: i32 = b - 48;
+        if v < 214748364 || (v == 214748364 && d <= 7) {
+            v = v * 10 + d;
+        }
+        cur.pos = cur.pos + 1;
+    }
+    if cur.pos == start {
+        return -1;
+    }
+    return v;
+}
+
+fn skip_hex_field(src: Buf, cur: &mut Cursor, end: i32) -> i32 {
+    let start: i32 = cur.pos;
+    while cur.pos < end {
+        if is_hex(buf_get(src, cur.pos)) == 0 {
+            break;
+        }
+        cur.pos = cur.pos + 1;
+    }
+    if cur.pos == start {
+        return -1;
+    }
+    return 0;
+}
+
+fn render_diag(file: str, line: i32, col: i32, src: Buf, msg_start: i32, msg_end: i32, json_mode: i32) -> i32 {
+    if json_mode == 1 {
+        put_str("{\"file\":");
+        put_json_str(file);
+        put_str(",\"line\":");
+        put_dec(line);
+        put_str(",\"column\":");
+        put_dec(col);
+        put_str(",\"severity\":\"error\",\"message\":");
+        put_json_range(src, msg_start, msg_end);
+        put_str("}\n");
+    } else {
+        put_str("error: ");
+        put_str(file);
+        putchar(58);
+        put_dec(line);
+        putchar(58);
+        put_dec(col);
+        put_str(": ");
+        put_range(src, msg_start, msg_end);
+        putchar(10);
+    }
+    return 0;
+}
+
+fn process_stream(src: Buf, file: str, json_mode: i32) -> i32 {
+    let n: i32 = buf_len(src);
+    let mut pos: i32 = 0;
+    let mut err_count: i32 = 0;
+
+    while pos < n {
+        let line_start: i32 = pos;
+        let mut line_end: i32 = pos;
+        while line_end < n && buf_get(src, line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        if line_end < n && buf_get(src, line_end) == 10 {
+            pos = line_end + 1;
+        } else {
+            pos = line_end;
+        }
+
+        let mut raw_end: i32 = line_end;
+        if raw_end > line_start && buf_get(src, raw_end - 1) == 13 {
+            raw_end = raw_end - 1;
+        }
+
+        // Match `E <errcode> <hexstart> <hexend> <line> <col> <scan> <message>`.
+        if raw_end >= line_start + 2 && buf_get(src, line_start) == 69 && buf_get(src, line_start + 1) == 32 {
+            let mut cur: Cursor = Cursor { pos: line_start + 1 };
+            let mut ok: i32 = 1;
+            let mut line_num: i32 = 0;
+            let mut col_num: i32 = 0;
+
+            if skip_space(src, &mut cur, raw_end) != 0 { ok = 0; }
+            if ok == 1 && parse_dec_field(src, &mut cur, raw_end) < 0 { ok = 0; }
+            if ok == 1 && skip_space(src, &mut cur, raw_end) != 0 { ok = 0; }
+            if ok == 1 && skip_hex_field(src, &mut cur, raw_end) != 0 { ok = 0; }
+            if ok == 1 && skip_space(src, &mut cur, raw_end) != 0 { ok = 0; }
+            if ok == 1 && skip_hex_field(src, &mut cur, raw_end) != 0 { ok = 0; }
+            if ok == 1 && skip_space(src, &mut cur, raw_end) != 0 { ok = 0; }
+            if ok == 1 {
+                line_num = parse_dec_field(src, &mut cur, raw_end);
+                if line_num < 0 { ok = 0; }
+            }
+            if ok == 1 && skip_space(src, &mut cur, raw_end) != 0 { ok = 0; }
+            if ok == 1 {
+                col_num = parse_dec_field(src, &mut cur, raw_end);
+                if col_num < 0 { ok = 0; }
+            }
+            if ok == 1 && skip_space(src, &mut cur, raw_end) != 0 { ok = 0; }
+            if ok == 1 && skip_hex_field(src, &mut cur, raw_end) != 0 { ok = 0; }
+            if ok == 1 && skip_space(src, &mut cur, raw_end) != 0 { ok = 0; }
+
+            if ok == 1 {
+                render_diag(file, line_num, col_num, src, cur.pos, raw_end, json_mode);
+            } else {
+                render_diag(file, 0, 0, src, line_start, raw_end, json_mode);
+            }
+            err_count = err_count + 1;
+        }
+    }
+
+    if err_count > 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn print_usage() -> i32 {
+    put_str("usage: sting-diag <tokens.toks>\n");
+    put_str("       sting-diag --json <tokens.toks>\n");
+    put_str("       sting-diag <tokens.toks> --json\n");
+    return 0;
+}
+
+fn main() -> i32 {
+    let argc: i32 = arg_count();
+    let mut json_mode: i32 = 0;
+    let mut toks_path: str = "";
+
+    if argc == 2 {
+        let a1: str = arg_get(1);
+        if str_eq(a1, "--json") == 1 {
+            print_usage();
+            return 2;
+        }
+        toks_path = a1;
+    } else if argc == 3 {
+        let a1: str = arg_get(1);
+        let a2: str = arg_get(2);
+        if str_eq(a1, "--json") == 1 && str_eq(a2, "--json") == 0 {
+            json_mode = 1;
+            toks_path = a2;
+        } else if str_eq(a2, "--json") == 1 && str_eq(a1, "--json") == 0 {
+            json_mode = 1;
+            toks_path = a1;
+        } else {
+            print_usage();
+            return 2;
+        }
+    } else {
+        print_usage();
+        return 2;
+    }
+
+    let src: Buf = buf_from_file(toks_path, 4194304);
+    if buf_len(src) < 0 {
+        put_str("error: cannot read token stream file\n");
+        return 3;
+    }
+
+    let code: i32 = process_stream(src, toks_path, json_mode);
+    buf_free(src);
+    return code;
+}

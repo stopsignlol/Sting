@@ -106,7 +106,7 @@ fn private_module_fn_is_rejected() {
 #[test]
 fn generics_are_rejected() {
     // Unknown generic type is still a Sting error (M9 implements declared generics only).
-    let src = "fn main() -> i32 { let x: Vec<i32> = 1; return 0; }";
+    let src = "fn main() -> i32 { let x: NoSuchGeneric<i32> = 1; return 0; }";
     let err = sting::check_source("t.sting", src).unwrap_err();
     assert!(
         err.message.contains("unknown type")

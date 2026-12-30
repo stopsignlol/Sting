@@ -1,0 +1,531 @@
+//! Browser Track B1 · Comprehensive self-checking document test suite.
+//!
+//! Covers:
+//!   1. Valid HTML5 document structure + doctype + comments + metadata
+//!   2. Nested tables and lists + descendant CSS selectors
+//!   3. Forms and inputs (default method/type, quotes, unquoted, boolean attrs, '>' inside quotes)
+//!   4. Link extraction (`<a href="...">`, skipping `<a>` without `href`, nested img alt)
+//!   5. HTML entity decoding (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&apos;`, `&nbsp;`, `&#65;`, `&#x42;`, unknown `&bogus`)
+//!   6. Void elements (`br`, `hr`, `img`, `input`, `meta`, `link`) never nest siblings
+//!   7. Malformed & unclosed tag recovery (`<p>` auto-close, `<li>` auto-close, stray end tags, unclosed comment, bare `<`)
+//!   8. Hard depth limit rejection (`ERR_DEPTH_LIMIT == -4`)
+//!   9. Hard node, attribute, and pool limit rejections (`-2`, `-3`, `-5`)
+//!  10. Script & style tag isolation (inert raw text, never parsed as elements, excluded from accessible names)
+//!  11. CSS selector accuracy (tag, `#id`, `.class`, multi-class, `[attr]`, `[attr=val]`, chained, descendant, comma list, `*`, syntax errors)
+//!  12. Accessible name precedence (`aria-label` > `alt` > text > `placeholder` > submit `value` > `title`)
+//!  13. Deterministic golden DOM snapshots (exact match + idempotence across parses)
+//!  14. `Buf` slot leak check (80 full parse+query+snapshot+free cycles > `STING_BUF_MAX = 64`)
+//!
+//! Exits 0 on full pass; prints failure reason and returns distinct non-zero code on failure.
+
+mod dom;
+mod html_parse;
+mod selector;
+
+fn fail(code: i32, msg: str) -> i32 {
+    let _p: i32 = eprint_str("FAIL: ");
+    let _m: i32 = eprint_str(msg);
+    let _n: i32 = eprint_str("\n");
+    return code;
+}
+
+fn pass_msg(name: str) -> i32 {
+    let _p: i32 = print_str("  PASS  ");
+    let _n: i32 = println(name);
+    return 0;
+}
+
+fn test_valid_html5() -> i32 {
+    let html: str = "<!DOCTYPE html><html><head><title>Sting B1</title><meta charset=\"utf-8\"><link rel=\"stylesheet\" href=\"/a.css\"></head><body><!-- hello --><h1>Welcome</h1><p>First paragraph.</p></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let rc: i32 = html_parse::parse_html_str(&mut d, html);
+    if rc != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(1, "valid_html5 parse failed");
+    }
+    if selector::count_matches_str(&d, "html") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(2, "valid_html5 expected 1 <html>");
+    }
+    if selector::count_matches_str(&d, "head meta[charset=utf-8]") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(3, "valid_html5 expected meta[charset=utf-8]");
+    }
+    if selector::count_matches_str(&d, "head link[rel=\"stylesheet\"]") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(4, "valid_html5 expected link[rel=stylesheet]");
+    }
+    if selector::count_matches_str(&d, "body h1") != 1 || selector::count_matches_str(&d, "body p") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(5, "valid_html5 expected h1 and p in body");
+    }
+    // Check comment node exists as first child of body
+    let body: i32 = selector::first_match_str(&d, "body");
+    let fc: i32 = dom::node_first_child(&d, body);
+    if dom::node_kind(&d, fc) != dom::NODE_COMMENT() {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(6, "valid_html5 expected comment as first child of body");
+    }
+    if dom::pool_slice_eq_str(&d, dom::node_val_off(&d, fc), dom::node_val_len(&d, fc), " hello ") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(7, "valid_html5 comment text mismatch");
+    }
+    // Meta and link must NOT swallow following siblings
+    let head: i32 = selector::first_match_str(&d, "head");
+    let meta: i32 = selector::first_match_str(&d, "meta");
+    let link: i32 = selector::first_match_str(&d, "link");
+    if dom::node_parent(&d, meta) != head || dom::node_parent(&d, link) != head {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(8, "valid_html5 void elements must remain direct children of head");
+    }
+    let _f: i32 = dom::dom_free(&mut d);
+    return pass_msg("valid_html5");
+}
+
+fn test_tables_and_lists() -> i32 {
+    let html: str = "<table><thead><tr><th>Name<th>Role</tr></thead><tbody><tr><td>Ada<td>Admin<tr><td>Bob<td>User</tbody></table><ul><li>One<li>Two<ol><li>SubA<li>SubB</ol></ul>";
+    let mut d: dom::Dom = dom::dom_new();
+    let rc: i32 = html_parse::parse_html_str(&mut d, html);
+    if rc != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(10, "tables_and_lists parse failed");
+    }
+    if selector::count_matches_str(&d, "table thead tr th") != 2 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(11, "tables_and_lists expected 2 th cells");
+    }
+    if selector::count_matches_str(&d, "table tbody tr") != 2 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(12, "tables_and_lists expected 2 tbody rows");
+    }
+    if selector::count_matches_str(&d, "table tbody tr td") != 4 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(13, "tables_and_lists expected 4 td cells");
+    }
+    if selector::count_matches_str(&d, "ul li") != 4 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(14, "tables_and_lists expected 4 descendant li in ul");
+    }
+    if selector::count_matches_str(&d, "ol li") != 2 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(15, "tables_and_lists expected 2 li in ol");
+    }
+    let _f: i32 = dom::dom_free(&mut d);
+    return pass_msg("tables_and_lists");
+}
+
+fn test_forms_and_attrs() -> i32 {
+    let html: str = "<form action=\"/login\" method=POST><input name=\"user\" required><input name='pass' type='password' value=\"s3cr3t\"><input name=expr type=hidden value=\"a > b &amp; c\"><input type=submit value=\"Sign In\"></form><form action=\"/search\"><input name=\"q\" placeholder=\"Search...\"></form>";
+    let mut d: dom::Dom = dom::dom_new();
+    let rc: i32 = html_parse::parse_html_str(&mut d, html);
+    if rc != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(20, "forms_and_attrs parse failed");
+    }
+    let out: Buf = buf_new(4096);
+    let cnt: i32 = selector::extract_forms(&d, out);
+    if cnt != 2 {
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(21, "forms_and_attrs expected 2 forms");
+    }
+    let expected: str = "FORM\tpost\t/login\n  INPUT\tuser\ttext\t\n  INPUT\tpass\tpassword\ts3cr3t\n  INPUT\texpr\thidden\ta > b & c\n  INPUT\t\tsubmit\tSign In\nFORM\tget\t/search\n  INPUT\tq\ttext\t\n";
+    if dom::buf_eq_str_exact(out, expected) != 1 {
+        let _e: i32 = eprint_str("got:\n");
+        let _w: i32 = dom::write_buf_stdout(out);
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(22, "forms_and_attrs extracted output mismatch");
+    }
+    // Check boolean attribute & duplicate attr keeps first
+    let html_dup: str = "<input id=\"first\" id=\"second\" disabled>";
+    let mut d2: dom::Dom = dom::dom_new();
+    let _rc2: i32 = html_parse::parse_html_str(&mut d2, html_dup);
+    let inp: i32 = selector::first_match_str(&d2, "input");
+    if dom::node_attr_eq(&d2, inp, "id", "first") != 1 || dom::node_has_attr(&d2, inp, "disabled") != 1 {
+        let _f2: i32 = dom::dom_free(&mut d2);
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(23, "forms_and_attrs duplicate/boolean attr rule failed");
+    }
+    let _f2: i32 = dom::dom_free(&mut d2);
+    let _fo: i32 = buf_free(out);
+    let _f: i32 = dom::dom_free(&mut d);
+    return pass_msg("forms_and_attrs");
+}
+
+fn test_links() -> i32 {
+    let html: str = "<nav><a class=\"nav\" id=\"home\" href=\"/\">Home</a><a href=\"/docs\" aria-label=\"Docs Page\">Docs</a><a href=\"/logo\"><img src=\"x.png\" alt=\"Brand Logo\"></a><a>No Href</a></nav>";
+    let mut d: dom::Dom = dom::dom_new();
+    let rc: i32 = html_parse::parse_html_str(&mut d, html);
+    if rc != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(30, "links parse failed");
+    }
+    let out: Buf = buf_new(2048);
+    let cnt: i32 = selector::extract_links(&d, out);
+    if cnt != 3 {
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(31, "links expected 3 anchors with href");
+    }
+    let expected: str = "LINK\t/\tHome\nLINK\t/docs\tDocs Page\nLINK\t/logo\tBrand Logo\n";
+    if dom::buf_eq_str_exact(out, expected) != 1 {
+        let _e: i32 = eprint_str("got:\n");
+        let _w: i32 = dom::write_buf_stdout(out);
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(32, "links extracted output mismatch");
+    }
+    let _fo: i32 = buf_free(out);
+    let _f: i32 = dom::dom_free(&mut d);
+    return pass_msg("links");
+}
+
+fn test_entities() -> i32 {
+    let html: str = "<p title=\"&lt;ok&gt; &amp; &#39;q&#39; &quot;d&quot;\">A&amp;B &lt;C&gt; &quot;D&quot; &#39;E&#39; &apos;F&apos; &#65;&#x42; &nbsp; &bogus; &unterm</p>";
+    let mut d: dom::Dom = dom::dom_new();
+    let rc: i32 = html_parse::parse_html_str(&mut d, html);
+    if rc != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(40, "entities parse failed");
+    }
+    let p: i32 = selector::first_match_str(&d, "p");
+    if dom::node_attr_eq(&d, p, "title", "<ok> & 'q' \"d\"") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(41, "entities attribute decoding mismatch");
+    }
+    let txt: Buf = buf_new(512);
+    let _tn: i32 = selector::append_text_content(&d, p, txt);
+    if dom::buf_eq_str_exact(txt, "A&B <C> \"D\" 'E' 'F' AB &bogus; &unterm") != 1 {
+        let _e: i32 = eprint_str("got text: ");
+        let _w: i32 = dom::write_buf_stdout(txt);
+        let _nl: i32 = eprint_str("\n");
+        let _ft: i32 = buf_free(txt);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(42, "entities text decoding mismatch");
+    }
+    let _ft: i32 = buf_free(txt);
+    let _f: i32 = dom::dom_free(&mut d);
+    return pass_msg("entities");
+}
+
+fn test_void_and_malformed_recovery() -> i32 {
+    let html: str = "<div><p>one<p>two<span>unclosed</div></span></bogus><br><hr><img src=\"a.png\"><p>2 < 3 and 4 > 1</p><!-- unclosed";
+    let mut d: dom::Dom = dom::dom_new();
+    let rc: i32 = html_parse::parse_html_str(&mut d, html);
+    if rc != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(50, "malformed recovery parse failed");
+    }
+    // div should have 2 sibling <p> children (second <p> auto-closed first)
+    if selector::count_matches_str(&d, "div p") != 2 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(51, "malformed expected 2 <p> inside <div>");
+    }
+    let br: i32 = selector::first_match_str(&d, "br");
+    let hr: i32 = selector::first_match_str(&d, "hr");
+    let img: i32 = selector::first_match_str(&d, "img");
+    if dom::node_parent(&d, br) != 0 || dom::node_parent(&d, hr) != 0 || dom::node_parent(&d, img) != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(52, "malformed void elements must stay siblings at root");
+    }
+    // Bare '<' inside <p>2 < 3 and 4 > 1</p> must stay text
+    let last_p: i32 = selector::first_match_str(&d, "p");
+    if last_p < 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(53, "malformed expected p nodes");
+    }
+    let mut found_lt_text: i32 = 0;
+    let mut cur: i32 = dom::next_in_subtree(&d, 0, 0);
+    while cur >= 0 {
+        if dom::node_kind(&d, cur) == dom::NODE_TEXT() {
+            if dom::pool_slice_eq_str(&d, dom::node_val_off(&d, cur), dom::node_val_len(&d, cur), "2 < 3 and 4 > 1") == 1 {
+                found_lt_text = 1;
+            }
+        }
+        cur = dom::next_in_subtree(&d, 0, cur);
+    }
+    if found_lt_text != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(54, "malformed bare '<' text not preserved");
+    }
+    let _f: i32 = dom::dom_free(&mut d);
+    return pass_msg("void_and_malformed_recovery");
+}
+
+fn test_limits() -> i32 {
+    // 1. Depth limit
+    let deep: str = "<div><div><div><div><div><div><div><div><div><div>x</div></div></div></div></div></div></div></div></div></div>";
+    let mut d_depth: dom::Dom = dom::dom_new_with_limits(256, 256, 6, 4096);
+    let rc_depth: i32 = html_parse::parse_html_str(&mut d_depth, deep);
+    let _fd: i32 = dom::dom_free(&mut d_depth);
+    if rc_depth != dom::ERR_DEPTH_LIMIT() {
+        return fail(60, "limits expected ERR_DEPTH_LIMIT (-4)");
+    }
+
+    // 2. Node limit
+    let mut d_node: dom::Dom = dom::dom_new_with_limits(4, 32, 32, 4096);
+    let rc_node: i32 = html_parse::parse_html_str(&mut d_node, "<a></a><b></b><c></c><d></d><e></e>");
+    let _fn: i32 = dom::dom_free(&mut d_node);
+    if rc_node != dom::ERR_NODE_LIMIT() {
+        return fail(61, "limits expected ERR_NODE_LIMIT (-2)");
+    }
+
+    // 3. Attr limit
+    let mut d_attr: dom::Dom = dom::dom_new_with_limits(64, 2, 32, 4096);
+    let rc_attr: i32 = html_parse::parse_html_str(&mut d_attr, "<p a=\"1\" b=\"2\" c=\"3\"></p>");
+    let _fa: i32 = dom::dom_free(&mut d_attr);
+    if rc_attr != dom::ERR_ATTR_LIMIT() {
+        return fail(62, "limits expected ERR_ATTR_LIMIT (-3)");
+    }
+
+    // 4. Pool limit
+    let mut d_pool: dom::Dom = dom::dom_new_with_limits(64, 32, 32, 8);
+    let rc_pool: i32 = html_parse::parse_html_str(&mut d_pool, "<p>way too much text for pool</p>");
+    let _fp: i32 = dom::dom_free(&mut d_pool);
+    if rc_pool != dom::ERR_POOL_LIMIT() {
+        return fail(63, "limits expected ERR_POOL_LIMIT (-5)");
+    }
+
+    // 5. Invalid limit args
+    let mut d_bad: dom::Dom = dom::dom_new_with_limits(0, 10, 10, 10);
+    let bad_st: i32 = dom::dom_status(&d_bad);
+    let _fb: i32 = dom::dom_free(&mut d_bad);
+    if bad_st != dom::ERR_INVALID() {
+        return fail(64, "limits expected ERR_INVALID (-1) for max_nodes=0");
+    }
+
+    return pass_msg("limits");
+}
+
+fn test_script_and_style_isolation() -> i32 {
+    let html: str = "<div id=\"wrap\">Hello <script>var s = \"<div id='evil'>nope</div>\"; if (1 < 2 && 3 > 2) { x = a&b; }</script><style>.box > .item { color: red; }</style>World</div>";
+    let mut d: dom::Dom = dom::dom_new();
+    let rc: i32 = html_parse::parse_html_str(&mut d, html);
+    if rc != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(70, "script_isolation parse failed");
+    }
+    // Fake <div id='evil'> inside <script> MUST NOT exist in DOM!
+    if selector::count_matches_str(&d, "div") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(71, "script_isolation parsed tag inside <script>");
+    }
+    if selector::count_matches_str(&d, "#evil") != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(72, "script_isolation leaked #evil element");
+    }
+    // Script text must be preserved verbatim (not entity-decoded)
+    let sc: i32 = selector::first_match_str(&d, "script");
+    let stxt: i32 = dom::node_first_child(&d, sc);
+    if dom::node_kind(&d, stxt) != dom::NODE_TEXT() {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(73, "script_isolation expected inert text child in <script>");
+    }
+    if dom::pool_slice_eq_str(&d, dom::node_val_off(&d, stxt), dom::node_val_len(&d, stxt), "var s = \"<div id='evil'>nope</div>\"; if (1 < 2 && 3 > 2) { x = a&b; }") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(74, "script_isolation raw text altered");
+    }
+    // Accessible name / text content of #wrap must exclude <script> and <style>
+    let wrap: i32 = selector::first_match_str(&d, "#wrap");
+    let out: Buf = buf_new(512);
+    let _tn: i32 = selector::append_accessible_name(&d, wrap, out);
+    if dom::buf_eq_str_exact(out, "Hello World") != 1 {
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(75, "script_isolation accessible name leaked script/style text");
+    }
+    let _fo: i32 = buf_free(out);
+    let _f: i32 = dom::dom_free(&mut d);
+    return pass_msg("script_and_style_isolation");
+}
+
+fn test_selectors() -> i32 {
+    let html: str = "<div class=\"card featured\" id=\"main\"><a class=\"nav active\" id=\"home\" href=\"/home\" data-k=\"42\">Home</a><a class=\"nav\" href=\"/about\">About</a><p class=\"lead\">Lead</p></div><p>Outside</p>";
+    let mut d: dom::Dom = dom::dom_new();
+    let rc: i32 = html_parse::parse_html_str(&mut d, html);
+    if rc != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(80, "selectors parse failed");
+    }
+    if selector::count_matches_str(&d, "div.card.featured#main") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(81, "selectors multi-class + id mismatch");
+    }
+    if selector::count_matches_str(&d, "a.nav#home[href][data-k=42]") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(82, "selectors chained compound mismatch");
+    }
+    if selector::count_matches_str(&d, "DIV P") != 1 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(83, "selectors case-insensitive descendant mismatch");
+    }
+    if selector::count_matches_str(&d, "p") != 2 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(84, "selectors expected 2 p elements");
+    }
+    if selector::count_matches_str(&d, "a, p") != 4 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(85, "selectors comma group mismatch");
+    }
+    if selector::count_matches_str(&d, "*") != 5 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(86, "selectors universal '*' count mismatch");
+    }
+    if selector::count_matches_str(&d, ".missing") != 0 {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(87, "selectors expected 0 for .missing");
+    }
+    // Invalid selector syntax must return SEL_ERR_SYNTAX (-10)
+    if selector::count_matches_str(&d, "") != selector::SEL_ERR_SYNTAX() {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(88, "selectors empty selector must error");
+    }
+    if selector::count_matches_str(&d, "div[href") != selector::SEL_ERR_SYNTAX() {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(89, "selectors unclosed [ must error");
+    }
+    if selector::count_matches_str(&d, ".nav,") != selector::SEL_ERR_SYNTAX() {
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(90, "selectors trailing comma must error");
+    }
+    let _f: i32 = dom::dom_free(&mut d);
+    return pass_msg("selectors");
+}
+
+fn test_accessible_names() -> i32 {
+    let html: str = "<button id=\"b1\" aria-label=\"Close\" title=\"T\">X</button><img id=\"i1\" alt=\"Logo\" title=\"T\"><input id=\"in1\" placeholder=\"Email\"><input id=\"in2\" type=\"submit\" value=\"Go\"><a id=\"a1\" title=\"Hint\"></a>";
+    let mut d: dom::Dom = dom::dom_new();
+    let _rc: i32 = html_parse::parse_html_str(&mut d, html);
+    let out: Buf = buf_new(256);
+
+    let _c1: i32 = buf_clear(out);
+    let _r1: i32 = selector::append_accessible_name(&d, selector::first_match_str(&d, "#b1"), out);
+    if dom::buf_eq_str_exact(out, "Close") != 1 {
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(100, "accessible_names aria-label precedence failed");
+    }
+    let _c2: i32 = buf_clear(out);
+    let _r2: i32 = selector::append_accessible_name(&d, selector::first_match_str(&d, "#i1"), out);
+    if dom::buf_eq_str_exact(out, "Logo") != 1 {
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(101, "accessible_names alt precedence failed");
+    }
+    let _c3: i32 = buf_clear(out);
+    let _r3: i32 = selector::append_accessible_name(&d, selector::first_match_str(&d, "#in1"), out);
+    if dom::buf_eq_str_exact(out, "Email") != 1 {
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(102, "accessible_names placeholder precedence failed");
+    }
+    let _c4: i32 = buf_clear(out);
+    let _r4: i32 = selector::append_accessible_name(&d, selector::first_match_str(&d, "#in2"), out);
+    if dom::buf_eq_str_exact(out, "Go") != 1 {
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(103, "accessible_names submit value precedence failed");
+    }
+    let _c5: i32 = buf_clear(out);
+    let _r5: i32 = selector::append_accessible_name(&d, selector::first_match_str(&d, "#a1"), out);
+    if dom::buf_eq_str_exact(out, "Hint") != 1 {
+        let _fo: i32 = buf_free(out);
+        let _f: i32 = dom::dom_free(&mut d);
+        return fail(104, "accessible_names title fallback failed");
+    }
+    let _fo: i32 = buf_free(out);
+    let _f: i32 = dom::dom_free(&mut d);
+    return pass_msg("accessible_names");
+}
+
+fn test_golden_snapshot_and_determinism() -> i32 {
+    let html: str = "<!DOCTYPE html><HTML><BODY><DIV id=\"app\"><H1>Hi &amp; Bye</H1><!-- note --><BR></DIV></BODY></HTML>";
+    let mut d1: dom::Dom = dom::dom_new();
+    let mut d2: dom::Dom = dom::dom_new();
+    let _r1: i32 = html_parse::parse_html_str(&mut d1, html);
+    let _r2: i32 = html_parse::parse_html_str(&mut d2, html);
+    let s1: Buf = buf_new(4096);
+    let s2: Buf = buf_new(4096);
+    let _q1: i32 = selector::serialize_snapshot(&d1, s1);
+    let _q2: i32 = selector::serialize_snapshot(&d2, s2);
+    let expected: str = "document\n  elem html\n    elem body\n      elem div id=\"app\"\n        elem h1\n          text \"Hi & Bye\"\n        comment \" note \"\n        elem br\n";
+    if dom::buf_eq_str_exact(s1, expected) != 1 {
+        let _e: i32 = eprint_str("got snapshot:\n");
+        let _w: i32 = dom::write_buf_stdout(s1);
+        let _f1: i32 = buf_free(s1);
+        let _f2: i32 = buf_free(s2);
+        let _fd1: i32 = dom::dom_free(&mut d1);
+        let _fd2: i32 = dom::dom_free(&mut d2);
+        return fail(110, "golden_snapshot mismatch");
+    }
+    let n1: i32 = buf_len(s1);
+    let n2: i32 = buf_len(s2);
+    let mut same: i32 = 1;
+    if n1 != n2 {
+        same = 0;
+    } else {
+        let mut i: i32 = 0;
+        while i < n1 {
+            if buf_get(s1, i) != buf_get(s2, i) {
+                same = 0;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    let _f1: i32 = buf_free(s1);
+    let _f2: i32 = buf_free(s2);
+    let _fd1: i32 = dom::dom_free(&mut d1);
+    let _fd2: i32 = dom::dom_free(&mut d2);
+    if same != 1 {
+        return fail(111, "golden_snapshot not deterministic");
+    }
+    return pass_msg("golden_snapshot_and_determinism");
+}
+
+fn test_no_buf_leaks() -> i32 {
+    let mut i: i32 = 0;
+    while i < 80 {
+        let mut d: dom::Dom = dom::dom_new_with_limits(64, 64, 16, 1024);
+        let prc: i32 = html_parse::parse_html_str(&mut d, "<div><a href=\"/x\" class=\"go\">Go</a></div>");
+        if prc != 0 {
+            let _fd: i32 = dom::dom_free(&mut d);
+            return fail(120, "no_buf_leaks parse failed (possible handle leak)");
+        }
+        if selector::count_matches_str(&d, "div a.go[href]") != 1 {
+            let _fd: i32 = dom::dom_free(&mut d);
+            return fail(121, "no_buf_leaks selector failed");
+        }
+        let out: Buf = buf_new(1024);
+        if selector::serialize_snapshot(&d, out) != 0 {
+            let _fo: i32 = buf_free(out);
+            let _fd: i32 = dom::dom_free(&mut d);
+            return fail(122, "no_buf_leaks snapshot failed");
+        }
+        let _fo: i32 = buf_free(out);
+        let _fd: i32 = dom::dom_free(&mut d);
+        i = i + 1;
+    }
+    return pass_msg("no_buf_leaks_80_cycles");
+}
+
+fn main() -> i32 {
+    let _h: i32 = println("=== Sting Browser Track B1 · Documents test suite ===");
+    let mut rc: i32 = 0;
+    rc = test_valid_html5(); if rc != 0 { return rc; }
+    rc = test_tables_and_lists(); if rc != 0 { return rc; }
+    rc = test_forms_and_attrs(); if rc != 0 { return rc; }
+    rc = test_links(); if rc != 0 { return rc; }
+    rc = test_entities(); if rc != 0 { return rc; }
+    rc = test_void_and_malformed_recovery(); if rc != 0 { return rc; }
+    rc = test_limits(); if rc != 0 { return rc; }
+    rc = test_script_and_style_isolation(); if rc != 0 { return rc; }
+    rc = test_selectors(); if rc != 0 { return rc; }
+    rc = test_accessible_names(); if rc != 0 { return rc; }
+    rc = test_golden_snapshot_and_determinism(); if rc != 0 { return rc; }
+    rc = test_no_buf_leaks(); if rc != 0 { return rc; }
+    let _ok: i32 = println("=== ALL 12 B1 DOCUMENT TESTS PASSED ===");
+    return 0;
+}

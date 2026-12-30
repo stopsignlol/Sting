@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "cranelift")]
 use sting::{compile_file, compile_file_with, Backend, CompileStatus};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -35,6 +36,7 @@ fn compile_backend(src: &Path, out: &Path, backend: &str) -> std::process::Outpu
         .expect("failed to run sting")
 }
 
+#[cfg(feature = "cranelift")]
 fn write_src(name: &str, src: &str) -> PathBuf {
     let p = tmp_name("src", name).with_extension("sting");
     std::fs::write(&p, src).unwrap();
@@ -45,6 +47,7 @@ fn run_exe(exe: &Path) -> i32 {
     Command::new(exe).status().unwrap().code().unwrap()
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_return_42_exits_42() {
     let src = repo_root().join("examples/return_42.sting");
@@ -60,6 +63,7 @@ fn cranelift_return_42_exits_42() {
     let _ = std::fs::remove_file(&out);
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_add_exits_14() {
     let src = repo_root().join("examples/add.sting");
@@ -74,6 +78,7 @@ fn cranelift_add_exits_14() {
     let _ = std::fs::remove_file(&out);
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_let_mul_exits_49() {
     let src = write_src(
@@ -92,6 +97,7 @@ fn cranelift_let_mul_exits_49() {
     let _ = std::fs::remove_file(&src);
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_rejects_traits_with_diagnostic_and_no_exe() {
     let src = repo_root().join("examples/trait_answer.sting");
@@ -128,6 +134,7 @@ fn default_compile_still_uses_c() {
     let _ = std::fs::remove_file(&out);
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_does_not_reuse_c_artifact() {
     let dir = tmp_name("inc", "backend");

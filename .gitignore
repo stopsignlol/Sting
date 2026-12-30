@@ -15,3 +15,19 @@ compiler/target/
 
 # Intermediate C emitted by sting (not the language)
 *.sting.c
+
+# Incremental compiler sidecars and logs
+*.sting-inc
+*.log
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local scratch files, backup archives, and private automation harness
+temp_*.rs
+*.tar.gz
+*.zip
+*.bak
+tools/autodev/
+

@@ -1,0 +1,7 @@
+# M4 proof fixture: additive identity over exact integers.
+# Expected outcome: proved
+proposition: x + 0 = x
+types: x: int
+certificate: e9ce07bb17dbbde9920dfd879f3b04b7f127343fbf3c8cad01c26e99391eb86e
+steps:
+  s1: x + 0 = x by normalize

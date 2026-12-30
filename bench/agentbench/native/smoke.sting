@@ -1,0 +1,15 @@
+fn main() -> i32 {
+    let b = buf_new(4);
+    let mut i = 0;
+    while i < 4 {
+        if buf_push(b, 0) < 0 { return 1; }
+        i += 1;
+    }
+    if buf_put_u16_le(b, 1, 513 as u32) != 0 { return 2; }
+    if buf_get(b, 1) != 1 || buf_get(b, 2) != 2 { return 3; }
+    if buf_u16_le(b, 1) != 513 { return 4; }
+    if buf_put_u32_le(b, 0, 65537 as u32) != 0 { return 5; }
+    if buf_put_u16_le(b, 3, 0 as u32) != -3 { return 6; }
+    if buf_u32_le(b, 0) != 65537 { return 7; }
+    return buf_free(b);
+}

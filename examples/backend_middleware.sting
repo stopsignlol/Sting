@@ -1,0 +1,1026 @@
+// examples/backend_middleware.sting
+// Purely offline production backend middleware pipeline (zero network sockets).
+// Exercises: unit enums, `copy struct`, structs with `String`/`Vec`/`Map` and
+// recursive auto-`Drop`, inherent `impl`, `Result<T, i32>` + `?`, exhaustive
+// `match`, checked `i64` latency accounting, RFC 8259 JSON log escaping,
+// strict request-ID propagation, exact-bucket latency histogram (p50/p95/p99),
+// circuit-breaker state machine (Closed/Open/HalfOpen), and a 100-iter auto-`Drop`
+// stress test. Pure M80/M81 baseline (no M83 builtins required).
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_INVALID_INPUT    (empty/NULL input, negative latency, invalid config)
+//   2 = ERR_CONTROL_CHAR     (CRLF/NUL/CTL injection, bad request-ID, '..' traversal)
+//   3 = ERR_NOT_FOUND        (no route path matched -> HTTP 404)
+//   4 = ERR_METHOD_MISMATCH  (path matched, HTTP method did not -> HTTP 405)
+//   5 = ERR_CIRCUIT_OPEN     (circuit Open or HalfOpen probe in flight -> HTTP 503)
+//   6 = ERR_LIMIT_EXCEEDED   (request-ID > 64 bytes or route limit exceeded)
+//   7 = ERR_EMPTY_HISTOGRAM  (quantile requested with 0 samples)
+//   8 = ERR_OVERFLOW         (checked i64 counter or sum overflow)
+
+enum HttpMethod { Get, Post, Put, Delete, Head }
+
+enum RouteHandler {
+    Health,
+    UsersList,
+    UsersCreate,
+    ItemGet,
+    ItemDelete,
+    OrdersSubmit,
+    FaultInject,
+}
+
+enum CbState { Closed, Open, HalfOpen }
+
+copy struct Request {
+    method: HttpMethod,
+    path: str,
+    request_id: str,
+    auth_token: str,
+    simulated_status: i32,
+    simulated_latency_us: i64,
+}
+
+copy struct Response {
+    status: i32,
+    err_code: i32,
+    req_id_generated: bool,
+    cb_state: CbState,
+    latency_us: i64,
+}
+
+fn method_id(m: HttpMethod) -> i32 {
+    match m {
+        HttpMethod::Get => 1,
+        HttpMethod::Post => 2,
+        HttpMethod::Put => 3,
+        HttpMethod::Delete => 4,
+        HttpMethod::Head => 5,
+    }
+}
+
+fn method_name(m: HttpMethod) -> str {
+    match m {
+        HttpMethod::Get => "GET",
+        HttpMethod::Post => "POST",
+        HttpMethod::Put => "PUT",
+        HttpMethod::Delete => "DELETE",
+        HttpMethod::Head => "HEAD",
+    }
+}
+
+fn cb_state_id(s: CbState) -> i32 {
+    match s {
+        CbState::Closed => 0,
+        CbState::Open => 1,
+        CbState::HalfOpen => 2,
+    }
+}
+
+fn cb_state_name(s: CbState) -> str {
+    match s {
+        CbState::Closed => "closed",
+        CbState::Open => "open",
+        CbState::HalfOpen => "half_open",
+    }
+}
+
+fn checked_add_i64(a: i64, b: i64) -> Result<i64, i32> {
+    let max_i64: i64 = 9223372036854775807;
+    let min_i64: i64 = -9223372036854775808;
+    let zero: i64 = 0;
+    if b > zero && a > max_i64 - b { return Err(8); }
+    if b < zero && a < min_i64 - b { return Err(8); }
+    Ok(a + b)
+}
+
+fn hex_lower_digit(v: i32) -> i32 {
+    if v < 10 { 48 + v } else { 97 + (v - 10) }
+}
+
+fn is_req_id_char(b: i32) -> i32 {
+    if b >= 65 && b <= 90 { return 1; }
+    if b >= 97 && b <= 122 { return 1; }
+    if b >= 48 && b <= 57 { return 1; }
+    if b == 45 || b == 46 || b == 95 { return 1; } // '-', '.', '_'
+    0
+}
+
+fn is_safe_path_byte(b: i32) -> i32 {
+    // Allow printable ASCII except SP, '\\', '"', '<', '>', '?', '#'.
+    if b <= 32 || b >= 127 { return 0; }
+    if b == 92 || b == 34 || b == 60 || b == 62 { return 0; }
+    if b == 63 || b == 35 { return 0; }
+    1
+}
+
+fn append_u64_dec(val0: i64, out: &mut String) {
+    let zero: i64 = 0;
+    let ten: i64 = 10;
+    if val0 == zero {
+        out.push_byte(48);
+        return;
+    }
+    let mut digits = Vec::new::<i32>();
+    let mut v = val0;
+    while v > zero {
+        digits.push((v % ten) as i32);
+        v = v / ten;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push_byte(48 + digits[i]);
+    }
+}
+
+fn append_i64_dec(val: i64, out: &mut String) {
+    let zero: i64 = 0;
+    let ten: i64 = 10;
+    if val >= zero {
+        append_u64_dec(val, out);
+        return;
+    }
+    out.push_byte(45); // '-'
+    // Extract digits via negative division so i64::MIN never overflows.
+    let mut digits = Vec::new::<i32>();
+    let mut v = val;
+    while v < zero {
+        let q = v / ten;
+        let rem = q * ten - v; // positive 0..=9
+        digits.push(rem as i32);
+        v = q;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push_byte(48 + digits[i]);
+    }
+}
+
+// Strict RFC 8259 JSON string content escaping (also escapes DEL 0x7F for log safety).
+fn json_escape_append(src: str, out: &mut String) {
+    let n = str_len(src);
+    if n <= 0 { return; }
+    for i in 0..n {
+        let b = str_byte(src, i);
+        if b == 34 { out.push_str("\\\""); }       // '"'
+        else if b == 92 { out.push_str("\\\\"); }  // '\'
+        else if b == 8 { out.push_str("\\b"); }    // BS
+        else if b == 12 { out.push_str("\\f"); }   // FF
+        else if b == 10 { out.push_str("\\n"); }   // LF
+        else if b == 13 { out.push_str("\\r"); }   // CR
+        else if b == 9 { out.push_str("\\t"); }    // TAB
+        else if (b >= 0 && b < 32) || b == 127 {
+            out.push_str("\\u00");
+            out.push_byte(hex_lower_digit((b >> 4) & 15));
+            out.push_byte(hex_lower_digit(b & 15));
+        } else {
+            out.push_byte(b);
+        }
+    }
+}
+
+// Validates incoming path: non-empty, starts with '/', safe bytes only, no '..' segments.
+fn validate_path(path: str) -> Result<(), i32> {
+    let n = str_len(path);
+    if n <= 0 { return Err(1); }
+    if str_byte(path, 0) != 47 { return Err(1); } // '/'
+    for i in 0..n {
+        let b = str_byte(path, i);
+        if is_safe_path_byte(b) == 0 { return Err(2); }
+    }
+    // Check dot-dot traversal segments ("/.." at end or "/../" inside).
+    let mut seg_start = 1;
+    let mut i = 1;
+    while i <= n {
+        let at_sep = if i == n { 1 } else if str_byte(path, i) == 47 { 1 } else { 0 };
+        if at_sep == 1 {
+            let seg_len = i - seg_start;
+            if seg_len == 2 && str_byte(path, seg_start) == 46 && str_byte(path, seg_start + 1) == 46 {
+                return Err(2);
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// Validates incoming X-Request-Id or generates deterministic offline "req-<seq>".
+// Returns Ok(0) when incoming ID was propagated, Ok(1) when generated.
+fn resolve_request_id(incoming: str, seq: i64, out: &mut String) -> Result<i32, i32> {
+    out.clear();
+    let n = str_len(incoming);
+    if n < 0 { return Err(1); }
+    if n == 0 {
+        out.push_str("req-");
+        append_u64_dec(seq, out);
+        return Ok(1);
+    }
+    if n > 64 { return Err(6); }
+    for i in 0..n {
+        if is_req_id_char(str_byte(incoming, i)) == 0 {
+            return Err(2);
+        }
+    }
+    out.push_str(incoming);
+    Ok(0)
+}
+
+// Constant-time-style equality over two ASCII strings (no early exit on mismatch).
+fn ct_str_eq(a: str, b: str) -> bool {
+    let na = str_len(a);
+    let nb = str_len(b);
+    if na < 0 || nb < 0 { return false; }
+    let mut diff = na ^ nb;
+    let lim = if na > nb { na } else { nb };
+    for i in 0..lim {
+        let ba = if i < na { str_byte(a, i) } else { 0 };
+        let bb = if i < nb { str_byte(b, i) } else { 0 };
+        diff = diff | (ba ^ bb);
+    }
+    if diff == 0 { true } else { false }
+}
+
+// Structured JSON log builder (single line terminated by '\n').
+fn format_json_log(
+    ts_ms: i64,
+    req_id: str,
+    method: HttpMethod,
+    path: str,
+    status: i32,
+    latency_us: i64,
+    cb: CbState,
+    msg: str,
+    out: &mut String,
+) {
+    out.clear();
+    out.push_str("{\"ts_ms\":");
+    append_i64_dec(ts_ms, out);
+    out.push_str(",\"req_id\":\"");
+    json_escape_append(req_id, out);
+    out.push_str("\",\"method\":\"");
+    out.push_str(method_name(method));
+    out.push_str("\",\"path\":\"");
+    json_escape_append(path, out);
+    out.push_str("\",\"status\":");
+    append_i64_dec(status as i64, out);
+    out.push_str(",\"latency_us\":");
+    append_i64_dec(latency_us, out);
+    out.push_str(",\"cb\":\"");
+    out.push_str(cb_state_name(cb));
+    out.push_str("\",\"msg\":\"");
+    json_escape_append(msg, out);
+    out.push_str("\"}\n");
+}
+
+// Composable route table backed by parallel Vecs + String pattern arena.
+struct Router {
+    methods: Vec<HttpMethod>,
+    handlers: Vec<RouteHandler>,
+    exact_flags: Vec<i32>,   // 1 = exact match, 0 = prefix match
+    auth_flags: Vec<i32>,    // 1 = Bearer token required
+    pat_off: Vec<i32>,
+    pat_len: Vec<i32>,
+    arena: String,
+}
+
+impl Router {
+    fn new() -> Self {
+        Self {
+            methods: Vec::new::<HttpMethod>(),
+            handlers: Vec::new::<RouteHandler>(),
+            exact_flags: Vec::new::<i32>(),
+            auth_flags: Vec::new::<i32>(),
+            pat_off: Vec::new::<i32>(),
+            pat_len: Vec::new::<i32>(),
+            arena: String::new(),
+        }
+    }
+
+    fn add_route(
+        &mut self,
+        method: HttpMethod,
+        pattern: str,
+        exact: bool,
+        auth_required: bool,
+        handler: RouteHandler,
+    ) -> Result<(), i32> {
+        validate_path(pattern)?;
+        if self.methods.len() >= 128 { return Err(6); }
+        let off = self.arena.len();
+        let plen = str_len(pattern);
+        self.arena.push_str(pattern);
+        self.methods.push(method);
+        self.handlers.push(handler);
+        self.exact_flags.push(if exact { 1 } else { 0 });
+        self.auth_flags.push(if auth_required { 1 } else { 0 });
+        self.pat_off.push(off);
+        self.pat_len.push(plen);
+        Ok(())
+    }
+
+    fn path_matches(&self, idx: i32, path: str) -> i32 {
+        let off = self.pat_off[idx];
+        let plen = self.pat_len[idx];
+        let n = str_len(path);
+        let pat_s = self.arena.as_str();
+        if self.exact_flags[idx] == 1 {
+            if n != plen { return 0; }
+            for i in 0..plen {
+                if str_byte(path, i) != str_byte(pat_s, off + i) { return 0; }
+            }
+            return 1;
+        }
+        // Prefix match: path must start with pattern (and be strictly longer for "/prefix/").
+        if n <= plen { return 0; }
+        for i in 0..plen {
+            if str_byte(path, i) != str_byte(pat_s, off + i) { return 0; }
+        }
+        1
+    }
+
+    // Returns Ok(route_index), Err(3) for 404, or Err(4) for 405.
+    fn match_route(&self, method: HttpMethod, path: str) -> Result<i32, i32> {
+        let mut path_hit = 0;
+        let want_m = method_id(method);
+        let count = self.methods.len();
+        for i in 0..count {
+            if self.path_matches(i, path) == 1 {
+                path_hit = 1;
+                if method_id(self.methods[i]) == want_m {
+                    return Ok(i);
+                }
+            }
+        }
+        if path_hit == 1 { Err(4) } else { Err(3) }
+    }
+}
+
+// Bucketed latency histogram (microseconds) with exact rank-based quantiles.
+// Upper bounds (15 finite buckets + 1 overflow bucket):
+//   0: 100, 1: 250, 2: 500, 3: 1000, 4: 2500, 5: 5000, 6: 10000,
+//   7: 25000, 8: 50000, 9: 100000, 10: 250000, 11: 500000,
+//   12: 1000000, 13: 5000000, 14: 10000000, 15: overflow (> 10s).
+struct LatencyHistogram {
+    bounds: Vec<i64>,
+    buckets: Vec<i64>,
+    count: i64,
+    sum_us: i64,
+    min_us: i64,
+    max_us: i64,
+}
+
+impl LatencyHistogram {
+    fn new() -> Self {
+        let mut bounds = Vec::new::<i64>();
+        bounds.push(100 as i64);
+        bounds.push(250 as i64);
+        bounds.push(500 as i64);
+        bounds.push(1000 as i64);
+        bounds.push(2500 as i64);
+        bounds.push(5000 as i64);
+        bounds.push(10000 as i64);
+        bounds.push(25000 as i64);
+        bounds.push(50000 as i64);
+        bounds.push(100000 as i64);
+        bounds.push(250000 as i64);
+        bounds.push(500000 as i64);
+        bounds.push(1000000 as i64);
+        bounds.push(5000000 as i64);
+        bounds.push(10000000 as i64);
+
+        let mut buckets = Vec::new::<i64>();
+        for _ in 0..16 {
+            buckets.push(0 as i64);
+        }
+        Self {
+            bounds: bounds,
+            buckets: buckets,
+            count: 0 as i64,
+            sum_us: 0 as i64,
+            min_us: 0 as i64,
+            max_us: 0 as i64,
+        }
+    }
+
+    fn record(&mut self, latency_us: i64) -> Result<(), i32> {
+        let zero: i64 = 0;
+        if latency_us < zero { return Err(1); }
+        let new_count = checked_add_i64(self.count, 1 as i64)?;
+        let new_sum = checked_add_i64(self.sum_us, latency_us)?;
+        let mut idx = 15;
+        let nb = self.bounds.len();
+        for i in 0..nb {
+            if latency_us <= self.bounds[i] {
+                idx = i;
+                break;
+            }
+        }
+        self.buckets[idx] = self.buckets[idx] + (1 as i64);
+        if self.count == zero {
+            self.min_us = latency_us;
+            self.max_us = latency_us;
+        } else {
+            if latency_us < self.min_us { self.min_us = latency_us; }
+            if latency_us > self.max_us { self.max_us = latency_us; }
+        }
+        self.count = new_count;
+        self.sum_us = new_sum;
+        Ok(())
+    }
+
+    // Nearest-rank percentile upper bound (`pct` in 1..=100). Overflow samples cap at max_us.
+    fn percentile(&self, pct: i32) -> Result<i64, i32> {
+        let zero: i64 = 0;
+        if pct < 1 || pct > 100 { return Err(1); }
+        if self.count == zero { return Err(7); }
+        // rank = ceil(count * pct / 100) computed without overflow.
+        let p64 = pct as i64;
+        let q = self.count / (100 as i64);
+        let r = self.count % (100 as i64);
+        let mut rank = q * p64 + (r * p64 + (99 as i64)) / (100 as i64);
+        if rank < (1 as i64) { rank = 1 as i64; }
+        if rank > self.count { rank = self.count; }
+
+        let mut cum: i64 = 0;
+        let nb = self.bounds.len();
+        for i in 0..nb {
+            cum = cum + self.buckets[i];
+            if cum >= rank {
+                let bound = self.bounds[i];
+                return Ok(if bound > self.max_us { self.max_us } else { bound });
+            }
+        }
+        Ok(self.max_us)
+    }
+
+    fn p50(&self) -> Result<i64, i32> { self.percentile(50) }
+    fn p95(&self) -> Result<i64, i32> { self.percentile(95) }
+    fn p99(&self) -> Result<i64, i32> { self.percentile(99) }
+}
+
+// Circuit-breaker state machine: Closed -> Open -> HalfOpen -> Closed/Open.
+copy struct CircuitBreaker {
+    state: CbState,
+    failure_threshold: i32,
+    success_threshold: i32,
+    cooldown_ms: i64,
+    consecutive_failures: i32,
+    half_open_successes: i32,
+    probe_in_flight: bool,
+    opened_at_ms: i64,
+    transitions: i64,
+}
+
+impl CircuitBreaker {
+    fn new(failure_threshold: i32, success_threshold: i32, cooldown_ms: i64) -> Result<Self, i32> {
+        if failure_threshold < 1 || success_threshold < 1 || cooldown_ms < (0 as i64) {
+            return Err(1);
+        }
+        Ok(Self {
+            state: CbState::Closed,
+            failure_threshold: failure_threshold,
+            success_threshold: success_threshold,
+            cooldown_ms: cooldown_ms,
+            consecutive_failures: 0,
+            half_open_successes: 0,
+            probe_in_flight: false,
+            opened_at_ms: 0 as i64,
+            transitions: 0 as i64,
+        })
+    }
+
+    fn allow(&mut self, now_ms: i64) -> Result<(), i32> {
+        match self.state {
+            CbState::Closed => Ok(()),
+            CbState::Open => {
+                // Guard against clock rollback so subtraction never underflows/bypasses cooldown.
+                if now_ms < self.opened_at_ms { return Err(5); }
+                if (now_ms - self.opened_at_ms) >= self.cooldown_ms {
+                    self.state = CbState::HalfOpen;
+                    self.probe_in_flight = true;
+                    self.half_open_successes = 0;
+                    self.transitions = self.transitions + (1 as i64);
+                    return Ok(());
+                }
+                Err(5)
+            }
+            CbState::HalfOpen => {
+                if self.probe_in_flight { return Err(5); }
+                self.probe_in_flight = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn record_success(&mut self) {
+        match self.state {
+            CbState::Closed => {
+                self.consecutive_failures = 0;
+            }
+            CbState::HalfOpen => {
+                self.probe_in_flight = false;
+                self.half_open_successes += 1;
+                if self.half_open_successes >= self.success_threshold {
+                    self.state = CbState::Closed;
+                    self.consecutive_failures = 0;
+                    self.half_open_successes = 0;
+                    self.transitions = self.transitions + (1 as i64);
+                }
+            }
+            CbState::Open => {}
+        }
+    }
+
+    fn record_failure(&mut self, now_ms: i64) {
+        match self.state {
+            CbState::Closed => {
+                self.consecutive_failures += 1;
+                if self.consecutive_failures >= self.failure_threshold {
+                    self.state = CbState::Open;
+                    self.opened_at_ms = now_ms;
+                    self.probe_in_flight = false;
+                    self.half_open_successes = 0;
+                    self.transitions = self.transitions + (1 as i64);
+                }
+            }
+            CbState::HalfOpen => {
+                self.state = CbState::Open;
+                self.opened_at_ms = now_ms;
+                self.probe_in_flight = false;
+                self.half_open_successes = 0;
+                self.transitions = self.transitions + (1 as i64);
+            }
+            CbState::Open => {}
+        }
+    }
+}
+
+struct Pipeline {
+    router: Router,
+    cb: CircuitBreaker,
+    hist: LatencyHistogram,
+    expected_token: str,
+    next_req_seq: i64,
+    total_requests: i64,
+    status_2xx: i64,
+    status_4xx: i64,
+    status_5xx: i64,
+    circuit_rejects: i64,
+}
+
+impl Pipeline {
+    fn new(cb: CircuitBreaker, expected_token: str) -> Self {
+        Self {
+            router: Router::new(),
+            cb: cb,
+            hist: LatencyHistogram::new(),
+            expected_token: expected_token,
+            next_req_seq: 1 as i64,
+            total_requests: 0 as i64,
+            status_2xx: 0 as i64,
+            status_4xx: 0 as i64,
+            status_5xx: 0 as i64,
+            circuit_rejects: 0 as i64,
+        }
+    }
+
+    fn handle(&mut self, req: Request, now_ms: i64, log_out: &mut String) -> Response {
+        self.total_requests = self.total_requests + (1 as i64);
+        let mut req_id = String::new();
+        let mut generated = false;
+
+        // 1. Request-ID middleware (never echoes untrusted CRLF/control bytes into req_id).
+        match resolve_request_id(req.request_id, self.next_req_seq, &mut req_id) {
+            Ok(flag) => {
+                if flag == 1 {
+                    generated = true;
+                    self.next_req_seq = self.next_req_seq + (1 as i64);
+                }
+            }
+            Err(ec) => {
+                self.status_4xx = self.status_4xx + (1 as i64);
+                format_json_log(
+                    now_ms, "invalid", req.method, "<redacted>",
+                    400, 0 as i64, self.cb.state, "invalid request-id", log_out,
+                );
+                return Response {
+                    status: 400, err_code: ec, req_id_generated: false,
+                    cb_state: self.cb.state, latency_us: 0 as i64,
+                };
+            }
+        };
+
+        // 2. Path safety middleware.
+        match validate_path(req.path) {
+            Ok(_) => {}
+            Err(ec) => {
+                self.status_4xx = self.status_4xx + (1 as i64);
+                format_json_log(
+                    now_ms, req_id.as_str(), req.method, req.path,
+                    400, 0 as i64, self.cb.state, "invalid path", log_out,
+                );
+                return Response {
+                    status: 400, err_code: ec, req_id_generated: generated,
+                    cb_state: self.cb.state, latency_us: 0 as i64,
+                };
+            }
+        };
+
+        // 3. Route dispatch middleware (404/405 do NOT trip circuit breaker).
+        let route_idx = match self.router.match_route(req.method, req.path) {
+            Ok(idx) => idx,
+            Err(ec) => {
+                let st = if ec == 4 { 405 } else { 404 };
+                let msg = if ec == 4 { "method not allowed" } else { "route not found" };
+                self.status_4xx = self.status_4xx + (1 as i64);
+                format_json_log(
+                    now_ms, req_id.as_str(), req.method, req.path,
+                    st, 0 as i64, self.cb.state, msg, log_out,
+                );
+                return Response {
+                    status: st, err_code: ec, req_id_generated: generated,
+                    cb_state: self.cb.state, latency_us: 0 as i64,
+                };
+            }
+        };
+
+        // 4. Auth middleware (never logs raw auth_token).
+        if self.router.auth_flags[route_idx] == 1 {
+            if !ct_str_eq(req.auth_token, self.expected_token) {
+                self.status_4xx = self.status_4xx + (1 as i64);
+                format_json_log(
+                    now_ms, req_id.as_str(), req.method, req.path,
+                    401, 0 as i64, self.cb.state, "unauthorized", log_out,
+                );
+                return Response {
+                    status: 401, err_code: 1, req_id_generated: generated,
+                    cb_state: self.cb.state, latency_us: 0 as i64,
+                };
+            }
+        }
+
+        // 5. Circuit breaker gate.
+        match self.cb.allow(now_ms) {
+            Ok(_) => {}
+            Err(ec) => {
+                self.circuit_rejects = self.circuit_rejects + (1 as i64);
+                self.status_5xx = self.status_5xx + (1 as i64);
+                format_json_log(
+                    now_ms, req_id.as_str(), req.method, req.path,
+                    503, 0 as i64, self.cb.state, "circuit open", log_out,
+                );
+                return Response {
+                    status: 503, err_code: ec, req_id_generated: generated,
+                    cb_state: self.cb.state, latency_us: 0 as i64,
+                };
+            }
+        };
+
+        // 6. Execute offline mock handler & record latency + CB outcome.
+        let status = if req.simulated_status >= 100 && req.simulated_status <= 599 {
+            req.simulated_status
+        } else {
+            match self.router.handlers[route_idx] {
+                RouteHandler::FaultInject => 500,
+                RouteHandler::UsersCreate => 201,
+                RouteHandler::ItemDelete => 204,
+                _ => 200,
+            }
+        };
+        let lat = req.simulated_latency_us;
+        if lat < (0 as i64) {
+            self.status_5xx = self.status_5xx + (1 as i64);
+            self.cb.record_failure(now_ms);
+            format_json_log(
+                now_ms, req_id.as_str(), req.method, req.path,
+                500, 0 as i64, self.cb.state, "negative latency rejected", log_out,
+            );
+            return Response {
+                status: 500, err_code: 1, req_id_generated: generated,
+                cb_state: self.cb.state, latency_us: 0 as i64,
+            };
+        }
+
+        assert(self.hist.record(lat).is_ok());
+        if status >= 500 {
+            self.status_5xx = self.status_5xx + (1 as i64);
+            self.cb.record_failure(now_ms);
+        } else {
+            self.cb.record_success();
+            if status >= 400 {
+                self.status_4xx = self.status_4xx + (1 as i64);
+            } else {
+                self.status_2xx = self.status_2xx + (1 as i64);
+            }
+        }
+        let msg = if status >= 500 { "upstream error" } else { "ok" };
+        format_json_log(
+            now_ms, req_id.as_str(), req.method, req.path,
+            status, lat, self.cb.state, msg, log_out,
+        );
+        Response {
+            status: status, err_code: 0, req_id_generated: generated,
+            cb_state: self.cb.state, latency_us: lat,
+        }
+    }
+}
+
+// Verifies a single structured JSON log line contains zero unescaped CTL bytes
+// and balanced object braces/quotes/valid escape sequences.
+fn verify_json_log_line(line: str) -> bool {
+    let n = str_len(line);
+    if n < 4 { return false; }
+    if str_byte(line, 0) != 123 { return false; } // '{'
+    if str_byte(line, n - 2) != 125 || str_byte(line, n - 1) != 10 { return false; } // "}\n"
+    let mut in_str = 0;
+    let mut i = 0;
+    while i < n - 1 {
+        let b = str_byte(line, i);
+        if b < 32 || b == 127 { return false; }
+        if in_str == 1 {
+            if b == 92 { // '\'
+                i += 1;
+                if i >= n - 1 { return false; }
+                let e = str_byte(line, i);
+                if e == 34 || e == 92 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                    // valid single-char escape
+                } else if e == 117 { // \uXXXX
+                    if i + 4 >= n - 1 { return false; }
+                    for k in 1..=4 {
+                        let hx = str_byte(line, i + k);
+                        let ok_h = if (hx >= 48 && hx <= 57) || (hx >= 97 && hx <= 102) { 1 } else { 0 };
+                        if ok_h == 0 { return false; }
+                    }
+                    i += 4;
+                } else {
+                    return false;
+                }
+            } else if b == 34 {
+                in_str = 0;
+            }
+        } else if b == 34 {
+            in_str = 1;
+        }
+        i += 1;
+    }
+    if in_str == 0 { true } else { false }
+}
+
+fn str_contains(haystack: str, needle: str) -> bool {
+    let hn = str_len(haystack);
+    let nn = str_len(needle);
+    if nn <= 0 { return true; }
+    if nn > hn { return false; }
+    let lim = hn - nn;
+    for i in 0..=lim {
+        let mut ok = 1;
+        for j in 0..nn {
+            if str_byte(haystack, i + j) != str_byte(needle, j) {
+                ok = 0;
+                break;
+            }
+        }
+        if ok == 1 { return true; }
+    }
+    false
+}
+
+fn setup_pipeline() -> Pipeline {
+    let cb = CircuitBreaker::new(3, 2, 1000 as i64).unwrap_or(CircuitBreaker {
+        state: CbState::Closed, failure_threshold: 3, success_threshold: 2,
+        cooldown_ms: 1000 as i64, consecutive_failures: 0, half_open_successes: 0,
+        probe_in_flight: false, opened_at_ms: 0 as i64, transitions: 0 as i64,
+    });
+    let mut p = Pipeline::new(cb, "Bearer tok-offline-77");
+    assert(p.router.add_route(HttpMethod::Get, "/health", true, false, RouteHandler::Health).is_ok());
+    assert(p.router.add_route(HttpMethod::Get, "/api/users", true, true, RouteHandler::UsersList).is_ok());
+    assert(p.router.add_route(HttpMethod::Post, "/api/users", true, true, RouteHandler::UsersCreate).is_ok());
+    assert(p.router.add_route(HttpMethod::Get, "/api/items/", false, false, RouteHandler::ItemGet).is_ok());
+    assert(p.router.add_route(HttpMethod::Delete, "/api/items/", false, true, RouteHandler::ItemDelete).is_ok());
+    assert(p.router.add_route(HttpMethod::Post, "/api/orders", true, true, RouteHandler::OrdersSubmit).is_ok());
+    assert(p.router.add_route(HttpMethod::Get, "/api/fault", true, false, RouteHandler::FaultInject).is_ok());
+    p
+}
+
+fn test_json_escaping() {
+    let mut esc = String::new();
+    let mut raw = String::new();
+    raw.push_str("a\"b\\c\nd\re\tf");
+    raw.push_byte(8);  // BS
+    raw.push_byte(103); // 'g'
+    raw.push_byte(12); // FF
+    raw.push_byte(104); // 'h'
+    raw.push_byte(27); // ESC (0x1B)
+    raw.push_byte(105); // 'i'
+    raw.push_byte(127); // DEL (0x7F)
+    json_escape_append(raw.as_str(), &mut esc);
+    assert(str_eq(esc.as_str(), "a\\\"b\\\\c\\nd\\re\\tf\\bg\\fh\\u001bi\\u007f") == 1);
+
+    let mut line = String::new();
+    format_json_log(
+        42 as i64, "req-99", HttpMethod::Post, "/api/items/a\"b",
+        200, 1250 as i64, CbState::Closed, "line1\r\n\"quoted\"\t\\end", &mut line,
+    );
+    assert(verify_json_log_line(line.as_str()));
+    assert(str_contains(line.as_str(), "\"req_id\":\"req-99\""));
+    assert(str_contains(line.as_str(), "\"path\":\"/api/items/a\\\"b\""));
+    assert(str_contains(line.as_str(), "\"msg\":\"line1\\r\\n\\\"quoted\\\"\\t\\\\end\""));
+
+    // i64::MIN formatting check.
+    let mut min_s = String::new();
+    let min_v: i64 = -9223372036854775808;
+    append_i64_dec(min_v, &mut min_s);
+    assert(str_eq(min_s.as_str(), "-9223372036854775808") == 1);
+}
+
+fn test_histogram_quantiles() {
+    let mut h = LatencyHistogram::new();
+    assert(h.p50().is_err());
+    assert(h.percentile(0).is_err());
+    assert(h.percentile(101).is_err());
+    assert(h.record(-1 as i64).is_err());
+
+    // 100 exact samples on known bucket boundaries:
+    //   50 samples at 100us, 40 at 1000us, 5 at 5000us, 4 at 10000us, 1 at 50000us.
+    for _ in 0..50 { assert(h.record(100 as i64).is_ok()); }
+    for _ in 0..40 { assert(h.record(1000 as i64).is_ok()); }
+    for _ in 0..5 { assert(h.record(5000 as i64).is_ok()); }
+    for _ in 0..4 { assert(h.record(10000 as i64).is_ok()); }
+    assert(h.record(50000 as i64).is_ok());
+
+    assert(h.count == (100 as i64));
+    assert(h.min_us == (100 as i64));
+    assert(h.max_us == (50000 as i64));
+    assert(h.p50().unwrap_or(-1 as i64) == (100 as i64));
+    assert(h.p95().unwrap_or(-1 as i64) == (5000 as i64));
+    assert(h.p99().unwrap_or(-1 as i64) == (10000 as i64));
+    assert(h.percentile(100).unwrap_or(-1 as i64) == (50000 as i64));
+
+    // Overflow bucket (> 10s) caps at max_us.
+    let mut ho = LatencyHistogram::new();
+    assert(ho.record(20000000 as i64).is_ok());
+    assert(ho.p50().unwrap_or(-1 as i64) == (20000000 as i64));
+    assert(ho.p99().unwrap_or(-1 as i64) == (20000000 as i64));
+}
+
+fn test_circuit_breaker() {
+    assert(CircuitBreaker::new(0, 1, 100 as i64).is_err());
+    assert(CircuitBreaker::new(1, 0, 100 as i64).is_err());
+    assert(CircuitBreaker::new(1, 1, -1 as i64).is_err());
+
+    let mut cb = CircuitBreaker::new(2, 2, 500 as i64).unwrap_or(CircuitBreaker {
+        state: CbState::Closed, failure_threshold: 2, success_threshold: 2,
+        cooldown_ms: 500 as i64, consecutive_failures: 0, half_open_successes: 0,
+        probe_in_flight: false, opened_at_ms: 0 as i64, transitions: 0 as i64,
+    });
+    assert(cb.allow(100 as i64).is_ok());
+    cb.record_failure(100 as i64);
+    assert(cb_state_id(cb.state) == 0);
+    // Success resets consecutive failures.
+    cb.record_success();
+    cb.record_failure(200 as i64);
+    assert(cb_state_id(cb.state) == 0);
+    cb.record_failure(300 as i64);
+    assert(cb_state_id(cb.state) == 1); // Open
+    // Clock rollback must NOT bypass cooldown.
+    assert(cb.allow(50 as i64).is_err());
+    assert(cb.allow(799 as i64).is_err());
+    // At cooldown boundary (300 + 500 = 800), transition to HalfOpen & allow single probe.
+    assert(cb.allow(800 as i64).is_ok());
+    assert(cb_state_id(cb.state) == 2);
+    // Second concurrent probe is rejected while first probe is in flight.
+    assert(cb.allow(801 as i64).is_err());
+    // Probe failure immediately re-opens breaker.
+    cb.record_failure(810 as i64);
+    assert(cb_state_id(cb.state) == 1);
+    assert(cb.allow(1309 as i64).is_err());
+    // Re-enter HalfOpen, succeed twice to close.
+    assert(cb.allow(1310 as i64).is_ok());
+    cb.record_success();
+    assert(cb_state_id(cb.state) == 2);
+    assert(cb.allow(1320 as i64).is_ok());
+    cb.record_success();
+    assert(cb_state_id(cb.state) == 0);
+    assert(cb.transitions == (5 as i64));
+}
+
+fn run_pipeline_once() {
+    let mut p = setup_pipeline();
+    let mut log = String::new();
+
+    // Generated request-ID on /health.
+    let r1 = p.handle(Request {
+        method: HttpMethod::Get, path: "/health", request_id: "",
+        auth_token: "", simulated_status: 200, simulated_latency_us: 100 as i64,
+    }, 1000 as i64, &mut log);
+    assert(r1.status == 200);
+    assert(r1.req_id_generated);
+    assert(verify_json_log_line(log.as_str()));
+    assert(str_contains(log.as_str(), "\"req_id\":\"req-1\""));
+
+    // Propagated request-ID + prefix match + auth pass.
+    let r2 = p.handle(Request {
+        method: HttpMethod::Get, path: "/api/items/42", request_id: "trace-abc_1.2",
+        auth_token: "", simulated_status: 200, simulated_latency_us: 500 as i64,
+    }, 1010 as i64, &mut log);
+    assert(r2.status == 200);
+    assert(!r2.req_id_generated);
+    assert(verify_json_log_line(log.as_str()));
+    assert(str_contains(log.as_str(), "\"req_id\":\"trace-abc_1.2\""));
+
+    // Auth failure MUST NOT log secret token.
+    let r3 = p.handle(Request {
+        method: HttpMethod::Get, path: "/api/users", request_id: "auth-bad",
+        auth_token: "Bearer LEAK_ME_NOT_999", simulated_status: 200, simulated_latency_us: 100 as i64,
+    }, 1020 as i64, &mut log);
+    assert(r3.status == 401);
+    assert(verify_json_log_line(log.as_str()));
+    assert(!str_contains(log.as_str(), "LEAK_ME_NOT_999"));
+
+    // Authorized POST /api/users.
+    let r4 = p.handle(Request {
+        method: HttpMethod::Post, path: "/api/users", request_id: "auth-ok",
+        auth_token: "Bearer tok-offline-77", simulated_status: 201, simulated_latency_us: 2500 as i64,
+    }, 1030 as i64, &mut log);
+    assert(r4.status == 201);
+    assert(!str_contains(log.as_str(), "tok-offline-77"));
+
+    // CRLF injection in request-ID blocked and never echoed.
+    let r5 = p.handle(Request {
+        method: HttpMethod::Get, path: "/health", request_id: "ok\r\nforged:1",
+        auth_token: "", simulated_status: 200, simulated_latency_us: 50 as i64,
+    }, 1040 as i64, &mut log);
+    assert(r5.status == 400 && r5.err_code == 2);
+    assert(verify_json_log_line(log.as_str()));
+    assert(!str_contains(log.as_str(), "forged:1"));
+
+    // Path traversal blocked.
+    let r6 = p.handle(Request {
+        method: HttpMethod::Get, path: "/api/items/../secret", request_id: "trav-1",
+        auth_token: "", simulated_status: 200, simulated_latency_us: 50 as i64,
+    }, 1050 as i64, &mut log);
+    assert(r6.status == 400 && r6.err_code == 2);
+
+    // 404 and 405 must NOT open circuit breaker.
+    let r7 = p.handle(Request {
+        method: HttpMethod::Get, path: "/api/missing", request_id: "nf-1",
+        auth_token: "", simulated_status: 200, simulated_latency_us: 50 as i64,
+    }, 1060 as i64, &mut log);
+    assert(r7.status == 404 && r7.err_code == 3);
+    let r8 = p.handle(Request {
+        method: HttpMethod::Delete, path: "/health", request_id: "mna-1",
+        auth_token: "", simulated_status: 200, simulated_latency_us: 50 as i64,
+    }, 1070 as i64, &mut log);
+    assert(r8.status == 405 && r8.err_code == 4);
+    assert(cb_state_id(p.cb.state) == 0);
+
+    // Three 5xx faults trip circuit breaker to Open; next request fast-fails with 503.
+    for k in 0..3 {
+        let rf = p.handle(Request {
+            method: HttpMethod::Get, path: "/api/fault", request_id: "f-err",
+            auth_token: "", simulated_status: 500, simulated_latency_us: (10000 + k * 100) as i64,
+        }, (1100 + k) as i64, &mut log);
+        assert(rf.status == 500);
+    }
+    assert(cb_state_id(p.cb.state) == 1);
+    let ropen = p.handle(Request {
+        method: HttpMethod::Get, path: "/health", request_id: "fast-fail",
+        auth_token: "", simulated_status: 200, simulated_latency_us: 50 as i64,
+    }, 1500 as i64, &mut log);
+    assert(ropen.status == 503 && ropen.err_code == 5);
+    assert(p.circuit_rejects == (1 as i64));
+
+    // After 1000ms cooldown, two healthy probes close the breaker.
+    let hp1 = p.handle(Request {
+        method: HttpMethod::Get, path: "/health", request_id: "probe-1",
+        auth_token: "", simulated_status: 200, simulated_latency_us: 250 as i64,
+    }, 2200 as i64, &mut log);
+    assert(hp1.status == 200 && cb_state_id(hp1.cb_state) == 2);
+    let hp2 = p.handle(Request {
+        method: HttpMethod::Get, path: "/health", request_id: "probe-2",
+        auth_token: "", simulated_status: 200, simulated_latency_us: 250 as i64,
+    }, 2210 as i64, &mut log);
+    assert(hp2.status == 200 && cb_state_id(hp2.cb_state) == 0);
+
+    // Check aggregate counters & histogram bounds.
+    assert(p.status_2xx == (5 as i64));
+    assert(p.status_4xx == (5 as i64));
+    assert(p.status_5xx == (4 as i64));
+    assert(p.total_requests == (14 as i64));
+    assert(p.hist.count == (8 as i64));
+    assert(p.hist.p50().unwrap_or(-1 as i64) >= (500 as i64));
+    assert(p.hist.p99().unwrap_or(-1 as i64) >= p.hist.p50().unwrap_or(0 as i64));
+}
+
+fn main() -> i32 {
+    test_json_escaping();
+    test_histogram_quantiles();
+    test_circuit_breaker();
+    for _ in 0..100 {
+        run_pipeline_once();
+    }
+    print_str("BACKEND_MIDDLEWARE PASS\n");
+    0
+}

@@ -1,0 +1,115 @@
+// Bounded 8-slot multi-tenant key-value store in modern Sting (M66).
+// Strict 1:1 behavioral and test-assertion match to `bench/suite/workloads/incremental_edit/kv_store_rs/src/main.rs`.
+
+struct Entry { owner: i32, key: i32, value: i32, meta: i32, version: i32 }
+struct KvResult { status: i32, value: i32, meta: i32, version: i32 }
+struct KvStore { slots: [Entry; 8], count: i32 }
+
+fn empty_entry() -> Entry { Entry { owner: 0, key: 0, value: 0, meta: 0, version: 0 } }
+fn kv_err(status: i32) -> KvResult { KvResult { status, value: 0, meta: 0, version: 0 } }
+
+fn kv_new() -> KvStore {
+    KvStore { slots: [empty_entry(); 8], count: 0 }
+}
+
+fn kv_owner_count(st: &KvStore, owner: i32) -> i32 {
+    if owner <= 0 { return -1; }
+    let mut n = 0;
+    for i in 0..8 {
+        if st.slots[i].owner == owner { n += 1; }
+    }
+    n
+}
+
+fn kv_put(st: &mut KvStore, owner: i32, key: i32, value: i32, meta: i32) -> i32 {
+    if owner <= 0 { return -1; }
+    for i in 0..8 {
+        if st.slots[i].owner != 0 && st.slots[i].key == key {
+            if st.slots[i].owner != owner { return -4; }
+            if st.slots[i].version == 0x7FFF_FFFF { return -5; }
+            st.slots[i].value = value;
+            st.slots[i].meta = meta;
+            st.slots[i].version += 1;
+            return 0;
+        }
+    }
+    for i in 0..8 {
+        if st.slots[i].owner == 0 {
+            st.slots[i] = Entry { owner, key, value, meta, version: 1 };
+            st.count += 1;
+            return 0;
+        }
+    }
+    -2
+}
+
+fn kv_get(st: &KvStore, owner: i32, key: i32) -> KvResult {
+    if owner <= 0 { return kv_err(-1); }
+    for i in 0..8 {
+        if st.slots[i].owner == owner && st.slots[i].key == key {
+            return KvResult { status: 0, value: st.slots[i].value, meta: st.slots[i].meta, version: st.slots[i].version };
+        }
+    }
+    kv_err(-3)
+}
+
+fn kv_delete(st: &mut KvStore, owner: i32, key: i32) -> i32 {
+    if owner <= 0 { return -1; }
+    for i in 0..8 {
+        if st.slots[i].owner != 0 && st.slots[i].key == key {
+            if st.slots[i].owner != owner { return -3; }
+            st.slots[i] = empty_entry();
+            st.count -= 1;
+            return 0;
+        }
+    }
+    -3
+}
+
+fn kv_eq(a: KvResult, b: KvResult) -> i32 {
+    (a.status == b.status && a.value == b.value && a.meta == b.meta && a.version == b.version) as i32
+}
+
+fn main() -> i32 {
+    let mut st = kv_new();
+    let alice = 1;
+    let bob = 2;
+
+    assert(st.count == 0);
+    assert(kv_eq(kv_get(&st, alice, 10), kv_err(-3)));
+    assert(kv_put(&mut st, 0, 10, 1, 0) == -1);
+    assert(kv_put(&mut st, -5, 10, 1, 0) == -1);
+    assert(kv_get(&st, 0, 10).status == -1);
+    assert(kv_delete(&mut st, -1, 10) == -1);
+    assert(kv_owner_count(&st, 0) == -1);
+
+    assert(kv_put(&mut st, alice, 10, 100, 7) == 0);
+    assert(st.count == 1);
+    assert(kv_eq(kv_get(&st, alice, 10), KvResult { status: 0, value: 100, meta: 7, version: 1 }));
+    assert(kv_put(&mut st, alice, 10, 200, 9) == 0);
+    assert(st.count == 1);
+    assert(kv_eq(kv_get(&st, alice, 10), KvResult { status: 0, value: 200, meta: 9, version: 2 }));
+
+    assert(kv_eq(kv_get(&st, bob, 10), kv_err(-3)));
+    assert(kv_get(&st, bob, 10).status == kv_get(&st, bob, 999).status);
+    assert(kv_put(&mut st, bob, 10, 999, 1) == -4);
+    assert(kv_delete(&mut st, bob, 10) == -3);
+    assert(kv_eq(kv_get(&st, alice, 10), KvResult { status: 0, value: 200, meta: 9, version: 2 }));
+
+    for k in 11..14 { assert(kv_put(&mut st, alice, k, k * 10, 1) == 0); }
+    for k in 20..24 { assert(kv_put(&mut st, bob, k, k * 10, 2) == 0); }
+    assert(st.count == 8);
+    assert(kv_owner_count(&st, alice) == 4);
+    assert(kv_owner_count(&st, bob) == 4);
+    assert(kv_put(&mut st, bob, 24, 240, 2) == -2);
+
+    assert(kv_delete(&mut st, alice, 11) == 0);
+    assert(kv_delete(&mut st, alice, 11) == -3);
+    assert(st.count == 7);
+    assert(kv_put(&mut st, bob, 24, 240, 2) == 0);
+    assert(st.count == 8);
+    assert(kv_owner_count(&st, alice) == 3);
+    assert(kv_owner_count(&st, bob) == 5);
+    assert(kv_eq(kv_get(&st, bob, 24), KvResult { status: 0, value: 240, meta: 2, version: 1 }));
+    0
+}

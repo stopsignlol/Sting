@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Sting B2 layout demo</title>
+  <style>
+    /* Tag and universal selectors only; `.card` / `#id` / combinators are ignored. */
+    * { margin: 0; }
+    body { margin: 8px; }
+    header { height: 48px; padding: 4px 12px; border: 2px solid black; }
+    main { width: 90%; padding: 6px 10px; }
+    nav { display: none; }
+  </style>
+</head>
+<body>
+  <header style="width: 320px">
+    <h1>Layout demo</h1>
+  </header>
+  <nav>invisible</nav>
+  <main>
+    <section>
+      <p style="margin: 4px 8px; height: 40px">Hello layout</p>
+      <p>Short paragraph.</p>
+    </section>
+  </main>
+  <footer style="width: 80px">Wrap this footer text</footer>
+  <script>var ignored = 1;</script>
+</body>
+</html>

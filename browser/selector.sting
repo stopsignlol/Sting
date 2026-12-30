@@ -1,0 +1,810 @@
+//! Browser Track B1 · CSS selector parser/matcher, extractors, and snapshots.
+//!
+//! Supported selector grammar:
+//!   - Universal:        `*`
+//!   - Element tag:      `div`, `a`, `h1` (ASCII case-insensitive)
+//!   - ID:               `#home`
+//!   - Class:            `.nav`, `.btn.primary`
+//!   - Attribute:        `[href]`, `[type=submit]`, `[type="text"]`, `[type='email']`
+//!   - Chained compound: `a.nav#home[href]`
+//!   - Descendant:       `div p`, `ul li a.active`
+//!   - Selector list:    `h1, h2, .title`
+//!
+//! Extractors:
+//!   - Links:            `<a href="...">` -> `LINK\t<href>\t<accessible_name>\n`
+//!   - Forms:            `<form>` + `<input>` -> `FORM\t<method>\t<action>\n` / `  INPUT\t<name>\t<type>\t<value>\n`
+//!   - Accessible name:  `aria-label` > `alt` > collapsed text (skipping script/style) > `placeholder` > `value` (submit/button/reset) > `title`
+//!   - DOM snapshot:     deterministic indented tree for golden tests
+
+pub fn SEL_ERR_SYNTAX() -> i32 { return -10; }
+pub fn SEL_ERR_TOO_COMPLEX() -> i32 { return -11; }
+
+fn STEP_STRIDE() -> i32 { return 16; }
+fn FILTER_STRIDE() -> i32 { return 20; }
+fn MAX_STEPS() -> i32 { return 32; }
+fn MAX_FILTERS() -> i32 { return 64; }
+fn MAX_POOL() -> i32 { return 2048; }
+
+fn FK_TAG() -> i32 { return 1; }
+fn FK_ID() -> i32 { return 2; }
+fn FK_CLASS() -> i32 { return 3; }
+fn FK_ATTR() -> i32 { return 4; }
+fn FK_ATTR_EQ() -> i32 { return 5; }
+fn FK_ANY() -> i32 { return 6; }
+
+fn skip_ws(b: Buf, pos: i32, end: i32) -> i32 {
+    let mut p: i32 = pos;
+    while p < end && dom::ascii_is_ws(buf_get(b, p)) == 1 {
+        p = p + 1;
+    }
+    return p;
+}
+
+fn push_filter(filters: Buf, kind: i32, k_off: i32, k_len: i32, v_off: i32, v_len: i32) -> i32 {
+    let flen: i32 = buf_len(filters);
+    if flen < 0 || flen / FILTER_STRIDE() >= MAX_FILTERS() {
+        return SEL_ERR_TOO_COMPLEX();
+    }
+    if dom::buf_push_u32_le(filters, kind) != 0 { return SEL_ERR_TOO_COMPLEX(); }
+    if dom::buf_push_u32_le(filters, k_off) != 0 { return SEL_ERR_TOO_COMPLEX(); }
+    if dom::buf_push_u32_le(filters, k_len) != 0 { return SEL_ERR_TOO_COMPLEX(); }
+    if dom::buf_push_u32_le(filters, v_off) != 0 { return SEL_ERR_TOO_COMPLEX(); }
+    if dom::buf_push_u32_le(filters, v_len) != 0 { return SEL_ERR_TOO_COMPLEX(); }
+    return 0;
+}
+
+fn push_step(steps: Buf, group_id: i32, f_start: i32, f_count: i32) -> i32 {
+    let slen: i32 = buf_len(steps);
+    if slen < 0 || slen / STEP_STRIDE() >= MAX_STEPS() {
+        return SEL_ERR_TOO_COMPLEX();
+    }
+    if dom::buf_push_u32_le(steps, group_id) != 0 { return SEL_ERR_TOO_COMPLEX(); }
+    if dom::buf_push_u32_le(steps, f_start) != 0 { return SEL_ERR_TOO_COMPLEX(); }
+    if dom::buf_push_u32_le(steps, f_count) != 0 { return SEL_ERR_TOO_COMPLEX(); }
+    if dom::buf_push_u32_le(steps, 0) != 0 { return SEL_ERR_TOO_COMPLEX(); }
+    return 0;
+}
+
+fn pool_copy_slice(pool: Buf, src: Buf, start: i32, end: i32) -> i32 {
+    let mut i: i32 = start;
+    while i < end {
+        let rc: i32 = buf_push(pool, buf_get(src, i));
+        if rc != 0 { return SEL_ERR_TOO_COMPLEX(); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn pool_copy_lower(pool: Buf, src: Buf, start: i32, end: i32) -> i32 {
+    let mut i: i32 = start;
+    while i < end {
+        let rc: i32 = buf_push(pool, dom::ascii_lower(buf_get(src, i)));
+        if rc != 0 { return SEL_ERR_TOO_COMPLEX(); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Parse selector source into `steps`, `filters`, and `pool`.
+// Returns total group count (> 0) or negative `SEL_ERR_*`.
+fn compile_selector(sel: Buf, start: i32, end: i32, steps: Buf, filters: Buf, pool: Buf) -> i32 {
+    let mut p: i32 = skip_ws(sel, start, end);
+    if p >= end {
+        return SEL_ERR_SYNTAX();
+    }
+    let mut group_id: i32 = 0;
+    let mut group_has_step: i32 = 0;
+    while p < end {
+        p = skip_ws(sel, p, end);
+        if p >= end {
+            break;
+        }
+        if buf_get(sel, p) == 44 {
+            // ',' separator between selector groups
+            if group_has_step == 0 {
+                return SEL_ERR_SYNTAX();
+            }
+            group_id = group_id + 1;
+            group_has_step = 0;
+            p = skip_ws(sel, p + 1, end);
+            if p >= end {
+                return SEL_ERR_SYNTAX();
+            }
+            continue;
+        }
+        // Parse one compound selector step
+        let f_start: i32 = buf_len(filters) / FILTER_STRIDE();
+        let mut f_count: i32 = 0;
+        let mut compound_done: i32 = 0;
+        while p < end && compound_done == 0 {
+            let ch: i32 = buf_get(sel, p);
+            if dom::ascii_is_ws(ch) == 1 || ch == 44 {
+                compound_done = 1;
+                break;
+            }
+            if ch == 42 {
+                // '*'
+                let rc: i32 = push_filter(filters, FK_ANY(), 0, 0, 0, 0);
+                if rc != 0 { return rc; }
+                f_count = f_count + 1;
+                p = p + 1;
+            } else if ch == 35 || ch == 46 {
+                // '#id' or '.class'
+                let mut kind: i32 = FK_CLASS();
+                if ch == 35 {
+                    kind = FK_ID();
+                }
+                p = p + 1;
+                let ks: i32 = p;
+                while p < end && dom::ascii_is_ident_char(buf_get(sel, p)) == 1 {
+                    p = p + 1;
+                }
+                if p == ks {
+                    return SEL_ERR_SYNTAX();
+                }
+                let k_off: i32 = buf_len(pool);
+                let rc_c: i32 = pool_copy_slice(pool, sel, ks, p);
+                if rc_c != 0 { return rc_c; }
+                let rc_f: i32 = push_filter(filters, kind, k_off, p - ks, 0, 0);
+                if rc_f != 0 { return rc_f; }
+                f_count = f_count + 1;
+            } else if ch == 91 {
+                // '[attr]' or '[attr=val]'
+                p = skip_ws(sel, p + 1, end);
+                let ks: i32 = p;
+                while p < end && (dom::ascii_is_ident_char(buf_get(sel, p)) == 1 || buf_get(sel, p) == 58) {
+                    p = p + 1;
+                }
+                if p == ks {
+                    return SEL_ERR_SYNTAX();
+                }
+                let k_off: i32 = buf_len(pool);
+                let rc_k: i32 = pool_copy_lower(pool, sel, ks, p);
+                if rc_k != 0 { return rc_k; }
+                let k_len: i32 = p - ks;
+                p = skip_ws(sel, p, end);
+                if p >= end {
+                    return SEL_ERR_SYNTAX();
+                }
+                let sep: i32 = buf_get(sel, p);
+                if sep == 93 {
+                    let rc_f: i32 = push_filter(filters, FK_ATTR(), k_off, k_len, 0, 0);
+                    if rc_f != 0 { return rc_f; }
+                    f_count = f_count + 1;
+                    p = p + 1;
+                } else if sep == 61 {
+                    p = skip_ws(sel, p + 1, end);
+                    if p >= end {
+                        return SEL_ERR_SYNTAX();
+                    }
+                    let v_off: i32 = buf_len(pool);
+                    let q: i32 = buf_get(sel, p);
+                    if q == 34 || q == 39 {
+                        p = p + 1;
+                        let vs: i32 = p;
+                        while p < end && buf_get(sel, p) != q {
+                            let rc_b: i32 = buf_push(pool, buf_get(sel, p));
+                            if rc_b != 0 { return SEL_ERR_TOO_COMPLEX(); }
+                            p = p + 1;
+                        }
+                        if p >= end {
+                            return SEL_ERR_SYNTAX();
+                        }
+                        let v_len: i32 = p - vs;
+                        p = skip_ws(sel, p + 1, end);
+                        if p >= end || buf_get(sel, p) != 93 {
+                            return SEL_ERR_SYNTAX();
+                        }
+                        let rc_f: i32 = push_filter(filters, FK_ATTR_EQ(), k_off, k_len, v_off, v_len);
+                        if rc_f != 0 { return rc_f; }
+                        f_count = f_count + 1;
+                        p = p + 1;
+                    } else {
+                        let vs: i32 = p;
+                        while p < end && dom::ascii_is_ws(buf_get(sel, p)) == 0 && buf_get(sel, p) != 93 {
+                            let rc_b: i32 = buf_push(pool, buf_get(sel, p));
+                            if rc_b != 0 { return SEL_ERR_TOO_COMPLEX(); }
+                            p = p + 1;
+                        }
+                        if p == vs {
+                            return SEL_ERR_SYNTAX();
+                        }
+                        let v_len: i32 = p - vs;
+                        p = skip_ws(sel, p, end);
+                        if p >= end || buf_get(sel, p) != 93 {
+                            return SEL_ERR_SYNTAX();
+                        }
+                        let rc_f: i32 = push_filter(filters, FK_ATTR_EQ(), k_off, k_len, v_off, v_len);
+                        if rc_f != 0 { return rc_f; }
+                        f_count = f_count + 1;
+                        p = p + 1;
+                    }
+                } else {
+                    return SEL_ERR_SYNTAX();
+                }
+            } else if dom::ascii_is_alpha(ch) == 1 {
+                if f_count > 0 {
+                    // Tag name may only appear first in a compound selector
+                    return SEL_ERR_SYNTAX();
+                }
+                let ks: i32 = p;
+                while p < end && dom::ascii_is_tag_char(buf_get(sel, p)) == 1 {
+                    p = p + 1;
+                }
+                let k_off: i32 = buf_len(pool);
+                let rc_k: i32 = pool_copy_lower(pool, sel, ks, p);
+                if rc_k != 0 { return rc_k; }
+                let rc_f: i32 = push_filter(filters, FK_TAG(), k_off, p - ks, 0, 0);
+                if rc_f != 0 { return rc_f; }
+                f_count = f_count + 1;
+            } else {
+                return SEL_ERR_SYNTAX();
+            }
+        }
+        if f_count == 0 {
+            return SEL_ERR_SYNTAX();
+        }
+        let rc_s: i32 = push_step(steps, group_id, f_start, f_count);
+        if rc_s != 0 { return rc_s; }
+        group_has_step = 1;
+    }
+    if group_has_step == 0 {
+        return SEL_ERR_SYNTAX();
+    }
+    return group_id + 1;
+}
+
+fn match_step(d: &dom::Dom, node: i32, steps: Buf, filters: Buf, pool: Buf, step_idx: i32) -> i32 {
+    if dom::node_kind(d, node) != dom::NODE_ELEMENT() {
+        return 0;
+    }
+    let sbase: i32 = step_idx * STEP_STRIDE();
+    let f_start: i32 = dom::buf_get_u32_le(steps, sbase + 4);
+    let f_count: i32 = dom::buf_get_u32_le(steps, sbase + 8);
+    let mut i: i32 = 0;
+    while i < f_count {
+        let fbase: i32 = (f_start + i) * FILTER_STRIDE();
+        let kind: i32 = dom::buf_get_u32_le(filters, fbase);
+        let k_off: i32 = dom::buf_get_u32_le(filters, fbase + 4);
+        let k_len: i32 = dom::buf_get_u32_le(filters, fbase + 8);
+        let v_off: i32 = dom::buf_get_u32_le(filters, fbase + 12);
+        let v_len: i32 = dom::buf_get_u32_le(filters, fbase + 16);
+        if kind == FK_ANY() {
+            // matches any element
+        } else if kind == FK_TAG() {
+            if dom::node_tag_eq_buf(d, node, pool, k_off, k_off + k_len) != 1 {
+                return 0;
+            }
+        } else if kind == FK_ID() {
+            let aid: i32 = dom::node_find_attr(d, node, "id");
+            if aid < 0 { return 0; }
+            if dom::pool_slice_eq_buf(d, dom::attr_val_off(d, aid), dom::attr_val_len(d, aid), pool, k_off, k_off + k_len) != 1 {
+                return 0;
+            }
+        } else if kind == FK_CLASS() {
+            let aid: i32 = dom::node_find_attr(d, node, "class");
+            if aid < 0 { return 0; }
+            if dom::pool_slice_has_token(d, dom::attr_val_off(d, aid), dom::attr_val_len(d, aid), pool, k_off, k_off + k_len) != 1 {
+                return 0;
+            }
+        } else if kind == FK_ATTR() {
+            let aid: i32 = dom::node_find_attr_buf(d, node, pool, k_off, k_off + k_len);
+            if aid < 0 { return 0; }
+        } else if kind == FK_ATTR_EQ() {
+            let aid: i32 = dom::node_find_attr_buf(d, node, pool, k_off, k_off + k_len);
+            if aid < 0 { return 0; }
+            if dom::pool_slice_eq_buf(d, dom::attr_val_off(d, aid), dom::attr_val_len(d, aid), pool, v_off, v_off + v_len) != 1 {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn match_group(d: &dom::Dom, node: i32, steps: Buf, filters: Buf, pool: Buf, first_step: i32, last_step: i32) -> i32 {
+    if match_step(d, node, steps, filters, pool, last_step) != 1 {
+        return 0;
+    }
+    let mut need: i32 = last_step - 1;
+    let mut cur: i32 = dom::node_parent(d, node);
+    while need >= first_step {
+        if cur <= 0 {
+            return 0;
+        }
+        if match_step(d, cur, steps, filters, pool, need) == 1 {
+            need = need - 1;
+        }
+        cur = dom::node_parent(d, cur);
+    }
+    return 1;
+}
+
+fn match_compiled(d: &dom::Dom, node: i32, steps: Buf, filters: Buf, pool: Buf, step_count: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < step_count {
+        let gid: i32 = dom::buf_get_u32_le(steps, i * STEP_STRIDE());
+        let first: i32 = i;
+        while i + 1 < step_count && dom::buf_get_u32_le(steps, (i + 1) * STEP_STRIDE()) == gid {
+            i = i + 1;
+        }
+        if match_group(d, node, steps, filters, pool, first, i) == 1 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn select_all(d: &dom::Dom, sel: Buf, sel_start: i32, sel_end: i32, out_nodes: Buf) -> i32 {
+    if dom::dom_status(d) != 0 { return dom::dom_status(d); }
+    let blen: i32 = buf_len(sel);
+    if blen < 0 || sel_start < 0 || sel_end < sel_start || sel_end > blen {
+        return dom::ERR_INVALID();
+    }
+    let steps: Buf = buf_new(MAX_STEPS() * STEP_STRIDE());
+    let filters: Buf = buf_new(MAX_FILTERS() * FILTER_STRIDE());
+    let pool: Buf = buf_new(MAX_POOL());
+    if buf_len(steps) < 0 || buf_len(filters) < 0 || buf_len(pool) < 0 {
+        if buf_len(steps) >= 0 { let _f1: i32 = buf_free(steps); }
+        if buf_len(filters) >= 0 { let _f2: i32 = buf_free(filters); }
+        if buf_len(pool) >= 0 { let _f3: i32 = buf_free(pool); }
+        return dom::ERR_ALLOC();
+    }
+    let groups: i32 = compile_selector(sel, sel_start, sel_end, steps, filters, pool);
+    if groups < 0 {
+        let _f1: i32 = buf_free(steps);
+        let _f2: i32 = buf_free(filters);
+        let _f3: i32 = buf_free(pool);
+        return groups;
+    }
+    let step_count: i32 = buf_len(steps) / STEP_STRIDE();
+    let mut matches: i32 = 0;
+    let mut cur: i32 = dom::next_in_subtree(d, 0, 0);
+    while cur >= 0 {
+        if dom::node_kind(d, cur) == dom::NODE_ELEMENT() {
+            if match_compiled(d, cur, steps, filters, pool, step_count) == 1 {
+                if buf_len(out_nodes) >= 0 {
+                    let rc: i32 = dom::buf_push_u32_le(out_nodes, cur);
+                    if rc != 0 {
+                        let _f1: i32 = buf_free(steps);
+                        let _f2: i32 = buf_free(filters);
+                        let _f3: i32 = buf_free(pool);
+                        return rc;
+                    }
+                }
+                matches = matches + 1;
+            }
+        }
+        cur = dom::next_in_subtree(d, 0, cur);
+    }
+    let _f1: i32 = buf_free(steps);
+    let _f2: i32 = buf_free(filters);
+    let _f3: i32 = buf_free(pool);
+    return matches;
+}
+
+pub fn select_all_str(d: &dom::Dom, sel: str, out_nodes: Buf) -> i32 {
+    let n: i32 = str_len(sel);
+    if n < 0 { return dom::ERR_INVALID(); }
+    let b: Buf = buf_new(n);
+    if buf_len(b) < 0 { return dom::ERR_ALLOC(); }
+    let rc_s: i32 = dom::buf_push_str_raw(b, sel);
+    if rc_s != 0 {
+        let _f: i32 = buf_free(b);
+        return rc_s;
+    }
+    let rc: i32 = select_all(d, b, 0, n, out_nodes);
+    let _f: i32 = buf_free(b);
+    return rc;
+}
+
+pub fn count_matches_str(d: &dom::Dom, sel: str) -> i32 {
+    let out: Buf = buf_new(0);
+    if buf_len(out) < 0 { return dom::ERR_ALLOC(); }
+    let invalid: Buf = buf_new(-1);
+    let _f: i32 = buf_free(out);
+    return select_all_str(d, sel, invalid);
+}
+
+pub fn first_match_str(d: &dom::Dom, sel: str) -> i32 {
+    let out: Buf = buf_new(dom::dom_node_count(d) * 4);
+    if buf_len(out) < 0 { return dom::ERR_ALLOC(); }
+    let cnt: i32 = select_all_str(d, sel, out);
+    if cnt < 0 {
+        let _f: i32 = buf_free(out);
+        return cnt;
+    }
+    let mut res: i32 = -1;
+    if cnt > 0 {
+        res = dom::buf_get_u32_le(out, 0);
+    }
+    let _f: i32 = buf_free(out);
+    return res;
+}
+
+pub fn node_matches_str(d: &dom::Dom, node: i32, sel: str) -> i32 {
+    if dom::node_kind(d, node) != dom::NODE_ELEMENT() { return 0; }
+    let n: i32 = str_len(sel);
+    if n < 0 { return dom::ERR_INVALID(); }
+    let b: Buf = buf_new(n);
+    let steps: Buf = buf_new(MAX_STEPS() * STEP_STRIDE());
+    let filters: Buf = buf_new(MAX_FILTERS() * FILTER_STRIDE());
+    let pool: Buf = buf_new(MAX_POOL());
+    if buf_len(b) < 0 || buf_len(steps) < 0 || buf_len(filters) < 0 || buf_len(pool) < 0 {
+        if buf_len(b) >= 0 { let _f0: i32 = buf_free(b); }
+        if buf_len(steps) >= 0 { let _f1: i32 = buf_free(steps); }
+        if buf_len(filters) >= 0 { let _f2: i32 = buf_free(filters); }
+        if buf_len(pool) >= 0 { let _f3: i32 = buf_free(pool); }
+        return dom::ERR_ALLOC();
+    }
+    let _rs: i32 = dom::buf_push_str_raw(b, sel);
+    let groups: i32 = compile_selector(b, 0, n, steps, filters, pool);
+    let mut matched: i32 = groups;
+    if groups > 0 {
+        let step_count: i32 = buf_len(steps) / STEP_STRIDE();
+        matched = match_compiled(d, node, steps, filters, pool, step_count);
+    }
+    let _f0: i32 = buf_free(b);
+    let _f1: i32 = buf_free(steps);
+    let _f2: i32 = buf_free(filters);
+    let _f3: i32 = buf_free(pool);
+    return matched;
+}
+
+// ---- Collapsed text & accessible name extraction ----
+
+fn append_collapsed_pool(out: Buf, d: &dom::Dom, off: i32, len: i32, need_space: i32) -> i32 {
+    let mut pending: i32 = need_space;
+    let mut i: i32 = 0;
+    while i < len {
+        let ch: i32 = dom::pool_byte(d, off + i);
+        if dom::ascii_is_ws(ch) == 1 {
+            pending = 1;
+        } else {
+            if pending == 1 && buf_len(out) > 0 {
+                let rc_sp: i32 = buf_push(out, 32);
+                if rc_sp != 0 { return rc_sp; }
+            }
+            pending = 0;
+            let rc: i32 = buf_push(out, ch);
+            if rc != 0 { return rc; }
+        }
+        i = i + 1;
+    }
+    return pending;
+}
+
+fn is_inert_elem(d: &dom::Dom, node: i32) -> i32 {
+    if dom::node_kind(d, node) != dom::NODE_ELEMENT() { return 0; }
+    if dom::node_tag_eq(d, node, "script") == 1 { return 1; }
+    if dom::node_tag_eq(d, node, "style") == 1 { return 1; }
+    return 0;
+}
+
+fn skip_subtree(d: &dom::Dom, root: i32, cur: i32) -> i32 {
+    let mut n: i32 = cur;
+    while n != root {
+        let ns: i32 = dom::node_next_sibling(d, n);
+        if ns >= 0 { return ns; }
+        n = dom::node_parent(d, n);
+        if n < 0 { return -1; }
+    }
+    return -1;
+}
+
+// Appends collapsed text content of `node` (skipping `<script>` and `<style>`) to `out`.
+// Returns number of bytes appended (>= 0) or negative error code.
+pub fn append_text_content(d: &dom::Dom, node: i32, out: Buf) -> i32 {
+    if dom::dom_status(d) != 0 { return dom::dom_status(d); }
+    let start_len: i32 = buf_len(out);
+    if start_len < 0 { return start_len; }
+    let mut pending_space: i32 = 0;
+    let mut cur: i32 = dom::next_in_subtree(d, node, node);
+    while cur >= 0 {
+        let k: i32 = dom::node_kind(d, cur);
+        if k == dom::NODE_ELEMENT() && is_inert_elem(d, cur) == 1 {
+            cur = skip_subtree(d, node, cur);
+            continue;
+        }
+        if k == dom::NODE_TEXT() {
+            let v_off: i32 = dom::node_val_off(d, cur);
+            let v_len: i32 = dom::node_val_len(d, cur);
+            let mut i: i32 = 0;
+            while i < v_len {
+                let ch: i32 = dom::pool_byte(d, v_off + i);
+                if dom::ascii_is_ws(ch) == 1 {
+                    if buf_len(out) > start_len {
+                        pending_space = 1;
+                    }
+                } else {
+                    if pending_space == 1 {
+                        let rc_sp: i32 = buf_push(out, 32);
+                        if rc_sp != 0 { return rc_sp; }
+                        pending_space = 0;
+                    }
+                    let rc: i32 = buf_push(out, ch);
+                    if rc != 0 { return rc; }
+                }
+                i = i + 1;
+            }
+        }
+        cur = dom::next_in_subtree(d, node, cur);
+    }
+    return buf_len(out) - start_len;
+}
+
+// Appends accessible name of `node` to `out`.
+// Precedence: aria-label > alt > text content (+ nested img alt) > placeholder > submit/button/reset value > title.
+// Returns number of bytes appended (>= 0) or negative error code.
+pub fn append_accessible_name(d: &dom::Dom, node: i32, out: Buf) -> i32 {
+    if dom::dom_status(d) != 0 { return dom::dom_status(d); }
+    let start_len: i32 = buf_len(out);
+    if start_len < 0 { return start_len; }
+    if dom::node_kind(d, node) == dom::NODE_ELEMENT() {
+        let aria: i32 = dom::node_find_attr(d, node, "aria-label");
+        if aria >= 0 && dom::attr_val_len(d, aria) > 0 {
+            let rc: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, aria), dom::attr_val_len(d, aria));
+            if rc != 0 { return rc; }
+            return buf_len(out) - start_len;
+        }
+        let alt: i32 = dom::node_find_attr(d, node, "alt");
+        if alt >= 0 && dom::attr_val_len(d, alt) > 0 {
+            let rc: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, alt), dom::attr_val_len(d, alt));
+            if rc != 0 { return rc; }
+            return buf_len(out) - start_len;
+        }
+    }
+    // Collapsed descendant text (and nested img alt fallback when no text)
+    let text_n: i32 = append_text_content(d, node, out);
+    if text_n < 0 { return text_n; }
+    if text_n > 0 {
+        return text_n;
+    }
+    if dom::node_kind(d, node) == dom::NODE_ELEMENT() {
+        // Check descendant <img alt="...">
+        let mut cur: i32 = dom::next_in_subtree(d, node, node);
+        while cur >= 0 {
+            if dom::node_tag_eq(d, cur, "img") == 1 {
+                let ialt: i32 = dom::node_find_attr(d, cur, "alt");
+                if ialt >= 0 && dom::attr_val_len(d, ialt) > 0 {
+                    let rc: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, ialt), dom::attr_val_len(d, ialt));
+                    if rc != 0 { return rc; }
+                    return buf_len(out) - start_len;
+                }
+            }
+            cur = dom::next_in_subtree(d, node, cur);
+        }
+        let ph: i32 = dom::node_find_attr(d, node, "placeholder");
+        if ph >= 0 && dom::attr_val_len(d, ph) > 0 {
+            let rc: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, ph), dom::attr_val_len(d, ph));
+            if rc != 0 { return rc; }
+            return buf_len(out) - start_len;
+        }
+        if dom::node_tag_eq(d, node, "input") == 1 {
+            let tid: i32 = dom::node_find_attr(d, node, "type");
+            let mut is_btn: i32 = 0;
+            if tid >= 0 {
+                let tv_off: i32 = dom::attr_val_off(d, tid);
+                let tv_len: i32 = dom::attr_val_len(d, tid);
+                if dom::pool_slice_eq_ci_str(d, tv_off, tv_len, "submit") == 1
+                    || dom::pool_slice_eq_ci_str(d, tv_off, tv_len, "button") == 1
+                    || dom::pool_slice_eq_ci_str(d, tv_off, tv_len, "reset") == 1 {
+                    is_btn = 1;
+                }
+            }
+            if is_btn == 1 {
+                let vid: i32 = dom::node_find_attr(d, node, "value");
+                if vid >= 0 && dom::attr_val_len(d, vid) > 0 {
+                    let rc: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, vid), dom::attr_val_len(d, vid));
+                    if rc != 0 { return rc; }
+                    return buf_len(out) - start_len;
+                }
+            }
+        }
+        let ttl: i32 = dom::node_find_attr(d, node, "title");
+        if ttl >= 0 && dom::attr_val_len(d, ttl) > 0 {
+            let rc: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, ttl), dom::attr_val_len(d, ttl));
+            if rc != 0 { return rc; }
+            return buf_len(out) - start_len;
+        }
+    }
+    return 0;
+}
+
+// ---- Link & form extraction ----
+
+// Extract every `<a href="...">` as `LINK\t<href>\t<accessible_name>\n`.
+// Returns link count (>= 0) or negative error code.
+pub fn extract_links(d: &dom::Dom, out: Buf) -> i32 {
+    if dom::dom_status(d) != 0 { return dom::dom_status(d); }
+    let mut count: i32 = 0;
+    let mut cur: i32 = dom::next_in_subtree(d, 0, 0);
+    while cur >= 0 {
+        if dom::node_tag_eq(d, cur, "a") == 1 {
+            let href: i32 = dom::node_find_attr(d, cur, "href");
+            if href >= 0 {
+                let rc1: i32 = dom::out_push_str(out, "LINK\t");
+                if rc1 != 0 { return rc1; }
+                let rc2: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, href), dom::attr_val_len(d, href));
+                if rc2 != 0 { return rc2; }
+                let rc3: i32 = buf_push(out, 9);
+                if rc3 != 0 { return rc3; }
+                let rc4: i32 = append_accessible_name(d, cur, out);
+                if rc4 < 0 { return rc4; }
+                let rc5: i32 = buf_push(out, 10);
+                if rc5 != 0 { return rc5; }
+                count = count + 1;
+            }
+        }
+        cur = dom::next_in_subtree(d, 0, cur);
+    }
+    return count;
+}
+
+// Extract every `<form action="..." method="...">` and its descendant `<input>` elements.
+// Format:
+//   FORM\t<method_lower>\t<action>\n
+//     INPUT\t<name>\t<type_lower>\t<value>\n
+// Returns form count (>= 0) or negative error code.
+pub fn extract_forms(d: &dom::Dom, out: Buf) -> i32 {
+    if dom::dom_status(d) != 0 { return dom::dom_status(d); }
+    let mut count: i32 = 0;
+    let mut cur: i32 = dom::next_in_subtree(d, 0, 0);
+    while cur >= 0 {
+        if dom::node_tag_eq(d, cur, "form") == 1 {
+            let rc1: i32 = dom::out_push_str(out, "FORM\t");
+            if rc1 != 0 { return rc1; }
+            let m: i32 = dom::node_find_attr(d, cur, "method");
+            if m >= 0 && dom::attr_val_len(d, m) > 0 {
+                let rcm: i32 = dom::out_push_pool_lower(out, d, dom::attr_val_off(d, m), dom::attr_val_len(d, m));
+                if rcm != 0 { return rcm; }
+            } else {
+                let rcm: i32 = dom::out_push_str(out, "get");
+                if rcm != 0 { return rcm; }
+            }
+            let rc2: i32 = buf_push(out, 9);
+            if rc2 != 0 { return rc2; }
+            let act: i32 = dom::node_find_attr(d, cur, "action");
+            if act >= 0 {
+                let rca: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, act), dom::attr_val_len(d, act));
+                if rca != 0 { return rca; }
+            }
+            let rc3: i32 = buf_push(out, 10);
+            if rc3 != 0 { return rc3; }
+
+            let mut sub: i32 = dom::next_in_subtree(d, cur, cur);
+            while sub >= 0 {
+                if dom::node_tag_eq(d, sub, "form") == 1 {
+                    sub = skip_subtree(d, cur, sub);
+                    continue;
+                }
+                if dom::node_tag_eq(d, sub, "input") == 1 {
+                    let ri1: i32 = dom::out_push_str(out, "  INPUT\t");
+                    if ri1 != 0 { return ri1; }
+                    let nid: i32 = dom::node_find_attr(d, sub, "name");
+                    if nid >= 0 {
+                        let rn: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, nid), dom::attr_val_len(d, nid));
+                        if rn != 0 { return rn; }
+                    }
+                    let ri2: i32 = buf_push(out, 9);
+                    if ri2 != 0 { return ri2; }
+                    let tid: i32 = dom::node_find_attr(d, sub, "type");
+                    if tid >= 0 && dom::attr_val_len(d, tid) > 0 {
+                        let rt: i32 = dom::out_push_pool_lower(out, d, dom::attr_val_off(d, tid), dom::attr_val_len(d, tid));
+                        if rt != 0 { return rt; }
+                    } else {
+                        let rt: i32 = dom::out_push_str(out, "text");
+                        if rt != 0 { return rt; }
+                    }
+                    let ri3: i32 = buf_push(out, 9);
+                    if ri3 != 0 { return ri3; }
+                    let vid: i32 = dom::node_find_attr(d, sub, "value");
+                    if vid >= 0 {
+                        let rv: i32 = dom::out_push_pool(out, d, dom::attr_val_off(d, vid), dom::attr_val_len(d, vid));
+                        if rv != 0 { return rv; }
+                    }
+                    let ri4: i32 = buf_push(out, 10);
+                    if ri4 != 0 { return ri4; }
+                }
+                sub = dom::next_in_subtree(d, cur, sub);
+            }
+            count = count + 1;
+        }
+        cur = dom::next_in_subtree(d, 0, cur);
+    }
+    return count;
+}
+
+// ---- Deterministic DOM snapshot serializer ----
+
+fn push_indent(out: Buf, depth: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < depth * 2 {
+        let rc: i32 = buf_push(out, 32);
+        if rc != 0 { return rc; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn is_all_ws_pool(d: &dom::Dom, off: i32, len: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < len {
+        if dom::ascii_is_ws(dom::pool_byte(d, off + i)) == 0 {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+pub fn serialize_node_line(d: &dom::Dom, node: i32, out: Buf) -> i32 {
+    let k: i32 = dom::node_kind(d, node);
+    if k == dom::NODE_DOCUMENT() {
+        return dom::out_push_str(out, "document");
+    }
+    if k == dom::NODE_ELEMENT() {
+        let r1: i32 = dom::out_push_str(out, "elem ");
+        if r1 != 0 { return r1; }
+        let r2: i32 = dom::out_push_pool(out, d, dom::node_name_off(d, node), dom::node_name_len(d, node));
+        if r2 != 0 { return r2; }
+        let mut aid: i32 = dom::node_first_attr(d, node);
+        while aid >= 0 {
+            let ra1: i32 = buf_push(out, 32);
+            if ra1 != 0 { return ra1; }
+            let ra2: i32 = dom::out_push_pool(out, d, dom::attr_name_off(d, aid), dom::attr_name_len(d, aid));
+            if ra2 != 0 { return ra2; }
+            let ra3: i32 = dom::out_push_str(out, "=\"");
+            if ra3 != 0 { return ra3; }
+            let ra4: i32 = dom::out_push_escaped(out, d, dom::attr_val_off(d, aid), dom::attr_val_len(d, aid));
+            if ra4 != 0 { return ra4; }
+            let ra5: i32 = buf_push(out, 34);
+            if ra5 != 0 { return ra5; }
+            aid = dom::attr_next(d, aid);
+        }
+        return 0;
+    }
+    if k == dom::NODE_TEXT() {
+        let r1: i32 = dom::out_push_str(out, "text \"");
+        if r1 != 0 { return r1; }
+        let r2: i32 = dom::out_push_escaped(out, d, dom::node_val_off(d, node), dom::node_val_len(d, node));
+        if r2 != 0 { return r2; }
+        return buf_push(out, 34);
+    }
+    if k == dom::NODE_COMMENT() {
+        let r1: i32 = dom::out_push_str(out, "comment \"");
+        if r1 != 0 { return r1; }
+        let r2: i32 = dom::out_push_escaped(out, d, dom::node_val_off(d, node), dom::node_val_len(d, node));
+        if r2 != 0 { return r2; }
+        return buf_push(out, 34);
+    }
+    return dom::ERR_INVALID();
+}
+
+pub fn serialize_snapshot(d: &dom::Dom, out: Buf) -> i32 {
+    if dom::dom_status(d) != 0 { return dom::dom_status(d); }
+    let r0: i32 = dom::out_push_str(out, "document\n");
+    if r0 != 0 { return r0; }
+    let mut cur: i32 = dom::next_in_subtree(d, 0, 0);
+    while cur >= 0 {
+        let k: i32 = dom::node_kind(d, cur);
+        if k == dom::NODE_TEXT() {
+            if is_all_ws_pool(d, dom::node_val_off(d, cur), dom::node_val_len(d, cur)) == 1 {
+                cur = dom::next_in_subtree(d, 0, cur);
+                continue;
+            }
+        }
+        let depth: i32 = dom::node_depth(d, cur);
+        let ri: i32 = push_indent(out, depth);
+        if ri != 0 { return ri; }
+        let rl: i32 = serialize_node_line(d, cur, out);
+        if rl != 0 { return rl; }
+        let rn: i32 = buf_push(out, 10);
+        if rn != 0 { return rn; }
+        cur = dom::next_in_subtree(d, 0, cur);
+    }
+    return dom::ERR_OK();
+}

@@ -1,0 +1,10 @@
+[package]
+name = "d11-c-emit"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "C-emitting stub for D11 size contrast. Not the Sting compiler."
+
+[[bin]]
+name = "d11-c-emit"
+path = "src/main.rs"

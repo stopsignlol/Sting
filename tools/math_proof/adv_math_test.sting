@@ -1,0 +1,756 @@
+// tools/math_proof/adv_math_test.sting
+// Comprehensive test driver for `dpll_sat.sting` and `fft_num.sting`.
+// Zero external dependencies. Pure M80/M81 baseline.
+// Prints `ADV_MATH_TEST PASS` iff every assertion and 100-iter stress loop passes.
+
+mod dpll_sat;
+mod fft_num;
+
+fn is_ok_unit(r: Result<(), i32>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_err_unit(r: Result<(), i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_err_i32(r: Result<i32, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_err_cnf(r: Result<dpll_sat::Cnf, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_err_sat(r: Result<dpll_sat::SatResult, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_err_cv(r: Result<fft_num::ComplexVec, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_err_f64vec(r: Result<Vec<f64>, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn must_cnf(nv: i32) -> dpll_sat::Cnf {
+    match dpll_sat::Cnf::new(nv) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false);
+            dpll_sat::Cnf {
+                num_vars: 0,
+                lits: Vec::new::<i32>(),
+                offsets: Vec::new::<i32>(),
+                lengths: Vec::new::<i32>(),
+            }
+        },
+    }
+}
+
+fn must_solve(cnf: &dpll_sat::Cnf) -> dpll_sat::SatResult {
+    match dpll_sat::solve(cnf) {
+        Ok(res) => {
+            if res.sat() {
+                assert(is_ok_unit(dpll_sat::verify_sat_model(cnf, &res.model)));
+            }
+            res
+        },
+        Err(_) => {
+            assert(false);
+            dpll_sat::SatResult {
+                is_sat: false,
+                model: Vec::new::<i32>(),
+                decisions: 0,
+                propagations: 0,
+                pure_elims: 0,
+                conflicts: 0,
+                nodes: 0,
+            }
+        },
+    }
+}
+
+fn must_cv(r: Result<fft_num::ComplexVec, i32>) -> fft_num::ComplexVec {
+    match r {
+        Ok(cv) => cv,
+        Err(_) => {
+            assert(false);
+            fft_num::ComplexVec::new()
+        },
+    }
+}
+
+fn must_f64vec(r: Result<Vec<f64>, i32>) -> Vec<f64> {
+    match r {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false);
+            Vec::new::<f64>()
+        },
+    }
+}
+
+fn must_f64(r: Result<f64, i32>) -> f64 {
+    match r {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false);
+            0.0
+        },
+    }
+}
+
+fn must_i32(r: Result<i32, i32>) -> i32 {
+    match r {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false);
+            0
+        },
+    }
+}
+
+fn must_ok_unit(r: Result<(), i32>) {
+    assert(is_ok_unit(r));
+}
+
+fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    let d = f64_abs(a - b);
+    if d <= eps { true } else { false }
+}
+
+// Builds Pigeonhole Principle PHP(pigeons, holes):
+// var(p, h) = p * holes + h + 1, with p in 0..pigeons, h in 0..holes.
+fn build_php(pigeons: i32, holes: i32) -> dpll_sat::Cnf {
+    let mut cnf = must_cnf(pigeons * holes);
+    // At least one hole per pigeon.
+    for p in 0..pigeons {
+        let mut clause = Vec::new::<i32>();
+        for h in 0..holes {
+            clause.push(p * holes + h + 1);
+        }
+        must_ok_unit(cnf.add_clause(&clause));
+    }
+    // At most one pigeon per hole.
+    for h in 0..holes {
+        for p1 in 0..pigeons {
+            for p2 in (p1 + 1)..pigeons {
+                let v1 = p1 * holes + h + 1;
+                let v2 = p2 * holes + h + 1;
+                must_ok_unit(cnf.add_bin(0 - v1, 0 - v2));
+            }
+        }
+    }
+    cnf
+}
+
+// Builds k-clique 3-coloring CNF: var(v, c) = v * 3 + c + 1.
+fn build_complete_3col(n_verts: i32) -> dpll_sat::Cnf {
+    let mut cnf = must_cnf(n_verts * 3);
+    for v in 0..n_verts {
+        let c0 = v * 3 + 1;
+        let c1 = v * 3 + 2;
+        let c2 = v * 3 + 3;
+        must_ok_unit(cnf.add_tri(c0, c1, c2));
+        must_ok_unit(cnf.add_bin(0 - c0, 0 - c1));
+        must_ok_unit(cnf.add_bin(0 - c0, 0 - c2));
+        must_ok_unit(cnf.add_bin(0 - c1, 0 - c2));
+    }
+    for u in 0..n_verts {
+        for v in (u + 1)..n_verts {
+            for c in 0..3 {
+                let vu = u * 3 + c + 1;
+                let vv = v * 3 + c + 1;
+                must_ok_unit(cnf.add_bin(0 - vu, 0 - vv));
+            }
+        }
+    }
+    cnf
+}
+
+// Encodes (a XOR b) in CNF as (a v b) & (-a v -b).
+fn add_xor(cnf: &mut dpll_sat::Cnf, a: i32, b: i32) {
+    must_ok_unit(cnf.add_bin(a, b));
+    must_ok_unit(cnf.add_bin(0 - a, 0 - b));
+}
+
+fn test_dpll_validation() {
+    assert(is_err_cnf(dpll_sat::Cnf::new(-1), dpll_sat::err_invalid_var()));
+    assert(is_err_cnf(dpll_sat::Cnf::new(513), dpll_sat::err_invalid_var()));
+
+    let mut cnf = must_cnf(3);
+    let min_i32 = -2147483647 - 1;
+    assert(is_err_unit(cnf.add_unit(0), dpll_sat::err_invalid_lit()));
+    assert(is_err_unit(cnf.add_unit(4), dpll_sat::err_invalid_lit()));
+    assert(is_err_unit(cnf.add_unit(-4), dpll_sat::err_invalid_lit()));
+    assert(is_err_unit(cnf.add_unit(min_i32), dpll_sat::err_invalid_lit()));
+    assert(cnf.num_clauses() == 0);
+
+    // Atomic rejection on add_clause: invalid literal leaves CNF untouched.
+    let mut bad_cl = Vec::new::<i32>();
+    bad_cl.push(1);
+    bad_cl.push(2);
+    bad_cl.push(99);
+    assert(is_err_unit(cnf.add_clause(&bad_cl), dpll_sat::err_invalid_lit()));
+    assert(cnf.num_clauses() == 0);
+    assert(cnf.total_lits() == 0);
+    assert(is_err_unit(cnf.add_clause_range(&bad_cl, -1, 1), dpll_sat::err_bad_range()));
+    assert(is_err_unit(cnf.add_clause_range(&bad_cl, 0, 4), dpll_sat::err_bad_range()));
+
+    // Empty CNF -> SAT with complete verified model.
+    let r_empty = must_solve(&cnf);
+    assert(r_empty.sat());
+    assert(r_empty.model.len() == 4);
+    assert(r_empty.model[0] == 0);
+
+    // Corrupt model checks in independent verifier.
+    let mut good_cl = Vec::new::<i32>();
+    good_cl.push(1);
+    good_cl.push(-2);
+    must_ok_unit(cnf.add_clause(&good_cl));
+
+    let mut short_m = Vec::new::<i32>();
+    short_m.push(0);
+    short_m.push(1);
+    assert(is_err_unit(dpll_sat::verify_sat_model(&cnf, &short_m), dpll_sat::err_bad_model()));
+
+    let mut bad_zero = Vec::new::<i32>();
+    bad_zero.push(1); bad_zero.push(1); bad_zero.push(1); bad_zero.push(1);
+    assert(is_err_unit(dpll_sat::verify_sat_model(&cnf, &bad_zero), dpll_sat::err_bad_model()));
+
+    let mut unassigned = Vec::new::<i32>();
+    unassigned.push(0); unassigned.push(1); unassigned.push(0); unassigned.push(1);
+    assert(is_err_unit(dpll_sat::verify_sat_model(&cnf, &unassigned), dpll_sat::err_bad_model()));
+
+    let mut bad_val = Vec::new::<i32>();
+    bad_val.push(0); bad_val.push(2); bad_val.push(-1); bad_val.push(1);
+    assert(is_err_unit(dpll_sat::verify_sat_model(&cnf, &bad_val), dpll_sat::err_bad_model()));
+
+    let mut falsified = Vec::new::<i32>();
+    falsified.push(0); falsified.push(-1); falsified.push(1); falsified.push(1);
+    assert(is_err_unit(dpll_sat::verify_sat_model(&cnf, &falsified), dpll_sat::err_bad_model()));
+
+    // Empty clause -> explicit UNSAT.
+    let mut unsat_empty = must_cnf(2);
+    unsat_empty.add_empty_clause();
+    let r_ue = must_solve(&unsat_empty);
+    assert(r_ue.unsat());
+
+    // Complementary unit clauses -> UNSAT.
+    let mut unit_bad = must_cnf(1);
+    must_ok_unit(unit_bad.add_unit(1));
+    must_ok_unit(unit_bad.add_unit(-1));
+    let r_ub = must_solve(&unit_bad);
+    assert(r_ub.unsat());
+
+    // Duplicate literal `(x2 v x2)` acts as unit clause.
+    let mut dup = must_cnf(2);
+    must_ok_unit(dup.add_bin(2, 2));
+    let r_dup = must_solve(&dup);
+    assert(r_dup.sat());
+    assert(must_i32(r_dup.model_val(2)) == 1);
+    assert(r_dup.propagations() >= 1);
+
+    // Tautology `(x1 v -x1)`.
+    let mut taut = must_cnf(1);
+    must_ok_unit(taut.add_bin(1, -1));
+    let r_taut = must_solve(&taut);
+    assert(r_taut.sat());
+}
+
+fn test_dpll_instances() {
+    // 1. Pure literal elimination: all literals appear with one polarity only.
+    let mut pure = must_cnf(4);
+    must_ok_unit(pure.add_bin(1, 2));
+    must_ok_unit(pure.add_bin(1, -3));
+    must_ok_unit(pure.add_bin(2, 4));
+    must_ok_unit(pure.add_bin(-3, 4));
+    let r_pure = must_solve(&pure);
+    assert(r_pure.sat());
+    assert(r_pure.decisions() == 0);
+    assert(r_pure.pure_elims() >= 1);
+
+    // 2. Unit propagation Horn chain (8 vars) — SAT and forced UNSAT.
+    let mut horn_sat = must_cnf(8);
+    must_ok_unit(horn_sat.add_unit(1));
+    for i in 1..8 {
+        must_ok_unit(horn_sat.add_bin(0 - i, i + 1));
+    }
+    let r_hs = must_solve(&horn_sat);
+    assert(r_hs.sat());
+    assert(r_hs.decisions() == 0);
+    assert(r_hs.propagations() >= 7);
+    for i in 1..9 {
+        assert(must_i32(r_hs.model_val(i)) == 1);
+    }
+
+    must_ok_unit(horn_sat.add_unit(-8));
+    let r_hu = must_solve(&horn_sat);
+    assert(r_hu.unsat());
+    assert(r_hu.decisions() == 0);
+
+    // 3. Pigeonhole Principle: PHP(2,2) SAT, PHP(3,2) UNSAT, PHP(4,3) UNSAT.
+    let php22 = build_php(2, 2);
+    let r_p22 = must_solve(&php22);
+    assert(r_p22.sat());
+    let mut hole_used = 0;
+    for p in 0..2 {
+        let mut cnt = 0;
+        for h in 0..2 {
+            if must_i32(r_p22.model_val(p * 2 + h + 1)) == 1 {
+                cnt = cnt + 1;
+                hole_used = hole_used + (h + 1);
+            }
+        }
+        assert(cnt == 1);
+    }
+    assert(hole_used == 3); // holes 1 and 2 both used once
+
+    let php32 = build_php(3, 2);
+    let r_p32 = must_solve(&php32);
+    assert(r_p32.unsat());
+    assert(r_p32.conflicts() >= 1);
+    // Node budget exhaustion must report Err(5), never silently UNSAT.
+    assert(is_err_sat(dpll_sat::solve_with_limit(&php32, 1), dpll_sat::err_step_limit()));
+    assert(is_err_sat(dpll_sat::solve_with_limit(&php32, 0), dpll_sat::err_step_limit()));
+
+    let php43 = build_php(4, 3);
+    let r_p43 = must_solve(&php43);
+    assert(r_p43.unsat());
+    assert(r_p43.conflicts() >= 1);
+
+    // 4. Graph 3-coloring: K_3 SAT, K_4 UNSAT.
+    let k3 = build_complete_3col(3);
+    let r_k3 = must_solve(&k3);
+    assert(r_k3.sat());
+    let mut col_sum = 0;
+    for v in 0..3 {
+        let mut vc = -1;
+        for c in 0..3 {
+            if must_i32(r_k3.model_val(v * 3 + c + 1)) == 1 {
+                assert(vc == -1);
+                vc = c;
+            }
+        }
+        assert(vc >= 0);
+        col_sum = col_sum + vc;
+    }
+    assert(col_sum == 3); // colors 0, 1, 2 each used once
+
+    let k4 = build_complete_3col(4);
+    let r_k4 = must_solve(&k4);
+    assert(r_k4.unsat());
+    assert(r_k4.conflicts() >= 1);
+
+    // 5. Parity / XOR cycles: odd cycle (3) UNSAT, even cycle (4) SAT.
+    let mut xor3 = must_cnf(3);
+    add_xor(&mut xor3, 1, 2);
+    add_xor(&mut xor3, 2, 3);
+    add_xor(&mut xor3, 3, 1);
+    let r_x3 = must_solve(&xor3);
+    assert(r_x3.unsat());
+
+    let mut xor4 = must_cnf(4);
+    add_xor(&mut xor4, 1, 2);
+    add_xor(&mut xor4, 2, 3);
+    add_xor(&mut xor4, 3, 4);
+    add_xor(&mut xor4, 4, 1);
+    let r_x4 = must_solve(&xor4);
+    assert(r_x4.sat());
+    assert(must_i32(r_x4.model_val(1)) != must_i32(r_x4.model_val(2)));
+    assert(must_i32(r_x4.model_val(2)) != must_i32(r_x4.model_val(3)));
+    assert(must_i32(r_x4.model_val(3)) != must_i32(r_x4.model_val(4)));
+    assert(must_i32(r_x4.model_val(4)) != must_i32(r_x4.model_val(1)));
+
+    // 6. Complete 3-SAT over 3 variables (all 8 sign combinations) -> UNSAT.
+    let mut all3 = must_cnf(3);
+    for m in 0..8 {
+        let a = if (m & 1) != 0 { 1 } else { -1 };
+        let b = if (m & 2) != 0 { 2 } else { -2 };
+        let c = if (m & 4) != 0 { 3 } else { -3 };
+        must_ok_unit(all3.add_tri(a, b, c));
+    }
+    let r_all3 = must_solve(&all3);
+    assert(r_all3.unsat());
+    assert(r_all3.decisions() >= 1);
+
+    // 7. Balanced 6-var 3-SAT (no unit or pure literals at root) -> SAT.
+    let mut sat6 = must_cnf(6);
+    must_ok_unit(sat6.add_tri(1, 2, 3));
+    must_ok_unit(sat6.add_tri(-1, 2, 4));
+    must_ok_unit(sat6.add_tri(-2, -3, 5));
+    must_ok_unit(sat6.add_tri(3, -4, -5));
+    must_ok_unit(sat6.add_tri(4, 5, 6));
+    must_ok_unit(sat6.add_tri(-4, -6, 1));
+    must_ok_unit(sat6.add_tri(-5, 6, -2));
+    must_ok_unit(sat6.add_tri(-6, -1, -3));
+    let r_s6 = must_solve(&sat6);
+    assert(r_s6.sat());
+
+    // 8. Structured 10-var, 20-clause 3-SAT with planted witness (+1,-2,+3,+4,-5,-6,+7,-8,+9,-10).
+    let mut sat10 = must_cnf(10);
+    must_ok_unit(sat10.add_tri(1, 2, 5));
+    must_ok_unit(sat10.add_tri(-1, -2, 6));
+    must_ok_unit(sat10.add_tri(3, 8, 10));
+    must_ok_unit(sat10.add_tri(-3, 4, -7));
+    must_ok_unit(sat10.add_tri(-4, -5, 8));
+    must_ok_unit(sat10.add_tri(2, -6, 9));
+    must_ok_unit(sat10.add_tri(5, 7, -9));
+    must_ok_unit(sat10.add_tri(6, 8, -10));
+    must_ok_unit(sat10.add_tri(-7, 9, 10));
+    must_ok_unit(sat10.add_tri(1, -4, -6));
+    must_ok_unit(sat10.add_tri(-1, 3, -5));
+    must_ok_unit(sat10.add_tri(-2, -4, 7));
+    must_ok_unit(sat10.add_tri(2, 3, -8));
+    must_ok_unit(sat10.add_tri(-3, -6, -8));
+    must_ok_unit(sat10.add_tri(4, 6, 10));
+    must_ok_unit(sat10.add_tri(-5, -7, -9));
+    must_ok_unit(sat10.add_tri(5, -8, -10));
+    must_ok_unit(sat10.add_tri(1, -3, 6));
+    must_ok_unit(sat10.add_tri(-1, -7, 9));
+    must_ok_unit(sat10.add_tri(-2, 5, -10));
+    let r_s10 = must_solve(&sat10);
+    assert(r_s10.sat());
+
+    // 9. Unsatisfiable 4-var 3-SAT (no unit/pure literals at root).
+    let mut unsat4 = must_cnf(4);
+    must_ok_unit(unsat4.add_tri(1, 2, 3));
+    must_ok_unit(unsat4.add_tri(1, 2, -3));
+    must_ok_unit(unsat4.add_tri(1, -2, 3));
+    must_ok_unit(unsat4.add_tri(1, -2, -3));
+    must_ok_unit(unsat4.add_tri(-1, 2, 4));
+    must_ok_unit(unsat4.add_tri(-1, 2, -4));
+    must_ok_unit(unsat4.add_tri(-1, -2, 4));
+    must_ok_unit(unsat4.add_tri(-1, -2, -4));
+    let r_u4 = must_solve(&unsat4);
+    assert(r_u4.unsat());
+}
+
+fn dpll_stress_iter(iter: i32) {
+    if iter % 3 == 0 {
+        let php = build_php(3, 2);
+        let r = must_solve(&php);
+        assert(r.unsat());
+    } else if iter % 3 == 1 {
+        let mut cnf = must_cnf(6);
+        let flip = if (iter & 1) != 0 { 1 } else { -1 };
+        must_ok_unit(cnf.add_tri(flip, 2, 3));
+        must_ok_unit(cnf.add_tri(0 - flip, 4, -5));
+        must_ok_unit(cnf.add_tri(-2, -4, 6));
+        must_ok_unit(cnf.add_tri(-3, 5, -6));
+        must_ok_unit(cnf.add_bin(flip, 6));
+        let r = must_solve(&cnf);
+        assert(r.sat());
+    } else {
+        let mut cyc = must_cnf(3);
+        add_xor(&mut cyc, 1, 2);
+        add_xor(&mut cyc, 2, 3);
+        add_xor(&mut cyc, 3, 1);
+        let r = must_solve(&cyc);
+        assert(r.unsat());
+    }
+}
+
+fn make_signal(n: i32, seed: i32) -> fft_num::ComplexVec {
+    let mut cv = fft_num::ComplexVec::new();
+    for i in 0..n {
+        let a = (((i * 7 + seed * 3) % 13) - 6) as f64;
+        let b = (((i * 5 - seed * 2 + 11) % 11) - 5) as f64;
+        cv.push(a * 0.25, b * 0.2);
+    }
+    cv
+}
+
+fn make_real_vec(n: i32, seed: i32) -> Vec<f64> {
+    let mut v = Vec::new::<f64>();
+    for i in 0..n {
+        let a = (((i * 11 + seed * 5) % 17) - 8) as f64;
+        v.push(a * 0.125);
+    }
+    v
+}
+
+fn test_fft_guards() {
+    assert(!fft_num::is_pow2(-4));
+    assert(!fft_num::is_pow2(0));
+    assert(fft_num::is_pow2(1));
+    assert(fft_num::is_pow2(2));
+    assert(!fft_num::is_pow2(3));
+    assert(fft_num::is_pow2(4));
+    assert(!fft_num::is_pow2(6));
+    assert(fft_num::is_pow2(64));
+    assert(!fft_num::is_pow2(100));
+    assert(fft_num::is_pow2(1024));
+
+    assert(must_i32(fft_num::next_pow2(0)) == 1);
+    assert(must_i32(fft_num::next_pow2(1)) == 1);
+    assert(must_i32(fft_num::next_pow2(5)) == 8);
+    assert(must_i32(fft_num::next_pow2(8)) == 8);
+    assert(must_i32(fft_num::next_pow2(19)) == 32);
+    assert(is_err_i32(fft_num::next_pow2(-1), fft_num::err_invalid_arg()));
+
+    // Non-power-of-2 rejections: 0, 3, 5, 6, 7.
+    let bad_sizes = [0, 3, 5, 6, 7];
+    for idx in 0..5 {
+        let sz = bad_sizes[idx];
+        let cv = must_cv(fft_num::ComplexVec::zeros(sz));
+        assert(is_err_cv(fft_num::fft(&cv), fft_num::err_not_pow2()));
+        assert(is_err_cv(fft_num::ifft(&cv), fft_num::err_not_pow2()));
+    }
+
+    // Mismatched real/imag vectors.
+    let mut r3 = Vec::new::<f64>();
+    r3.push(1.0); r3.push(2.0); r3.push(3.0);
+    let mut i2 = Vec::new::<f64>();
+    i2.push(0.0); i2.push(0.0);
+    assert(is_err_cv(fft_num::fft_vecs(&r3, &i2), fft_num::err_len_mismatch()));
+    assert(is_err_cv(fft_num::ifft_vecs(&r3, &i2), fft_num::err_len_mismatch()));
+    assert(is_err_cv(fft_num::ComplexVec::from_vecs(r3, i2), fft_num::err_len_mismatch()));
+
+    // Bounds & eps checks.
+    let mut one = must_cv(fft_num::ComplexVec::zeros(2));
+    assert(is_err_unit(one.set(-1, 1.0, 0.0), fft_num::err_invalid_arg()));
+    assert(is_err_unit(one.set(2, 1.0, 0.0), fft_num::err_invalid_arg()));
+    let empty_f = Vec::new::<f64>();
+    assert(is_err_f64vec(fft_num::convolve_fft(&empty_f, &empty_f), fft_num::err_invalid_arg()));
+    assert(!one.approx_eq(&one, -0.001));
+    let two = must_cv(fft_num::ComplexVec::zeros(4));
+    assert(!one.approx_eq(&two, 1.0));
+}
+
+fn test_fft_analytical_and_theorems() {
+    let eps = 0.000000001; // 1e-9
+    let pi = 3.14159265358979323846;
+
+    // 1. N = 1 identity.
+    let mut x1 = fft_num::ComplexVec::new();
+    x1.push(3.5, -2.0);
+    let fx1 = must_cv(fft_num::fft(&x1));
+    assert(fx1.approx_eq(&x1, eps));
+    let rx1 = must_cv(fft_num::ifft(&fx1));
+    assert(rx1.approx_eq(&x1, eps));
+
+    // 2. N = 4 hand-computed vector: [1, 2, 3, 4] -> [10, -2+2i, -2, -2-2i].
+    let mut x4 = fft_num::ComplexVec::new();
+    x4.push(1.0, 0.0); x4.push(2.0, 0.0); x4.push(3.0, 0.0); x4.push(4.0, 0.0);
+    let fx4 = must_cv(fft_num::fft(&x4));
+    let mut want4 = fft_num::ComplexVec::new();
+    want4.push(10.0, 0.0); want4.push(-2.0, 2.0); want4.push(-2.0, 0.0); want4.push(-2.0, -2.0);
+    assert(fx4.approx_eq(&want4, eps));
+
+    // 3. N = 8 unit impulse -> all bins 1 + 0i.
+    let mut imp = must_cv(fft_num::ComplexVec::zeros(8));
+    must_ok_unit(imp.set(0, 1.0, 0.0));
+    let fimp = must_cv(fft_num::fft(&imp));
+    for k in 0..8 {
+        assert(approx_f64(must_f64(fimp.re_at(k)), 1.0, eps));
+        assert(approx_f64(must_f64(fimp.im_at(k)), 0.0, eps));
+    }
+
+    // 4. N = 8 DC constant 3.0 -> bin 0 = 24, rest = 0.
+    let mut dc = fft_num::ComplexVec::new();
+    for _ in 0..8 { dc.push(3.0, 0.0); }
+    let fdc = must_cv(fft_num::fft(&dc));
+    assert(approx_f64(must_f64(fdc.re_at(0)), 24.0, eps));
+    assert(approx_f64(must_f64(fdc.im_at(0)), 0.0, eps));
+    for k in 1..8 {
+        assert(approx_f64(must_f64(fdc.re_at(k)), 0.0, eps));
+        assert(approx_f64(must_f64(fdc.im_at(k)), 0.0, eps));
+    }
+
+    // 5. N = 8 pure cosine bin 2: cos(2*pi*2*n/8) -> X[2]=4, X[6]=4.
+    let mut csig = fft_num::ComplexVec::new();
+    for n in 0..8 {
+        csig.push(f64_cos(2.0 * pi * 2.0 * (n as f64) / 8.0), 0.0);
+    }
+    let fcs = must_cv(fft_num::fft(&csig));
+    for k in 0..8 {
+        let wr = if k == 2 || k == 6 { 4.0 } else { 0.0 };
+        assert(approx_f64(must_f64(fcs.re_at(k)), wr, eps));
+        assert(approx_f64(must_f64(fcs.im_at(k)), 0.0, eps));
+    }
+
+    // 6. N = 8 pure sine bin 1: sin(2*pi*1*n/8) -> X[1]=-4i, X[7]=+4i.
+    let mut ssig = fft_num::ComplexVec::new();
+    for n in 0..8 {
+        ssig.push(f64_sin(2.0 * pi * (n as f64) / 8.0), 0.0);
+    }
+    let fss = must_cv(fft_num::fft(&ssig));
+    for k in 0..8 {
+        let wi = if k == 1 { -4.0 } else if k == 7 { 4.0 } else { 0.0 };
+        assert(approx_f64(must_f64(fss.re_at(k)), 0.0, eps));
+        assert(approx_f64(must_f64(fss.im_at(k)), wi, eps));
+    }
+
+    // 7. N = 8 pure complex exponential exp(+i*2*pi*3*n/8) -> X[3]=8.
+    let mut esig = fft_num::ComplexVec::new();
+    for n in 0..8 {
+        let th = 2.0 * pi * 3.0 * (n as f64) / 8.0;
+        esig.push(f64_cos(th), f64_sin(th));
+    }
+    let fes = must_cv(fft_num::fft(&esig));
+    for k in 0..8 {
+        let wr = if k == 3 { 8.0 } else { 0.0 };
+        assert(approx_f64(must_f64(fes.re_at(k)), wr, eps));
+        assert(approx_f64(must_f64(fes.im_at(k)), 0.0, eps));
+    }
+
+    // 8. Cross-check against O(N^2) naive DFT for N = 1, 2, 4, 8, 16, 32, 64.
+    let dft_sizes = [1, 2, 4, 8, 16, 32, 64];
+    for idx in 0..7 {
+        let n = dft_sizes[idx];
+        let x = make_signal(n, idx + 1);
+        let xf = must_cv(fft_num::fft(&x));
+        let xd = must_cv(fft_num::dft_naive(&x, false));
+        assert(xf.approx_eq(&xd, eps));
+        let inv_f = must_cv(fft_num::ifft(&xf));
+        let inv_d = must_cv(fft_num::dft_naive(&xf, true));
+        assert(inv_f.approx_eq(&inv_d, eps));
+        assert(inv_f.approx_eq(&x, eps));
+    }
+
+    // 9. Round-trip + Parseval's energy theorem across N = 4..256.
+    let p_sizes = [4, 8, 16, 32, 64, 128, 256];
+    for idx in 0..7 {
+        let n = p_sizes[idx];
+        let x = make_signal(n, idx + 11);
+        let fx = must_cv(fft_num::fft(&x));
+        let rt = must_cv(fft_num::ifft(&fx));
+        assert(rt.approx_eq(&x, eps));
+        let fx_inv = must_cv(fft_num::ifft(&fx));
+        let rt2 = must_cv(fft_num::fft(&fx_inv));
+        assert(rt2.approx_eq(&fx, eps));
+        let ex = x.energy();
+        let ef = fx.energy() / (n as f64);
+        assert(approx_f64(ex, ef, eps));
+    }
+
+    // 10. Linearity: FFT(2.5*x - 1.25*y) ~= 2.5*FFT(x) - 1.25*FFT(y).
+    let lx = make_signal(16, 3);
+    let ly = make_signal(16, 9);
+    let mut comb = fft_num::ComplexVec::new();
+    for i in 0..16 {
+        let xr = must_f64(lx.re_at(i));
+        let xi = must_f64(lx.im_at(i));
+        let yr = must_f64(ly.re_at(i));
+        let yi = must_f64(ly.im_at(i));
+        comb.push(2.5 * xr - 1.25 * yr, 2.5 * xi - 1.25 * yi);
+    }
+    let fcomb = must_cv(fft_num::fft(&comb));
+    let flx = must_cv(fft_num::fft(&lx));
+    let fly = must_cv(fft_num::fft(&ly));
+    let mut want_comb = fft_num::ComplexVec::new();
+    for i in 0..16 {
+        let xr = must_f64(flx.re_at(i));
+        let xi = must_f64(flx.im_at(i));
+        let yr = must_f64(fly.re_at(i));
+        let yi = must_f64(fly.im_at(i));
+        want_comb.push(2.5 * xr - 1.25 * yr, 2.5 * xi - 1.25 * yi);
+    }
+    assert(fcomb.approx_eq(&want_comb, eps));
+
+    // 11. Convolution theorem: polynomial multiplication + general lengths + circular.
+    let mut p1 = Vec::new::<f64>();
+    p1.push(1.0); p1.push(2.0); p1.push(3.0);
+    let mut p2 = Vec::new::<f64>();
+    p2.push(4.0); p2.push(5.0); p2.push(6.0); p2.push(7.0);
+    let mut want_poly = Vec::new::<f64>();
+    want_poly.push(4.0); want_poly.push(13.0); want_poly.push(28.0);
+    want_poly.push(34.0); want_poly.push(32.0); want_poly.push(21.0);
+    let c_fft = must_f64vec(fft_num::convolve_fft(&p1, &p2));
+    let c_nav = must_f64vec(fft_num::convolve_naive(&p1, &p2));
+    assert(fft_num::vec_approx_eq(&c_fft, &want_poly, eps));
+    assert(fft_num::vec_approx_eq(&c_fft, &c_nav, eps));
+
+    let a13 = make_real_vec(13, 2);
+    let b19 = make_real_vec(19, 5);
+    let cf_13_19 = must_f64vec(fft_num::convolve_fft(&a13, &b19));
+    let cn_13_19 = must_f64vec(fft_num::convolve_naive(&a13, &b19));
+    assert(cf_13_19.len() == 31);
+    assert(fft_num::vec_approx_eq(&cf_13_19, &cn_13_19, eps));
+
+    let mut s1 = Vec::new::<f64>();
+    s1.push(3.0);
+    let b6 = make_real_vec(6, 1);
+    let cf_1_6 = must_f64vec(fft_num::convolve_fft(&s1, &b6));
+    let cn_1_6 = must_f64vec(fft_num::convolve_naive(&s1, &b6));
+    assert(fft_num::vec_approx_eq(&cf_1_6, &cn_1_6, eps));
+
+    // Circular convolution theorem for N = 8 and N = 16.
+    let circ_sizes = [8, 16];
+    for idx in 0..2 {
+        let cn = circ_sizes[idx];
+        let ca = make_real_vec(cn, idx + 4);
+        let cb = make_real_vec(cn, idx + 7);
+        let cwant = must_f64vec(fft_num::circular_convolve_naive(&ca, &cb));
+        let cv_a = fft_num::ComplexVec::from_real(&ca);
+        let cv_b = fft_num::ComplexVec::from_real(&cb);
+        let fa = must_cv(fft_num::fft(&cv_a));
+        let fb = must_cv(fft_num::fft(&cv_b));
+        let prod = must_cv(fft_num::pointwise_mul(&fa, &fb));
+        let cgot = must_cv(fft_num::ifft(&prod));
+        for k in 0..cn {
+            assert(approx_f64(must_f64(cgot.re_at(k)), cwant[k], eps));
+            assert(approx_f64(must_f64(cgot.im_at(k)), 0.0, eps));
+        }
+    }
+}
+
+fn fft_stress_iter(iter: i32) {
+    let eps = 0.000000001;
+    let sz_choice = iter % 4;
+    let n = if sz_choice == 0 { 8 } else if sz_choice == 1 { 16 } else if sz_choice == 2 { 32 } else { 64 };
+    let x = make_signal(n, iter);
+    let fx = must_cv(fft_num::fft(&x));
+    let rt = must_cv(fft_num::ifft(&fx));
+    assert(rt.approx_eq(&x, eps));
+    assert(approx_f64(x.energy(), fx.energy() / (n as f64), eps));
+
+    let la = 3 + (iter % 5);
+    let lb = 4 + (iter % 6);
+    let va = make_real_vec(la, iter + 1);
+    let vb = make_real_vec(lb, iter + 3);
+    let cf = must_f64vec(fft_num::convolve_fft(&va, &vb));
+    let cn = must_f64vec(fft_num::convolve_naive(&va, &vb));
+    assert(fft_num::vec_approx_eq(&cf, &cn, eps));
+}
+
+fn main() -> i32 {
+    test_dpll_validation();
+    test_dpll_instances();
+    for iter in 0..100 {
+        dpll_stress_iter(iter);
+    }
+
+    test_fft_guards();
+    test_fft_analytical_and_theorems();
+    for iter in 0..100 {
+        fft_stress_iter(iter);
+    }
+
+    print_str("ADV_MATH_TEST PASS\n");
+    0
+}

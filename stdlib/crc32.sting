@@ -1,0 +1,105 @@
+// stdlib/crc32.sting
+// Pure-Sting IEEE 802.3 reflected CRC-32 checksum (polynomial 0xEDB88320).
+// Zero dependencies. Pure M80/M81 baseline (no M83 builtins required).
+// Canonical vector: crc32("123456789") == 0xCBF43926, crc32("") == 0x00000000.
+//
+// Error codes (`Result<u32, i32>`):
+//   4 = ERR_BAD_RANGE  (NULL str, negative index, end < start, or end > len)
+//   5 = ERR_BUF_FAILED (invalid/stale Buf handle or negative read)
+
+pub fn err_bad_range() -> i32 { 4 }
+pub fn err_buf_failed() -> i32 { 5 }
+
+// Returns the initial IEEE 802.3 CRC-32 accumulator state (`0xFFFFFFFF`).
+pub fn crc32_init() -> u32 {
+    let init: u32 = 0xFFFFFFFF;
+    init
+}
+
+// Updates `crc` with the low 8 bits of `byte`.
+pub fn crc32_update_byte(crc: u32, byte: i32) -> u32 {
+    let poly: u32 = 0xEDB88320;
+    let one: u32 = 1;
+    let zero: u32 = 0;
+    let mask8: u32 = 0xFF;
+    let mut c: u32 = crc ^ ((byte as u32) & mask8);
+    for _ in 0..8 {
+        if (c & one) != zero {
+            c = (c >> one) ^ poly;
+        } else {
+            c = c >> one;
+        }
+    }
+    c
+}
+
+// Finalizes a streaming IEEE 802.3 CRC-32 accumulator (`crc ^ 0xFFFFFFFF`).
+pub fn crc32_finish(crc: u32) -> u32 {
+    let mask: u32 = 0xFFFFFFFF;
+    crc ^ mask
+}
+
+// Updates `crc` with all bytes of NUL-terminated `src`.
+// If `src` is NULL (`str_len(src) < 0`), returns `crc` unchanged.
+pub fn crc32_update_str(crc: u32, src: str) -> u32 {
+    let n = str_len(src);
+    if n < 0 { return crc; }
+    let mut c: u32 = crc;
+    for i in 0..n {
+        let b = str_byte(src, i);
+        if b < 0 { return c; }
+        c = crc32_update_byte(c, b);
+    }
+    c
+}
+
+// Updates `crc` with half-open byte slice `src[start..end]`.
+pub fn crc32_update_str_range(crc: u32, src: str, start: i32, end: i32) -> Result<u32, i32> {
+    let n = str_len(src);
+    if n < 0 || start < 0 || end < start || end > n { return Err(4); }
+    let mut c: u32 = crc;
+    for i in start..end {
+        let b = str_byte(src, i);
+        if b < 0 { return Err(4); }
+        c = crc32_update_byte(c, b);
+    }
+    Ok(c)
+}
+
+// Updates `crc` with all bytes of binary-safe `src`.
+pub fn crc32_update_buf(crc: u32, src: Buf) -> Result<u32, i32> {
+    let n = src.len();
+    if n < 0 { return Err(5); }
+    let mut c: u32 = crc;
+    for i in 0..n {
+        let b = src.get(i);
+        if b < 0 { return Err(5); }
+        c = crc32_update_byte(c, b);
+    }
+    Ok(c)
+}
+
+// Updates `crc` with half-open byte slice `src[start..end]`.
+pub fn crc32_update_buf_range(crc: u32, src: Buf, start: i32, end: i32) -> Result<u32, i32> {
+    let n = src.len();
+    if n < 0 { return Err(5); }
+    if start < 0 || end < start || end > n { return Err(4); }
+    let mut c: u32 = crc;
+    for i in start..end {
+        let b = src.get(i);
+        if b < 0 { return Err(5); }
+        c = crc32_update_byte(c, b);
+    }
+    Ok(c)
+}
+
+// One-shot IEEE 802.3 CRC-32 over NUL-terminated `src`.
+pub fn crc32(src: str) -> u32 {
+    crc32_finish(crc32_update_str(crc32_init(), src))
+}
+
+// One-shot IEEE 802.3 CRC-32 over binary-safe `src`.
+pub fn crc32_buf(src: Buf) -> Result<u32, i32> {
+    let c = crc32_update_buf(crc32_init(), src)?;
+    Ok(crc32_finish(c))
+}

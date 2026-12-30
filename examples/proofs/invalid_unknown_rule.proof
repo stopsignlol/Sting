@@ -1,0 +1,8 @@
+# M4 proof fixture: certificate binding is correct, but the step names a rule
+# the checker does not implement.
+# Expected outcome: invalid-certificate (unknown rule)
+proposition: x + 0 = x
+types: x: int
+certificate: 33fb91832da8321111f1dc28b271da8d98a2702083b8a40fc71512877799a127
+steps:
+  s1: x + 0 = x by magic

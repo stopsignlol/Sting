@@ -1,0 +1,373 @@
+// stdlib/json.sting
+// Pure-Sting strict RFC 8259 JSON validator and structural statistics parser.
+// Zero dependencies. Enforces RFC 3629 UTF-8, exact escapes with UTF-16
+// surrogate-pair checks, strict numbers, exact literals, no trailing commas,
+// no trailing garbage, and bounded nesting depth (`max_depth`).
+//
+// Error codes (`Result<JsonStats, i32>`):
+//    1 = ERR_INVALID_UTF8      (NULL pointer or invalid RFC 3629 UTF-8)
+//    2 = ERR_UNEXPECTED_EOF    (empty input or truncated value/container)
+//    3 = ERR_UNEXPECTED_CHAR   (unexpected byte or non-RFC-8259 whitespace)
+//    4 = ERR_TRAILING_GARBAGE  (non-whitespace byte after root JSON value)
+//    5 = ERR_MAX_DEPTH         (nesting depth > max_depth or max_depth < 0)
+//    6 = ERR_INVALID_STRING    (unescaped control byte < 0x20 or missing '"')
+//    7 = ERR_INVALID_ESCAPE    (invalid backslash escape or \uXXXX hex)
+//    8 = ERR_INVALID_SURROGATE (lone high or low UTF-16 surrogate escape)
+//    9 = ERR_INVALID_NUMBER    (leading zero, leading '+', missing digits)
+//   10 = ERR_INVALID_LITERAL   (malformed true / false / null)
+//   11 = ERR_TRAILING_COMMA    (trailing comma in object or array)
+//   12 = ERR_EXPECTED_COLON    (missing ':' after object key)
+//   13 = ERR_EXPECTED_KEY      (object member key is not a string)
+
+pub struct JsonStats {
+    values: i32,
+    objects: i32,
+    arrays: i32,
+    strings: i32,
+    numbers: i32,
+    bools: i32,
+    nulls: i32,
+    max_depth_seen: i32,
+}
+
+struct Parser {
+    src: str,
+    len: i32,
+    pos: i32,
+    depth: i32,
+    max_depth: i32,
+    values: i32,
+    objects: i32,
+    arrays: i32,
+    strings: i32,
+    numbers: i32,
+    bools: i32,
+    nulls: i32,
+    max_depth_seen: i32,
+}
+
+fn hex_val(b: i32) -> i32 {
+    if b >= 48 && b <= 57 { return b - 48; }         // '0'..'9'
+    if b >= 65 && b <= 70 { return 10 + (b - 65); }  // 'A'..'F'
+    if b >= 97 && b <= 102 { return 10 + (b - 97); } // 'a'..'f'
+    -1
+}
+
+fn is_ws(b: i32) -> i32 {
+    if b == 32 || b == 9 || b == 10 || b == 13 { 1 } else { 0 }
+}
+
+fn is_digit(b: i32) -> i32 {
+    if b >= 48 && b <= 57 { 1 } else { 0 }
+}
+
+fn skip_ws(p: &mut Parser) {
+    while p.pos < p.len && (is_ws(str_byte(p.src, p.pos)) != 0) {
+        p.pos += 1;
+    }
+}
+
+fn parse_u4(p: &mut Parser) -> Result<i32, i32> {
+    if p.pos + 4 > p.len { return Err(7); }
+    let mut val = 0;
+    for _ in 0..4 {
+        let d = hex_val(str_byte(p.src, p.pos));
+        if d < 0 { return Err(7); }
+        val = (val << 4) | d;
+        p.pos += 1;
+    }
+    Ok(val)
+}
+
+fn parse_string(p: &mut Parser) -> Result<(), i32> {
+    if p.pos >= p.len { return Err(2); }
+    if str_byte(p.src, p.pos) != 34 { return Err(3); } // '"'
+    p.pos += 1;
+    while p.pos < p.len {
+        let b = str_byte(p.src, p.pos);
+        if b == 34 { // closing '"'
+            p.pos += 1;
+            return Ok(());
+        }
+        if b < 32 { // unescaped control character U+0000..U+001F
+            return Err(6);
+        }
+        if b == 92 { // '\'
+            p.pos += 1;
+            if p.pos >= p.len { return Err(2); }
+            let esc = str_byte(p.src, p.pos);
+            if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+                // \" \\ \/ \b \f \n \r \t
+                p.pos += 1;
+            } else if esc == 117 { // 'u'
+                p.pos += 1;
+                let cp = parse_u4(p)?;
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    // High surrogate: must be immediately followed by \uDC00..\uDFFF.
+                    if p.pos + 6 > p.len { return Err(8); }
+                    if str_byte(p.src, p.pos) != 92 || str_byte(p.src, p.pos + 1) != 117 {
+                        return Err(8);
+                    }
+                    p.pos += 2;
+                    let low = parse_u4(p)?;
+                    if low < 0xDC00 || low > 0xDFFF {
+                        return Err(8);
+                    }
+                } else if cp >= 0xDC00 && cp <= 0xDFFF {
+                    // Lone low surrogate is forbidden.
+                    return Err(8);
+                }
+            } else {
+                return Err(7);
+            }
+        } else {
+            p.pos += 1;
+        }
+    }
+    Err(6)
+}
+
+fn parse_number(p: &mut Parser) -> Result<(), i32> {
+    if p.pos >= p.len { return Err(2); }
+    // Optional leading '-' (leading '+' is strictly rejected).
+    if str_byte(p.src, p.pos) == 45 {
+        p.pos += 1;
+        if p.pos >= p.len { return Err(9); }
+    }
+    // Integer part: '0' | [1-9][0-9]*
+    let first = str_byte(p.src, p.pos);
+    if first == 48 { // '0'
+        p.pos += 1;
+        if p.pos < p.len && (is_digit(str_byte(p.src, p.pos)) != 0) {
+            return Err(9); // leading zero forbidden by RFC 8259
+        }
+    } else if first >= 49 && first <= 57 { // '1'..'9'
+        p.pos += 1;
+        while p.pos < p.len && (is_digit(str_byte(p.src, p.pos)) != 0) {
+            p.pos += 1;
+        }
+    } else {
+        return Err(9);
+    }
+    // Optional fraction part: '.' [0-9]+
+    if p.pos < p.len && str_byte(p.src, p.pos) == 46 {
+        p.pos += 1;
+        if p.pos >= p.len || (!is_digit(str_byte(p.src, p.pos)) != 0) {
+            return Err(9);
+        }
+        while p.pos < p.len && (is_digit(str_byte(p.src, p.pos)) != 0) {
+            p.pos += 1;
+        }
+    }
+    // Optional exponent part: ('e' | 'E') ('+' | '-')? [0-9]+
+    if p.pos < p.len {
+        let e = str_byte(p.src, p.pos);
+        if e == 101 || e == 69 {
+            p.pos += 1;
+            if p.pos >= p.len { return Err(9); }
+            let sign = str_byte(p.src, p.pos);
+            if sign == 43 || sign == 45 {
+                p.pos += 1;
+                if p.pos >= p.len { return Err(9); }
+            }
+            if !is_digit(str_byte(p.src, p.pos)) { return Err(9); }
+            while p.pos < p.len && (is_digit(str_byte(p.src, p.pos)) != 0) {
+                p.pos += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn match_literal(p: &mut Parser, lit: str) -> Result<(), i32> {
+    let n = str_len(lit);
+    if p.pos + n > p.len { return Err(10); }
+    for i in 0..n {
+        if str_byte(p.src, p.pos + i) != str_byte(lit, i) {
+            return Err(10);
+        }
+    }
+    p.pos += n;
+    Ok(())
+}
+
+fn enter_container(p: &mut Parser) -> Result<(), i32> {
+    p.depth += 1;
+    if p.depth > p.max_depth {
+        return Err(5);
+    }
+    if p.depth > p.max_depth_seen {
+        p.max_depth_seen = p.depth;
+    }
+    Ok(())
+}
+
+fn parse_array(p: &mut Parser) -> Result<(), i32> {
+    enter_container(p)?;
+    p.pos += 1; // skip '['
+    skip_ws(p);
+    if p.pos >= p.len { return Err(2); }
+    if str_byte(p.src, p.pos) == 93 { // ']'
+        p.pos += 1;
+        p.depth -= 1;
+        return Ok(());
+    }
+    while true {
+        parse_value(p)?;
+        skip_ws(p);
+        if p.pos >= p.len { return Err(2); }
+        let sep = str_byte(p.src, p.pos);
+        if sep == 93 { // ']'
+            p.pos += 1;
+            p.depth -= 1;
+            return Ok(());
+        }
+        if sep == 44 { // ','
+            p.pos += 1;
+            skip_ws(p);
+            if p.pos >= p.len { return Err(2); }
+            if str_byte(p.src, p.pos) == 93 {
+                return Err(11); // trailing comma
+            }
+        } else {
+            return Err(3);
+        }
+    }
+    Err(2)
+}
+
+fn parse_object(p: &mut Parser) -> Result<(), i32> {
+    enter_container(p)?;
+    p.pos += 1; // skip '{'
+    skip_ws(p);
+    if p.pos >= p.len { return Err(2); }
+    if str_byte(p.src, p.pos) == 125 { // '}'
+        p.pos += 1;
+        p.depth -= 1;
+        return Ok(());
+    }
+    while true {
+        if str_byte(p.src, p.pos) != 34 {
+            return Err(13); // object key must be a string
+        }
+        parse_string(p)?;
+        skip_ws(p);
+        if p.pos >= p.len { return Err(2); }
+        if str_byte(p.src, p.pos) != 58 { // ':'
+            return Err(12);
+        }
+        p.pos += 1;
+        skip_ws(p);
+        parse_value(p)?;
+        skip_ws(p);
+        if p.pos >= p.len { return Err(2); }
+        let sep = str_byte(p.src, p.pos);
+        if sep == 125 { // '}'
+            p.pos += 1;
+            p.depth -= 1;
+            return Ok(());
+        }
+        if sep == 44 { // ','
+            p.pos += 1;
+            skip_ws(p);
+            if p.pos >= p.len { return Err(2); }
+            if str_byte(p.src, p.pos) == 125 {
+                return Err(11); // trailing comma
+            }
+        } else {
+            return Err(3);
+        }
+    }
+    Err(2)
+}
+
+fn parse_value(p: &mut Parser) -> Result<(), i32> {
+    skip_ws(p);
+    if p.pos >= p.len { return Err(2); }
+    let b = str_byte(p.src, p.pos);
+    if b == 123 { // '{'
+        p.objects += 1;
+        p.values += 1;
+        parse_object(p)?;
+        return Ok(());
+    }
+    if b == 91 { // '['
+        p.arrays += 1;
+        p.values += 1;
+        parse_array(p)?;
+        return Ok(());
+    }
+    if b == 34 { // '"'
+        p.strings += 1;
+        p.values += 1;
+        parse_string(p)?;
+        return Ok(());
+    }
+    if b == 116 { // 't'
+        match_literal(p, "true")?;
+        p.bools += 1;
+        p.values += 1;
+        return Ok(());
+    }
+    if b == 102 { // 'f'
+        match_literal(p, "false")?;
+        p.bools += 1;
+        p.values += 1;
+        return Ok(());
+    }
+    if b == 110 { // 'n'
+        match_literal(p, "null")?;
+        p.nulls += 1;
+        p.values += 1;
+        return Ok(());
+    }
+    if b == 45 || (is_digit(b) != 0) {
+        parse_number(p)?;
+        p.numbers += 1;
+        p.values += 1;
+        return Ok(());
+    }
+    Err(3)
+}
+
+// Validates `src` against strict RFC 8259 JSON grammar with bounded container nesting.
+// Returns `JsonStats` on success or an error code in 1..=13 on failure.
+pub fn validate_json(src: str, max_depth: i32) -> Result<JsonStats, i32> {
+    if max_depth < 0 { return Err(5); }
+    let n = str_len(src);
+    if n < 0 { return Err(1); }
+    if !str_is_utf8(src) { return Err(1); }
+
+    let mut p = Parser {
+        src,
+        len: n,
+        pos: 0,
+        depth: 0,
+        max_depth,
+        values: 0,
+        objects: 0,
+        arrays: 0,
+        strings: 0,
+        numbers: 0,
+        bools: 0,
+        nulls: 0,
+        max_depth_seen: 0,
+    };
+
+    skip_ws(&mut p);
+    if p.pos >= p.len { return Err(2); }
+    parse_value(&mut p)?;
+    skip_ws(&mut p);
+    if p.pos != p.len { return Err(4); }
+
+    Ok(JsonStats {
+        values: p.values,
+        objects: p.objects,
+        arrays: p.arrays,
+        strings: p.strings,
+        numbers: p.numbers,
+        bools: p.bools,
+        nulls: p.nulls,
+        max_depth_seen: p.max_depth_seen,
+    })
+}

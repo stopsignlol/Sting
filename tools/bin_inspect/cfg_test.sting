@@ -1,0 +1,344 @@
+// tools/bin_inspect/cfg_test.sting
+// Test harness for tools/bin_inspect/wasm_disasm_cfg.sting.
+// Exercises straight-line, if/else diamond, loop-with-break, br_table,
+// unreachable tail, SLEB128 boundaries, malformed/unbalanced fixtures,
+// text/DOT CFG dumps, and a 100-iter stress loop with defer { b.free(); }.
+// Pure M80/M81 baseline (no M83 builtins). Pure ASCII source.
+
+mod wasm_disasm_cfg;
+
+fn empty_cfg() -> wasm_disasm_cfg::WasmCfg {
+    wasm_disasm_cfg::WasmCfg {
+        op_off: Vec::new::<i32>(),
+        op_code: Vec::new::<i32>(),
+        op_imm: Vec::new::<i32>(),
+        op_aux: Vec::new::<i32>(),
+        op_aux2: Vec::new::<i32>(),
+        br_targets: Vec::new::<i32>(),
+        bb_start: Vec::new::<i32>(),
+        bb_end: Vec::new::<i32>(),
+        bb_edge_head: Vec::new::<i32>(),
+        bb_edge_count: Vec::new::<i32>(),
+        bb_reachable: Vec::new::<i32>(),
+        edges_from: Vec::new::<i32>(),
+        edges_to: Vec::new::<i32>(),
+        num_instrs: 0,
+        num_blocks: 0,
+        num_edges: 0,
+        unreachable_blocks: 0,
+        cyclomatic: 0,
+    }
+}
+
+fn cfg_err(r: Result<wasm_disasm_cfg::WasmCfg, i32>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn must_cfg(r: Result<wasm_disasm_cfg::WasmCfg, i32>) -> wasm_disasm_cfg::WasmCfg {
+    assert(r.is_ok());
+    r.unwrap_or(empty_cfg())
+}
+
+fn test_contains(hay: str, needle: str) -> i32 {
+    let hn: i32 = str_len(hay);
+    let nn: i32 = str_len(needle);
+    if nn == 0 { return 1; }
+    if nn > hn { return 0; }
+    let mut i: i32 = 0;
+    while i <= hn - nn {
+        let mut ok: i32 = 1;
+        let mut j: i32 = 0;
+        while j < nn {
+            if str_byte(hay, i + j) != str_byte(needle, j) {
+                ok = 0;
+                break;
+            }
+            j += 1;
+        }
+        if ok == 1 { return 1; }
+        i += 1;
+    }
+    0
+}
+
+fn has_edge(cfg: &wasm_disasm_cfg::WasmCfg, src: i32, dst: i32) -> i32 {
+    let eh: i32 = cfg.bb_edge_head[src];
+    let ec: i32 = cfg.bb_edge_count[src];
+    let mut k: i32 = 0;
+    while k < ec {
+        if cfg.edges_to[eh + k] == dst { return 1; }
+        k += 1;
+    }
+    0
+}
+
+fn test_straight_line() {
+    // local.get 0; i32.const -5; i32.add; local.tee 0; i32.const 2; i32.mul; end
+    let b = buf_new(32);
+    defer { b.free(); }
+    assert(b.push(0x20) >= 0); assert(b.push(0) >= 0);
+    assert(b.push(0x41) >= 0); assert(b.push(0x7B) >= 0); // SLEB128(-5)
+    assert(b.push(0x6A) >= 0);
+    assert(b.push(0x22) >= 0); assert(b.push(0) >= 0);
+    assert(b.push(0x41) >= 0); assert(b.push(2) >= 0);
+    assert(b.push(0x6C) >= 0);
+    assert(b.push(0x0B) >= 0);
+
+    let cfg = must_cfg(wasm_disasm_cfg::decode_wasm_cfg(b, 0, b.len()));
+    assert(cfg.num_instrs == 7);
+    assert(cfg.op_imm[1] == -5);
+    assert(cfg.num_blocks == 1 && cfg.num_edges == 0);
+    assert(cfg.unreachable_blocks == 0 && cfg.cyclomatic == 1);
+
+    let mut txt = String::new();
+    wasm_disasm_cfg::format_cfg_text(&cfg, &mut txt);
+    assert(test_contains(txt.as_str(), "i32.const -5") == 1);
+    assert(test_contains(txt.as_str(), "cc=1") == 1);
+}
+
+fn test_if_else_diamond() {
+    // local.get 0; i32.const 10; i32.lt_s;
+    // if (i32) { i32.const 1 } else { i32.const 2 } end; end
+    let b = buf_new(32);
+    defer { b.free(); }
+    assert(b.push(0x20) >= 0); assert(b.push(0) >= 0);
+    assert(b.push(0x41) >= 0); assert(b.push(10) >= 0);
+    assert(b.push(0x48) >= 0); // i32.lt_s
+    assert(b.push(0x04) >= 0); assert(b.push(0x7F) >= 0); // if (result i32)
+    assert(b.push(0x41) >= 0); assert(b.push(1) >= 0);
+    assert(b.push(0x05) >= 0); // else
+    assert(b.push(0x41) >= 0); assert(b.push(2) >= 0);
+    assert(b.push(0x0B) >= 0); // end (if)
+    assert(b.push(0x0B) >= 0); // end (fn)
+
+    let cfg = must_cfg(wasm_disasm_cfg::decode_wasm_cfg(b, 0, b.len()));
+    assert(cfg.num_blocks == 4 && cfg.num_edges == 4);
+    assert(cfg.unreachable_blocks == 0 && cfg.cyclomatic == 2);
+    assert(has_edge(&cfg, 0, 1) == 1 && has_edge(&cfg, 0, 2) == 1);
+    assert(has_edge(&cfg, 1, 3) == 1 && has_edge(&cfg, 2, 3) == 1);
+
+    let mut dot = String::new();
+    wasm_disasm_cfg::format_cfg_dot(&cfg, &mut dot);
+    assert(test_contains(dot.as_str(), "BB0 -> BB1;") == 1);
+    assert(test_contains(dot.as_str(), "BB0 -> BB2;") == 1);
+    assert(test_contains(dot.as_str(), "BB1 -> BB3;") == 1);
+    assert(test_contains(dot.as_str(), "BB2 -> BB3;") == 1);
+    assert(test_contains(dot.as_str(), "dashed") == 0);
+
+    // `if` without `else`: local.get 0; if (empty) { nop } end; end
+    let bn = buf_new(16);
+    defer { bn.free(); }
+    assert(bn.push(0x20) >= 0); assert(bn.push(0) >= 0);
+    assert(bn.push(0x04) >= 0); assert(bn.push(0x40) >= 0);
+    assert(bn.push(0x01) >= 0); // nop
+    assert(bn.push(0x0B) >= 0); // end (if)
+    assert(bn.push(0x0B) >= 0); // end (fn)
+    let rn = must_cfg(wasm_disasm_cfg::decode_wasm_cfg(bn, 0, bn.len()));
+    assert(rn.num_blocks == 3 && rn.num_edges == 3);
+    assert(rn.unreachable_blocks == 0 && rn.cyclomatic == 2);
+    assert(has_edge(&rn, 0, 1) == 1 && has_edge(&rn, 0, 2) == 1 && has_edge(&rn, 1, 2) == 1);
+}
+
+fn test_loop_with_break() {
+    // block (empty)
+    //   loop (empty)
+    //     local.get 0; i32.eqz; br_if 1;
+    //     local.get 0; i32.const 1; i32.sub; local.set 0;
+    //     br 0;
+    //   end
+    // end
+    // end
+    let b = buf_new(32);
+    defer { b.free(); }
+    assert(b.push(0x02) >= 0); assert(b.push(0x40) >= 0);
+    assert(b.push(0x03) >= 0); assert(b.push(0x40) >= 0);
+    assert(b.push(0x20) >= 0); assert(b.push(0) >= 0);
+    assert(b.push(0x45) >= 0); // i32.eqz
+    assert(b.push(0x0D) >= 0); assert(b.push(1) >= 0); // br_if 1 (break block)
+    assert(b.push(0x20) >= 0); assert(b.push(0) >= 0);
+    assert(b.push(0x41) >= 0); assert(b.push(1) >= 0);
+    assert(b.push(0x6B) >= 0); // i32.sub
+    assert(b.push(0x21) >= 0); assert(b.push(0) >= 0); // local.set 0
+    assert(b.push(0x0C) >= 0); assert(b.push(0) >= 0); // br 0 (continue loop)
+    assert(b.push(0x0B) >= 0); // end loop
+    assert(b.push(0x0B) >= 0); // end block
+    assert(b.push(0x0B) >= 0); // end fn
+
+    let cfg = must_cfg(wasm_disasm_cfg::decode_wasm_cfg(b, 0, b.len()));
+    assert(cfg.num_blocks == 4 && cfg.num_edges == 4);
+    assert(cfg.unreachable_blocks == 0 && cfg.cyclomatic == 2);
+    assert(has_edge(&cfg, 0, 1) == 1);
+    assert(has_edge(&cfg, 1, 2) == 1);
+    assert(has_edge(&cfg, 1, 3) == 1);
+    assert(has_edge(&cfg, 2, 1) == 1);
+}
+
+fn test_unreachable_and_br_table() {
+    // return; i32.const 99; i32.const 1; i32.add; end
+    let bu = buf_new(16);
+    defer { bu.free(); }
+    assert(bu.push(0x0F) >= 0); // return
+    assert(bu.push(0x41) >= 0); assert(bu.push(99) >= 0);
+    assert(bu.push(0x41) >= 0); assert(bu.push(1) >= 0);
+    assert(bu.push(0x6A) >= 0);
+    assert(bu.push(0x0B) >= 0);
+
+    let ru = must_cfg(wasm_disasm_cfg::decode_wasm_cfg(bu, 0, bu.len()));
+    assert(ru.num_blocks == 2 && ru.num_edges == 0 && ru.unreachable_blocks == 1);
+    assert(ru.bb_reachable[0] == 1 && ru.bb_reachable[1] == 0);
+    let mut dot = String::new();
+    wasm_disasm_cfg::format_cfg_dot(&ru, &mut dot);
+    assert(test_contains(dot.as_str(), "BB1 [style=dashed];") == 1);
+
+    // Dead code between `br 0` and closing `end`
+    let bd = buf_new(16);
+    defer { bd.free(); }
+    assert(bd.push(0x02) >= 0); assert(bd.push(0x40) >= 0);
+    assert(bd.push(0x0C) >= 0); assert(bd.push(0) >= 0);
+    assert(bd.push(0x41) >= 0); assert(bd.push(42) >= 0); // dead
+    assert(bd.push(0x0B) >= 0);
+    assert(bd.push(0x0B) >= 0);
+
+    let rd = must_cfg(wasm_disasm_cfg::decode_wasm_cfg(bd, 0, bd.len()));
+    assert(rd.num_blocks == 3 && rd.num_edges == 2 && rd.unreachable_blocks == 1);
+    assert(rd.cyclomatic == 1);
+    assert(rd.bb_reachable[0] == 1 && rd.bb_reachable[1] == 0 && rd.bb_reachable[2] == 1);
+    assert(has_edge(&rd, 0, 2) == 1 && has_edge(&rd, 1, 2) == 1);
+
+    // br_table with duplicate targets deduplicated into 2 distinct out edges
+    // block { block { local.get 0; br_table [0, 0] default=1 } end; i32.const 7; end } end
+    let bt = buf_new(24);
+    defer { bt.free(); }
+    assert(bt.push(0x02) >= 0); assert(bt.push(0x40) >= 0);
+    assert(bt.push(0x02) >= 0); assert(bt.push(0x40) >= 0);
+    assert(bt.push(0x20) >= 0); assert(bt.push(0) >= 0);
+    assert(bt.push(0x0E) >= 0); assert(bt.push(2) >= 0);
+    assert(bt.push(0) >= 0); assert(bt.push(0) >= 0); assert(bt.push(1) >= 0);
+    assert(bt.push(0x0B) >= 0); // inner end
+    assert(bt.push(0x41) >= 0); assert(bt.push(7) >= 0);
+    assert(bt.push(0x0B) >= 0); // outer end
+    assert(bt.push(0x0B) >= 0); // fn end
+
+    let rt = must_cfg(wasm_disasm_cfg::decode_wasm_cfg(bt, 0, bt.len()));
+    assert(rt.num_blocks == 3 && rt.num_edges == 3 && rt.unreachable_blocks == 0);
+    assert(rt.cyclomatic == 2);
+    assert(has_edge(&rt, 0, 1) == 1 && has_edge(&rt, 0, 2) == 1 && has_edge(&rt, 1, 2) == 1);
+}
+
+fn test_sleb_and_errors() {
+    // SLEB128 INT32_MIN = 80 80 80 80 78; INT32_MAX = FF FF FF FF 07
+    let bs = buf_new(24);
+    defer { bs.free(); }
+    assert(bs.push(0x41) >= 0);
+    assert(bs.push(0x80) >= 0); assert(bs.push(0x80) >= 0);
+    assert(bs.push(0x80) >= 0); assert(bs.push(0x80) >= 0);
+    assert(bs.push(0x78) >= 0);
+    assert(bs.push(0x41) >= 0);
+    assert(bs.push(0xFF) >= 0); assert(bs.push(0xFF) >= 0);
+    assert(bs.push(0xFF) >= 0); assert(bs.push(0xFF) >= 0);
+    assert(bs.push(0x07) >= 0);
+    assert(bs.push(0x0B) >= 0);
+    let rs = must_cfg(wasm_disasm_cfg::decode_wasm_cfg(bs, 0, bs.len()));
+    assert(rs.op_imm[0] == (-2147483647 - 1));
+    assert(rs.op_imm[1] == 2147483647);
+
+    // Empty / invalid range -> Err(1)
+    let empty = buf_new(4);
+    defer { empty.free(); }
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(empty, 0, 0)) == 1);
+
+    // Truncated LEB -> Err(2)
+    let trunc = buf_new(4);
+    defer { trunc.free(); }
+    assert(trunc.push(0x41) >= 0); assert(trunc.push(0x80) >= 0);
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(trunc, 0, trunc.len())) == 2);
+
+    // SLEB128 5th-byte overflow (0x08 sets bit 3 without sign extend) -> Err(3)
+    let ov = buf_new(8);
+    defer { ov.free(); }
+    assert(ov.push(0x41) >= 0);
+    assert(ov.push(0x80) >= 0); assert(ov.push(0x80) >= 0);
+    assert(ov.push(0x80) >= 0); assert(ov.push(0x80) >= 0);
+    assert(ov.push(0x08) >= 0);
+    assert(ov.push(0x0B) >= 0);
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(ov, 0, ov.len())) == 3);
+
+    // Unknown opcode -> Err(4)
+    let badop = buf_new(4);
+    defer { badop.free(); }
+    assert(badop.push(0xFE) >= 0); assert(badop.push(0x0B) >= 0);
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(badop, 0, badop.len())) == 4);
+
+    // Bad blocktype -> Err(5)
+    let badbt = buf_new(4);
+    defer { badbt.free(); }
+    assert(badbt.push(0x02) >= 0); assert(badbt.push(0x11) >= 0);
+    assert(badbt.push(0x0B) >= 0); assert(badbt.push(0x0B) >= 0);
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(badbt, 0, badbt.len())) == 5);
+
+    // Missing closing end -> Err(6)
+    let miss_end = buf_new(4);
+    defer { miss_end.free(); }
+    assert(miss_end.push(0x02) >= 0); assert(miss_end.push(0x40) >= 0);
+    assert(miss_end.push(0x0B) >= 0);
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(miss_end, 0, miss_end.len())) == 6);
+
+    // Stray else without if -> Err(6)
+    let bad_else = buf_new(4);
+    defer { bad_else.free(); }
+    assert(bad_else.push(0x05) >= 0); assert(bad_else.push(0x0B) >= 0);
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(bad_else, 0, bad_else.len())) == 6);
+
+    // Duplicate else -> Err(6)
+    let dup_else = buf_new(8);
+    defer { dup_else.free(); }
+    assert(dup_else.push(0x04) >= 0); assert(dup_else.push(0x40) >= 0);
+    assert(dup_else.push(0x05) >= 0); assert(dup_else.push(0x05) >= 0);
+    assert(dup_else.push(0x0B) >= 0); assert(dup_else.push(0x0B) >= 0);
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(dup_else, 0, dup_else.len())) == 6);
+
+    // Branch depth >= stack depth -> Err(7)
+    let bad_br = buf_new(4);
+    defer { bad_br.free(); }
+    assert(bad_br.push(0x0C) >= 0); assert(bad_br.push(1) >= 0);
+    assert(bad_br.push(0x0B) >= 0);
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(bad_br, 0, bad_br.len())) == 7);
+
+    // Trailing bytes after outer fn end -> Err(8)
+    let trail = buf_new(4);
+    defer { trail.free(); }
+    assert(trail.push(0x01) >= 0); assert(trail.push(0x0B) >= 0);
+    assert(trail.push(0x01) >= 0);
+    assert(cfg_err(wasm_disasm_cfg::decode_wasm_cfg(trail, 0, trail.len())) == 8);
+}
+
+fn main() -> i32 {
+    test_straight_line();
+    test_if_else_diamond();
+    test_loop_with_break();
+    test_unreachable_and_br_table();
+    test_sleb_and_errors();
+
+    // 100-iter stress loop (> STING_BUF_MAX = 64) verifying defer { b.free(); } & auto-Drop.
+    for i in 0..100 {
+        let b = buf_new(32);
+        defer { b.free(); }
+        assert(b.push(0x20) >= 0); assert(b.push(0) >= 0);
+        assert(b.push(0x41) >= 0); assert(b.push(i % 64) >= 0);
+        assert(b.push(0x46) >= 0); // i32.eq
+        assert(b.push(0x04) >= 0); assert(b.push(0x7F) >= 0);
+        assert(b.push(0x41) >= 0); assert(b.push(1) >= 0);
+        assert(b.push(0x05) >= 0);
+        assert(b.push(0x41) >= 0); assert(b.push(0) >= 0);
+        assert(b.push(0x0B) >= 0);
+        assert(b.push(0x0B) >= 0);
+        let cfg = must_cfg(wasm_disasm_cfg::decode_wasm_cfg(b, 0, b.len()));
+        assert(cfg.num_blocks == 4 && cfg.cyclomatic == 2);
+    }
+
+    print_str("CFG_TEST PASS\n");
+    0
+}

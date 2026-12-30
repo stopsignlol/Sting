@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Sting B3 render demo</title>
+  <style>
+    * { margin: 0; padding: 0; }
+    body { margin: 12px; background-color: #f4f6fa; color: #112233; }
+    header { height: 48px; padding: 12px; background: navy; color: white; border: 3px solid #00bcd4; }
+    .card { margin: 10px 0; padding: 10px; background-color: white; border: 2px solid silver; }
+    .accent { border-color: orange; background-color: #fff8e1; }
+    #hero { border-color: red; color: maroon; }
+    p { margin: 4px 0; }
+    nav { display: none; background: magenta; }
+    .clip-outer { width: 180px; height: 40px; background: teal; border: 2px solid black; padding: 4px; }
+    .clip-inner { width: 260px; height: 60px; background: lime; color: black; }
+    footer { margin-top: 10px; padding: 6px; background: #222; color: #eee; border-top: 2px solid aqua; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Sting Browser B3</h1>
+  </header>
+  <nav>This nav is hidden</nav>
+  <div class="card">
+    <p>Plain card with inherited text color.</p>
+    <p style="color: purple; background: #e8e0ff; padding: 4px;">Inline style override!</p>
+  </div>
+  <div id="hero" class="card accent">
+    <p>ID beats class beats tag specificity.</p>
+  </div>
+  <div class="clip-outer">
+    <div class="clip-inner">Clipped nested box</div>
+  </div>
+  <footer>Rendered in pure Sting (5x7 bitmap font)</footer>
+</body>
+</html>

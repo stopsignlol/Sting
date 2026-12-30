@@ -4,12 +4,22 @@ use std::path::Path;
 
 use crate::span::{line_col, Span};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    pub label: String,
+    pub start: u32,
+    pub end: u32,
+    pub replacement: String,
+}
+
 #[derive(Debug)]
 pub struct CompileError {
     pub message: String,
     pub span: Option<Span>,
     pub file: String,
     pub src: Option<String>,
+    pub hint: Option<String>,
+    pub fix: Option<Fix>,
 }
 
 impl CompileError {
@@ -19,6 +29,8 @@ impl CompileError {
             span: Some(span),
             file: file.into(),
             src: Some(src.to_string()),
+            hint: None,
+            fix: None,
         }
     }
 
@@ -28,7 +40,19 @@ impl CompileError {
             span: None,
             file: String::new(),
             src: None,
+            hint: None,
+            fix: None,
         }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_fix(mut self, fix: Fix) -> Self {
+        self.fix = Some(fix);
+        self
     }
 
     pub fn render(&self) -> String {
@@ -57,6 +81,9 @@ impl CompileError {
                 out.push('\n');
             }
         }
+        if let Some(hint) = &self.hint {
+            out.push_str(&format!("help: {hint}\n"));
+        }
         out
     }
 
@@ -75,8 +102,22 @@ impl CompileError {
         } else {
             &self.file
         };
+        let hint_field = match &self.hint {
+            Some(h) => format!(",\"hint\":{}", json_string(h)),
+            None => String::new(),
+        };
+        let fix_field = match &self.fix {
+            Some(f) => format!(
+                ",\"fix\":{{\"label\":{},\"start\":{},\"end\":{},\"replacement\":{}}}",
+                json_string(&f.label),
+                f.start,
+                f.end,
+                json_string(&f.replacement)
+            ),
+            None => String::new(),
+        };
         format!(
-            "{{\"file\":{},\"line\":{},\"column\":{},\"severity\":\"error\",\"message\":{}}}",
+            "{{\"file\":{},\"line\":{},\"column\":{},\"severity\":\"error\",\"message\":{}{hint_field}{fix_field}}}",
             json_string(file),
             line,
             column,

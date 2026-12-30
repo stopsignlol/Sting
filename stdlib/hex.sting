@@ -1,0 +1,179 @@
+// stdlib/hex.sting
+// Pure-Sting strict lowercase, strict uppercase, and case-insensitive hexadecimal codec.
+// Zero dependencies. Pure M80/M81 baseline (no M83 builtins required).
+// Binary-safe via `Buf`; text output via `&mut String`.
+// Note: `stdlib/base64.sting` also provides lowercase-only hex helpers; this module
+// is standalone and adds strict uppercase encode/decode, case-insensitive decode,
+// and `Buf`-to-`Buf` decoding. For `hex_decode_buf_*`, `src` and `out` must be distinct.
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_INVALID_CHAR (byte outside the selected hex alphabet)
+//   2 = ERR_INVALID_LEN  (odd length, negative/NULL input, or len overflow)
+//   5 = ERR_BUF_FAILED   (invalid/stale Buf handle, negative read, or capacity exceeded)
+
+pub fn err_invalid_char() -> i32 { 1 }
+pub fn err_invalid_len() -> i32 { 2 }
+pub fn err_buf_failed() -> i32 { 5 }
+
+fn hex_enc_char(n: i32, upper: i32) -> i32 {
+    if n < 10 { return 48 + n; }            // '0'..'9'
+    if upper == 1 { return 65 + (n - 10); } // 'A'..'F'
+    97 + (n - 10)                           // 'a'..'f'
+}
+
+// mode: 0 = strict lowercase, 1 = strict uppercase, 2 = either case.
+fn hex_dec_val(b: i32, mode: i32) -> i32 {
+    if b >= 48 && b <= 57 { return b - 48; }                      // '0'..'9'
+    if mode != 1 && b >= 97 && b <= 102 { return 10 + (b - 97); } // 'a'..'f'
+    if mode != 0 && b >= 65 && b <= 70 { return 10 + (b - 65); }  // 'A'..'F'
+    -1
+}
+
+// Returns exact hex encoded length for `input_len`, or -1 on negative/overflow.
+pub fn hex_encoded_len(input_len: i32) -> i32 {
+    if input_len < 0 { return -1; }
+    if input_len > 0x7FFF_FFFF / 2 { return -1; }
+    input_len * 2
+}
+
+fn encode_buf_mode(src: Buf, out: &mut String, upper: i32) -> Result<(), i32> {
+    let n = src.len();
+    if n < 0 { return Err(5); }
+    for i in 0..n {
+        let b = src.get(i);
+        if b < 0 { return Err(5); }
+        out.push_byte(hex_enc_char((b >> 4) & 15, upper));
+        out.push_byte(hex_enc_char(b & 15, upper));
+    }
+    Ok(())
+}
+
+fn encode_str_mode(src: str, out: &mut String, upper: i32) -> Result<(), i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(2); }
+    for i in 0..n {
+        let b = str_byte(src, i);
+        if b < 0 { return Err(2); }
+        out.push_byte(hex_enc_char((b >> 4) & 15, upper));
+        out.push_byte(hex_enc_char(b & 15, upper));
+    }
+    Ok(())
+}
+
+fn decoded_len_str_mode(src: str, mode: i32) -> Result<i32, i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(2); }
+    if n % 2 != 0 { return Err(2); }
+    for i in 0..n {
+        if hex_dec_val(str_byte(src, i), mode) < 0 { return Err(1); }
+    }
+    Ok(n / 2)
+}
+
+fn decoded_len_buf_mode(src: Buf, mode: i32) -> Result<i32, i32> {
+    let n = src.len();
+    if n < 0 { return Err(5); }
+    if n % 2 != 0 { return Err(2); }
+    for i in 0..n {
+        let b = src.get(i);
+        if b < 0 { return Err(5); }
+        if hex_dec_val(b, mode) < 0 { return Err(1); }
+    }
+    Ok(n / 2)
+}
+
+fn decode_str_mode(src: str, out: Buf, mode: i32) -> Result<i32, i32> {
+    let decoded_len = decoded_len_str_mode(src, mode)?;
+    if out.len() < 0 { return Err(5); }
+    let n = str_len(src);
+    let mut i = 0;
+    while i < n {
+        let hi = hex_dec_val(str_byte(src, i), mode);
+        let lo = hex_dec_val(str_byte(src, i + 1), mode);
+        if out.push((hi << 4) | lo) < 0 { return Err(5); }
+        i += 2;
+    }
+    Ok(decoded_len)
+}
+
+fn decode_buf_mode(src: Buf, out: Buf, mode: i32) -> Result<i32, i32> {
+    let decoded_len = decoded_len_buf_mode(src, mode)?;
+    if out.len() < 0 { return Err(5); }
+    let n = src.len();
+    let mut i = 0;
+    while i < n {
+        let b0 = src.get(i);
+        let b1 = src.get(i + 1);
+        if b0 < 0 || b1 < 0 { return Err(5); }
+        let hi = hex_dec_val(b0, mode);
+        let lo = hex_dec_val(b1, mode);
+        if out.push((hi << 4) | lo) < 0 { return Err(5); }
+        i += 2;
+    }
+    Ok(decoded_len)
+}
+
+// Encodes bytes in `src` (binary-safe, 0x00..=0xFF) as lowercase hex, appending to `out`.
+pub fn hex_encode_lower(src: Buf, out: &mut String) -> Result<(), i32> {
+    encode_buf_mode(src, out, 0)
+}
+
+// Encodes bytes in `src` (binary-safe, 0x00..=0xFF) as uppercase hex, appending to `out`.
+pub fn hex_encode_upper(src: Buf, out: &mut String) -> Result<(), i32> {
+    encode_buf_mode(src, out, 1)
+}
+
+// Encodes NUL-terminated `src` as lowercase hex, appending to `out`.
+pub fn hex_encode_str_lower(src: str, out: &mut String) -> Result<(), i32> {
+    encode_str_mode(src, out, 0)
+}
+
+// Encodes NUL-terminated `src` as uppercase hex, appending to `out`.
+pub fn hex_encode_str_upper(src: str, out: &mut String) -> Result<(), i32> {
+    encode_str_mode(src, out, 1)
+}
+
+// Validates strict lowercase hex (`0-9`, `a-f`) and returns decoded byte count.
+pub fn hex_decoded_len_lower(src: str) -> Result<i32, i32> {
+    decoded_len_str_mode(src, 0)
+}
+
+// Validates strict uppercase hex (`0-9`, `A-F`) and returns decoded byte count.
+pub fn hex_decoded_len_upper(src: str) -> Result<i32, i32> {
+    decoded_len_str_mode(src, 1)
+}
+
+// Validates case-insensitive hex (`0-9`, `a-f`, `A-F`) and returns decoded byte count.
+pub fn hex_decoded_len_any(src: str) -> Result<i32, i32> {
+    decoded_len_str_mode(src, 2)
+}
+
+// Strict lowercase hex decode from `str` into `out` (atomic on syntax error).
+pub fn hex_decode_lower(src: str, out: Buf) -> Result<i32, i32> {
+    decode_str_mode(src, out, 0)
+}
+
+// Strict uppercase hex decode from `str` into `out` (atomic on syntax error).
+pub fn hex_decode_upper(src: str, out: Buf) -> Result<i32, i32> {
+    decode_str_mode(src, out, 1)
+}
+
+// Case-insensitive hex decode from `str` into `out` (atomic on syntax error).
+pub fn hex_decode_any(src: str, out: Buf) -> Result<i32, i32> {
+    decode_str_mode(src, out, 2)
+}
+
+// Strict lowercase hex decode from `Buf` into distinct `out` (atomic on syntax error).
+pub fn hex_decode_buf_lower(src: Buf, out: Buf) -> Result<i32, i32> {
+    decode_buf_mode(src, out, 0)
+}
+
+// Strict uppercase hex decode from `Buf` into distinct `out` (atomic on syntax error).
+pub fn hex_decode_buf_upper(src: Buf, out: Buf) -> Result<i32, i32> {
+    decode_buf_mode(src, out, 1)
+}
+
+// Case-insensitive hex decode from `Buf` into distinct `out` (atomic on syntax error).
+pub fn hex_decode_buf_any(src: Buf, out: Buf) -> Result<i32, i32> {
+    decode_buf_mode(src, out, 2)
+}

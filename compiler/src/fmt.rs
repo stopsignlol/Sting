@@ -6,20 +6,57 @@ use crate::ast::{
     Program, Stmt, StructDef, TraitDef, TypeKind, TypeRef, VariantPayload,
 };
 use crate::diag::CompileError;
-use crate::lex;
-use crate::parse;
 
 /// Parse `src` and print canonical form. Does not type-check. Comments are not
 /// preserved (the AST has no comment nodes).
 pub fn format_source(file: &str, src: &str, dir: Option<&Path>) -> Result<String, CompileError> {
-    let tokens = lex::tokenize(src).map_err(|e| lex::retarget(e, file, src))?;
-    let program = parse::parse_in(file, src, &tokens, dir)?;
+    let (tokens, program) = crate::parse_source_in(file, src, dir)?;
+    // These declarations are expanded before the AST printer sees them.
+    // Preserve their spelling until the printer can reconstruct the source.
+    use crate::lex::TokenKind;
+    if tokens.iter().any(|t| matches!(&t.kind, TokenKind::Unsupported(k) if k == "type"))
+        || tokens.windows(2).any(|ts| matches!(&ts[0].kind, TokenKind::Ident(n) if n == "std") && matches!(ts[1].kind,TokenKind::ColonColon)) {
+        return Ok(src.to_owned());
+    }
     Ok(print_program(&program))
+}
+
+/// Check whether `path` is already in canonical format without modifying it.
+/// Returns `Ok(true)` if formatted, `Ok(false)` if formatting would change it.
+pub fn check_file(path: &Path) -> Result<bool, CompileError> {
+    let src = fs::read_to_string(path).map_err(|e| crate::diag::io_error(path, e))?;
+    let file = path.display().to_string();
+    let dir = path.parent();
+    let formatted = format_source(&file, &src, dir)?;
+    Ok(formatted == src)
+}
+
+// Skip string literals and escaped quotes before looking for comments.
+pub(crate) fn has_comments(src: &str) -> bool {
+    let mut bytes = src.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b == b'"' {
+            while let Some(c) = bytes.next() {
+                if c == b'\\' { bytes.next(); }
+                else if c == b'"' { break; }
+            }
+        } else if b == b'/' && matches!(bytes.peek(), Some(b'/' | b'*')) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Rewrite `path` in place. Returns whether the bytes changed.
 pub fn format_file(path: &Path) -> Result<bool, CompileError> {
+    format_file_with_options(path, false)
+}
+
+pub fn format_file_with_options(path: &Path, drop_comments: bool) -> Result<bool, CompileError> {
     let src = fs::read_to_string(path).map_err(|e| crate::diag::io_error(path, e))?;
+    if !drop_comments && has_comments(&src) {
+        return Err(CompileError::message("formatting would remove comments. Pass --drop-comments to allow this"));
+    }
     let file = path.display().to_string();
     let dir = path.parent();
     let formatted = format_source(&file, &src, dir)?;
@@ -28,6 +65,15 @@ pub fn format_file(path: &Path) -> Result<bool, CompileError> {
     }
     fs::write(path, formatted.as_bytes()).map_err(|e| crate::diag::io_error(path, e))?;
     Ok(true)
+}
+
+fn format_f64(v: f64) -> String {
+    let s = format!("{v:?}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
 }
 
 fn print_program(program: &Program) -> String {
@@ -80,6 +126,47 @@ impl Formatter {
             Item::Mod(m) => self.mod_def(m),
             Item::Trait(t) => self.trait_def(t),
             Item::Impl(imp) => self.impl_def(imp),
+            Item::Const(c) => {
+                self.vis(c.vis_pub);
+                self.write("const ");
+                self.write(&c.name);
+                self.write(": ");
+                self.ty(&c.ty);
+                self.write(" = ");
+                self.expr(&c.value, 0);
+                self.write(";");
+                self.newline();
+            }
+            Item::Use(u) => {
+                self.write("use ");
+                if !u.path.segments.is_empty() {
+                    self.write(&u.path.join());
+                    self.write("::");
+                }
+                if u.names.len() == 1 {
+                    let (orig, alias, _) = &u.names[0];
+                    self.write(orig);
+                    if let Some(a) = alias {
+                        self.write(" as ");
+                        self.write(a);
+                    }
+                } else {
+                    self.write("{");
+                    for (i, (orig, alias, _)) in u.names.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.write(orig);
+                        if let Some(a) = alias {
+                            self.write(" as ");
+                            self.write(a);
+                        }
+                    }
+                    self.write("}");
+                }
+                self.write(";");
+                self.newline();
+            }
         }
     }
 
@@ -117,7 +204,21 @@ impl Formatter {
             }
             if p.name == "self" && matches!(p.ty.kind, TypeKind::SelfType) {
                 self.write("self");
+            } else if p.name == "self"
+                && matches!(
+                    &p.ty.kind,
+                    TypeKind::Ref { inner, .. } if matches!(inner.as_ref(), TypeKind::SelfType)
+                )
+            {
+                if matches!(&p.ty.kind, TypeKind::Ref { mutable: true, .. }) {
+                    self.write("&mut self");
+                } else {
+                    self.write("&self");
+                }
             } else {
+                if p.mutable {
+                    self.write("mut ");
+                }
                 self.write(&p.name);
                 self.write(": ");
                 self.ty(&p.ty);
@@ -128,6 +229,16 @@ impl Formatter {
         if f.extern_c {
             self.write(";");
             return;
+        }
+        if let Some(needs) = &f.needs {
+            self.write(" needs(");
+            for (i, c) in needs.iter().enumerate() {
+                if i > 0 {
+                    self.write(", ");
+                }
+                self.write(c.as_str());
+            }
+            self.write(")");
         }
         if let Some(req) = &f.requires {
             self.write(" requires ");
@@ -157,13 +268,35 @@ impl Formatter {
         self.write(" {");
         self.newline();
         self.indent += 1;
-        self.pad();
-        self.write("fn ");
-        self.write(&t.method.name);
-        self.write("(self) -> ");
-        self.ty(&t.method.ret);
-        self.write(";");
-        self.newline();
+        for m in &t.methods {
+            self.pad();
+            self.write("fn ");
+            self.write(&m.name);
+            self.write("(");
+            for (i, p) in m.params.iter().enumerate() {
+                if i > 0 {
+                    self.write(", ");
+                }
+                if p.name == "self" {
+                    match &p.ty.kind {
+                        TypeKind::Ref { mutable: true, .. } => self.write("&mut self"),
+                        TypeKind::Ref { mutable: false, .. } => self.write("&self"),
+                        _ => self.write("self"),
+                    }
+                } else {
+                    if p.mutable {
+                        self.write("mut ");
+                    }
+                    self.write(&p.name);
+                    self.write(": ");
+                    self.ty(&p.ty);
+                }
+            }
+            self.write(") -> ");
+            self.ty(&m.ret);
+            self.write(";");
+            self.newline();
+        }
         self.indent -= 1;
         self.pad();
         self.write("}");
@@ -171,22 +304,38 @@ impl Formatter {
 
     fn impl_def(&mut self, imp: &ImplDef) {
         self.write("impl ");
-        self.write(&imp.trait_name);
-        self.write(" for ");
+        if !imp.trait_name.is_empty() {
+            self.write(&imp.trait_name);
+            self.write(" for ");
+        }
         self.ty(&imp.for_ty);
         self.write(" {");
         self.newline();
         self.indent += 1;
-        self.pad();
-        self.function(&imp.method);
-        self.newline();
+        for m in &imp.methods {
+            self.pad();
+            self.function(m);
+            self.newline();
+        }
         self.indent -= 1;
         self.pad();
         self.write("}");
     }
 
     fn struct_def(&mut self, s: &StructDef) {
+        if s.repr_c {
+            if let Some(n) = s.alignment {
+                self.write(&format!("#[repr(C, align({n}))]"));
+            } else {
+                self.write("#[repr(C)]");
+            }
+            self.newline();
+            self.pad();
+        }
         self.vis(s.vis_pub);
+        if s.is_copy {
+            self.write("copy ");
+        }
         self.write("struct ");
         self.write(&s.name);
         if !s.type_params.is_empty() {
@@ -284,7 +433,13 @@ impl Formatter {
     fn type_kind(&mut self, kind: &TypeKind) {
         match kind {
             TypeKind::I32 => self.write("i32"),
+            TypeKind::I64 => self.write("i64"),
+            TypeKind::U64 => self.write("u64"),
+            TypeKind::U32 => self.write("u32"),
+            TypeKind::F64 => self.write("f64"),
+            TypeKind::Bool => self.write("bool"),
             TypeKind::Str => self.write("str"),
+            TypeKind::Buf => self.write("Buf"),
             TypeKind::Named(p) => self.write(&p.join()),
             TypeKind::App { path, args } => {
                 self.write(&path.join());
@@ -317,11 +472,48 @@ impl Formatter {
                 self.type_kind(inner);
             }
             TypeKind::SelfType => self.write("Self"),
+            TypeKind::Fn { params, ret } => {
+                self.write("fn(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.type_kind(p);
+                }
+                self.write(") -> ");
+                self.type_kind(ret);
+            }
+            TypeKind::Tuple(elems) => {
+                self.write("(");
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 { self.write(", "); }
+                    self.type_kind(e);
+                }
+                self.write(")");
+            }
+            TypeKind::Unit => self.write("()"),
+            TypeKind::Infer => self.write("_"),
         }
     }
 
     fn stmt(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::LetTuple { bindings, ty, value, .. } => {
+                self.write("let (");
+                for (i, (m, n, _)) in bindings.iter().enumerate() {
+                    if i > 0 { self.write(", "); }
+                    if *m { self.write("mut "); }
+                    self.write(n);
+                }
+                self.write(")");
+                if !matches!(ty.kind, TypeKind::Infer) {
+                    self.write(": ");
+                    self.ty(ty);
+                }
+                self.write(" = ");
+                self.expr(value, 0);
+                self.write(";");
+            }
             Stmt::Let {
                 mutable,
                 name,
@@ -334,22 +526,39 @@ impl Formatter {
                     self.write("mut ");
                 }
                 self.write(name);
-                self.write(": ");
-                self.ty(ty);
+                if !matches!(ty.kind, TypeKind::Infer) {
+                    self.write(": ");
+                    self.ty(ty);
+                }
                 self.write(" = ");
                 self.expr(value, 0);
                 self.write(";");
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                ..
+            } => {
                 self.expr(target, 0);
-                self.write(" = ");
+                if let Some(op) = op {
+                    self.write(" ");
+                    self.write(op.as_str());
+                    self.write("= ");
+                } else {
+                    self.write(" = ");
+                }
                 self.expr(value, 0);
                 self.write(";");
             }
             Stmt::Return { value, .. } => {
-                self.write("return ");
-                self.expr(value, 0);
-                self.write(";");
+                if matches!(value.kind, ExprKind::Unit) {
+                    self.write("return;");
+                } else {
+                    self.write("return ");
+                    self.expr(value, 0);
+                    self.write(";");
+                }
             }
             Stmt::If {
                 cond,
@@ -371,6 +580,70 @@ impl Formatter {
                 self.indent -= 1;
                 self.pad();
                 self.write("}");
+            }
+            Stmt::For {
+                name,
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => {
+                self.write("for ");
+                self.write(name);
+                self.write(" in ");
+                self.expr(start, 0);
+                self.write(if *inclusive { "..=" } else { ".." });
+                self.expr(end, 0);
+                self.write(" {");
+                self.newline();
+                self.indent += 1;
+                for s in body {
+                    self.pad();
+                    self.stmt(s);
+                    self.newline();
+                }
+                self.indent -= 1;
+                self.pad();
+                self.write("}");
+            }
+            Stmt::ForEach {
+                name, iter, body, ..
+            } => {
+                self.write("for ");
+                self.write(name);
+                self.write(" in ");
+                self.expr(iter, 0);
+                self.write(" {");
+                self.newline();
+                self.indent += 1;
+                for s in body {
+                    self.pad();
+                    self.stmt(s);
+                    self.newline();
+                }
+                self.indent -= 1;
+                self.pad();
+                self.write("}");
+            }
+            Stmt::Defer { body, .. } => {
+                self.write("defer {");
+                self.newline();
+                self.indent += 1;
+                for s in body {
+                    self.pad();
+                    self.stmt(s);
+                    self.newline();
+                }
+                self.indent -= 1;
+                self.pad();
+                self.write("}");
+            }
+            Stmt::Break(_) => {
+                self.write("break;");
+            }
+            Stmt::Continue(_) => {
+                self.write("continue;");
             }
             Stmt::Match {
                 scrutinee, arms, ..
@@ -433,42 +706,10 @@ impl Formatter {
         self.indent += 1;
         for arm in arms {
             self.pad();
-            match &arm.pat {
-                Pat::Wild { .. } => self.write("_"),
-                Pat::Variant { path, form, binds } => {
-                    self.write(&path.join());
-                    match form {
-                        PatForm::Unit => {}
-                        PatForm::Tuple => {
-                            self.write("(");
-                            for (i, b) in binds.iter().enumerate() {
-                                if i > 0 {
-                                    self.write(", ");
-                                }
-                                self.write(&b.name);
-                            }
-                            self.write(")");
-                        }
-                        PatForm::Struct => {
-                            self.write(" { ");
-                            for (i, b) in binds.iter().enumerate() {
-                                if i > 0 {
-                                    self.write(", ");
-                                }
-                                if let Some(field) = &b.field {
-                                    if field == &b.name {
-                                        self.write(field);
-                                    } else {
-                                        self.write(field);
-                                        self.write(": ");
-                                        self.write(&b.name);
-                                    }
-                                }
-                            }
-                            self.write(" }");
-                        }
-                    }
-                }
+            self.pat(&arm.pat);
+            if let Some(g) = &arm.guard {
+                self.write(" if ");
+                self.expr(g, 0);
             }
             self.write(" => ");
             self.expr(&arm.body, 0);
@@ -480,9 +721,64 @@ impl Formatter {
         self.write("}");
     }
 
+    fn pat(&mut self, pat: &Pat) {
+        match pat {
+            Pat::Wild { .. } => self.write("_"),
+            Pat::Literal {text, boolean, ..} => {
+                if *boolean { self.write(text); }
+                else { self.write(&format!("\"{}\"",escape_sting_string(text))); }
+            }
+            Pat::Int { value, .. } => self.write(&value.to_string()),
+            Pat::Or(alts) => {
+                for (i, a) in alts.iter().enumerate() {
+                    if i > 0 {
+                        self.write(" | ");
+                    }
+                    self.pat(a);
+                }
+            }
+            Pat::Variant { path, form, binds } => {
+                self.write(&path.join());
+                match form {
+                    PatForm::Unit => {}
+                    PatForm::Tuple => {
+                        self.write("(");
+                        for (i, b) in binds.iter().enumerate() {
+                            if i > 0 {
+                                self.write(", ");
+                            }
+                            self.write(&b.name);
+                        }
+                        self.write(")");
+                    }
+                    PatForm::Struct => {
+                        self.write(" { ");
+                        for (i, b) in binds.iter().enumerate() {
+                            if i > 0 {
+                                self.write(", ");
+                            }
+                            if let Some(field) = &b.field {
+                                if field == &b.name {
+                                    self.write(field);
+                                } else {
+                                    self.write(field);
+                                    self.write(": ");
+                                    self.write(&b.name);
+                                }
+                            }
+                        }
+                        self.write(" }");
+                    }
+                }
+            }
+        }
+    }
+
     fn expr(&mut self, expr: &Expr, parent: u8) {
         match &expr.kind {
             ExprKind::Int(n) => self.write(&n.to_string()),
+            ExprKind::Float(v) => self.write(&format_f64(*v)),
+            ExprKind::Bool(b) => self.write(if *b { "true" } else { "false" }),
             ExprKind::Str(s) => {
                 self.write("\"");
                 self.write(&escape_sting_string(s));
@@ -519,25 +815,118 @@ impl Formatter {
                 }
             }
             ExprKind::UnaryNeg(inner) => {
-                self.wrap(parent, 4, |this| {
+                self.wrap(parent, 8, |this| {
                     this.write("-");
-                    this.expr(inner, 4);
+                    this.expr(inner, 8);
+                });
+            }
+            ExprKind::LogicalNot(inner) => {
+                self.wrap(parent, 8, |this| {
+                    this.write("!");
+                    this.expr(inner, 8);
                 });
             }
             ExprKind::Borrow { inner, mutable } => {
-                self.wrap(parent, 4, |this| {
+                self.wrap(parent, 8, |this| {
                     this.write("&");
                     if *mutable {
                         this.write("mut ");
                     }
-                    this.expr(inner, 4);
+                    this.expr(inner, 8);
                 });
             }
             ExprKind::Deref { inner } => {
-                self.wrap(parent, 4, |this| {
+                self.wrap(parent, 8, |this| {
                     this.write("*");
-                    this.expr(inner, 4);
+                    this.expr(inner, 8);
                 });
+            }
+            ExprKind::Unit => {
+                self.write("()");
+            }
+            ExprKind::Cast { expr: inner, ty } => {
+                self.expr(inner, 9);
+                self.write(" as ");
+                self.ty(ty);
+            }
+            ExprKind::Closure {
+                params, ret, body, ..
+            } => {
+                if params.is_empty() {
+                    self.write("|| ");
+                } else {
+                    self.write("|");
+                    for (i, p) in params.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.write(&p.name);
+                        if let Some(ty) = &p.ty {
+                            self.write(": ");
+                            self.ty(ty);
+                        }
+                    }
+                    self.write("| ");
+                }
+                if let Some(r) = ret {
+                    self.write("-> ");
+                    self.ty(r);
+                    self.write(" ");
+                }
+                self.expr(body, 0);
+            }
+            ExprKind::If { cond, then_expr, else_expr } => {
+                self.write("if ");
+                self.expr(cond, 0);
+                self.write(" { ");
+                self.expr(then_expr, 0);
+                self.write(" } else { ");
+                self.expr(else_expr, 0);
+                self.write(" }");
+            }
+            ExprKind::Try(inner) => {
+                self.expr(inner, 9);
+                self.write("?");
+            }
+            ExprKind::Return(inner) => {
+                self.write("return ");
+                self.expr(inner, 0);
+            }
+            ExprKind::Block { stmts, tail } => {
+                self.write("{");
+                self.newline();
+                self.indent += 1;
+                for s in stmts {
+                    self.pad();
+                    self.stmt(s);
+                    self.newline();
+                }
+                if let Some(t) = tail {
+                    self.pad();
+                    self.expr(t, 0);
+                    self.newline();
+                }
+                self.indent -= 1;
+                self.pad();
+                self.write("}");
+            }
+            ExprKind::Unsafe { stmts, tail } => {
+                self.write("unsafe {");
+                self.newline();
+                self.indent += 1;
+                for s in stmts {
+                    self.pad();
+                    self.stmt(s);
+                    self.newline();
+                }
+                if let Some(t) = tail {
+                    self.pad();
+                    self.expr(t, 0);
+                    self.newline();
+                }
+                self.indent -= 1;
+                self.pad();
+                self.write("}");
             }
             ExprKind::Binary { op, left, right } => {
                 let prec = bin_prec(*op);
@@ -548,6 +937,17 @@ impl Formatter {
                     this.write(" ");
                     this.expr(right, prec + 1);
                 });
+            }
+            ExprKind::Call {path,args,..} if path.segments == ["$format"] => {
+                self.write("f\"");
+                for arg in args {
+                    match &arg.kind {
+                        ExprKind::Str(s) => self.write(&escape_sting_string(s).replace('{',"{{").replace('}',"}}")),
+                        ExprKind::Name(n) => self.write(&format!("{{{n}}}")),
+                        _ => unreachable!(),
+                    }
+                }
+                self.write("\"");
             }
             ExprKind::Call {
                 path,
@@ -578,7 +978,7 @@ impl Formatter {
             ExprKind::MethodCall {
                 base, method, args, ..
             } => {
-                self.expr(base, 5);
+                self.expr(base, 9);
                 self.write(".");
                 self.write(method);
                 self.write("(");
@@ -595,18 +995,25 @@ impl Formatter {
                 self.expr(inner, 0);
                 self.write(")");
             }
-            ExprKind::Spawn { path, .. } => {
+            ExprKind::Spawn { path, args, .. } => {
                 self.write("spawn ");
                 self.write(&path.join());
-                self.write("()");
+                self.write("(");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.expr(a, 0);
+                }
+                self.write(")");
             }
             ExprKind::Field { base, field, .. } => {
-                self.expr(base, 5);
+                self.expr(base, 9);
                 self.write(".");
                 self.write(field);
             }
             ExprKind::Index { base, index } => {
-                self.expr(base, 5);
+                self.expr(base, 9);
                 self.write("[");
                 self.expr(index, 0);
                 self.write("]");
@@ -639,6 +1046,18 @@ impl Formatter {
                 }
                 self.write(" }");
             }
+            ExprKind::Tuple(elems) => {
+                self.write("(");
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 { self.write(", "); }
+                    self.expr(e, 0);
+                }
+                self.write(")");
+            }
+            ExprKind::TupleIndex { base, index, .. } => {
+                self.expr(base, 9);
+                self.write(&format!(".{index}"));
+            }
             ExprKind::ArrayLit { elems } => {
                 self.write("[");
                 for (i, e) in elems.iter().enumerate() {
@@ -648,6 +1067,11 @@ impl Formatter {
                     self.expr(e, 0);
                 }
                 self.write("]");
+            }
+            ExprKind::ArrayRepeat { elem, len } => {
+                self.write("[");
+                self.expr(elem, 0);
+                self.write(&format!("; {len}]"));
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.wrap(parent, 0, |this| {
@@ -686,9 +1110,15 @@ fn escape_sting_string(s: &str) -> String {
 
 fn bin_prec(op: BinOp) -> u8 {
     match op {
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 1,
-        BinOp::Add | BinOp::Sub => 2,
-        BinOp::Mul | BinOp::Div => 3,
+        BinOp::Or => 0,
+        BinOp::And => 1,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 2,
+        BinOp::BitOr => 3,
+        BinOp::BitXor => 4,
+        BinOp::BitAnd => 5,
+        BinOp::Shl | BinOp::Shr => 6,
+        BinOp::Add | BinOp::Sub => 7,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 8,
     }
 }
 

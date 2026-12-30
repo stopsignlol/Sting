@@ -1,0 +1,668 @@
+//! Browser Track B3/B4 - Pure-Sting software pixel rasterizer (RGB24 -> PPM / BMP).
+//!
+//! Renders a computed B2/B3/B4 layout tree (`boxes` + parallel `styles` from
+//! `layout::layout_compute_styled`) into a bounded RGB24 pixel buffer (`Buf`):
+//!   - viewport cap: 1..=1024 x 1..=1024 (checked <= 4 MiB RGB24)
+//!   - background fill (`background-color` / `background`)
+//!   - 4-sided borders (`border-color`, `border-width` from layout)
+//!   - clipped nested rectangles (every box clips against viewport and parent)
+//!   - pure-Sting 5x7 bitmap font for printable ASCII 0x20..=0x7E with integer
+//!     scaling (1x / 2x / 3x from `font-size`) and `line-height`
+//!   - `text-align` (`left` / `center` / `right`)
+//!   - PPM (P6 binary) and BMP (24-bit uncompressed bottom-up) exporters
+//!
+//! Zero external font files, zero heap leaks, zero unchecked pixel indexing.
+
+pub fn MAX_WIDTH() -> i32 { return 1024; }
+pub fn MAX_HEIGHT() -> i32 { return 1024; }
+pub fn MAX_BUFFER_BYTES() -> i32 { return 4194304; }
+
+pub fn ERR_OK() -> i32 { return 0; }
+pub fn ERR_INVALID() -> i32 { return -1; }
+pub fn ERR_LIMIT() -> i32 { return -2; }
+pub fn ERR_ALLOC() -> i32 { return -3; }
+pub fn ERR_VIEWPORT() -> i32 { return -4; }
+pub fn ERR_IO() -> i32 { return -5; }
+
+// ---- Viewport & buffer validation ----
+
+// Returns required RGB24 byte count (w * h * 3) or negative error code.
+pub fn canvas_byte_size(w: i32, h: i32) -> i32 {
+    if w <= 0 || h <= 0 || w > MAX_WIDTH() || h > MAX_HEIGHT() {
+        return ERR_VIEWPORT();
+    }
+    let row_bytes: i32 = w * 3;
+    if h > MAX_BUFFER_BYTES() / row_bytes {
+        return ERR_LIMIT();
+    }
+    return row_bytes * h;
+}
+
+// Returns required BMP row stride (4-byte aligned) or negative error code.
+pub fn bmp_row_stride(w: i32) -> i32 {
+    if w <= 0 || w > MAX_WIDTH() { return ERR_VIEWPORT(); }
+    let raw: i32 = w * 3;
+    let rem: i32 = raw % 4;
+    if rem == 0 { return raw; }
+    return raw + (4 - rem);
+}
+
+// Returns total BMP file size (54 + row_stride * h) or negative error code.
+pub fn bmp_file_size(w: i32, h: i32) -> i32 {
+    if w <= 0 || h <= 0 || w > MAX_WIDTH() || h > MAX_HEIGHT() {
+        return ERR_VIEWPORT();
+    }
+    let stride: i32 = bmp_row_stride(w);
+    if stride < 0 { return stride; }
+    if h > (MAX_BUFFER_BYTES() - 54) / stride {
+        return ERR_LIMIT();
+    }
+    return 54 + stride * h;
+}
+
+// ---- 5x7 bitmap font (printable ASCII 0x20..=0x7E, 95 glyphs x 7 rows) ----
+// Each row is encoded as a base32 digit ('0'..'9' => 0..9, 'A'..'V' => 10..31);
+// bit 4 (16) is the leftmost pixel, bit 0 (1) is the rightmost pixel.
+
+fn font_chunk_0() -> str {
+    return "00000004444404AAA0000AAVAVAA4FKE5U4PQ485BJCIKDKIE4480000248884284222480A4V4A0044V4400000448000V000";
+}
+fn font_chunk_1() -> str {
+    return "00000CC12448G0EHJLPHE4E4444EEH168GVV2461HE26AIV22VGU11HE68GUHHEV124888EHHEHHEEHHF12C0CC0CC00CC0C48";
+}
+fn font_chunk_2() -> str {
+    return "248G84200V0V008421248EH16404EHLMLGEEHHVHHHUHHUHHUEHGGGHESIHHHISVGGUGGVVGGUGGGEHGNHHFHHHVHHHE44444E";
+}
+fn font_chunk_3() -> str {
+    return "7222IICHIKOKIHGGGGGGVHRLLHHHHPLJHHHEHHHHHEUHHUGGGEHHHLIDUHHUKIHFGGE11UV444444HHHHHHEHHHHHA4HHHLLRH";
+}
+fn font_chunk_4() -> str {
+    return "HHA4AHHHHA4444V1248GVE88888EG884221E22222E4AH0000000000V842000000E1FHFGGUHHHU00EGGHE11FHHHF00EHVGE";
+}
+fn font_chunk_5() -> str {
+    return "698U88800FHF1EGGUHHHH40E444E20722ICGGIKOKIE44444E00QLLHH00UHHHH00EHHHE00UHUGG00FHF1100NOGGG00FGE1U";
+}
+fn font_chunk_6() -> str {
+    return "88U889600HHHHF00HHHA400HHLLA00HA4AH00HHF1E00V248V688G8864444444C22122C08L2000";
+}
+
+fn b32_val(ch: i32) -> i32 {
+    if ch >= 48 && ch <= 57 { return ch - 48; }
+    if ch >= 65 && ch <= 86 { return ch - 55; }
+    return 0;
+}
+
+pub fn font_row_bits(ch: i32, row: i32) -> i32 {
+    if ch < 32 || ch > 126 || row < 0 || row >= 7 { return 0; }
+    let idx: i32 = (ch - 32) * 7 + row;
+    let chunk: i32 = idx / 98;
+    let off: i32 = idx % 98;
+    if chunk == 0 { return b32_val(str_byte(font_chunk_0(), off)); }
+    if chunk == 1 { return b32_val(str_byte(font_chunk_1(), off)); }
+    if chunk == 2 { return b32_val(str_byte(font_chunk_2(), off)); }
+    if chunk == 3 { return b32_val(str_byte(font_chunk_3(), off)); }
+    if chunk == 4 { return b32_val(str_byte(font_chunk_4(), off)); }
+    if chunk == 5 { return b32_val(str_byte(font_chunk_5(), off)); }
+    if chunk == 6 { return b32_val(str_byte(font_chunk_6(), off)); }
+    return 0;
+}
+
+// ---- Low-level RGB24 pixel primitives ----
+
+fn rgb_r(rgb: i32) -> i32 { return (rgb >> 16) & 255; }
+fn rgb_g(rgb: i32) -> i32 { return (rgb >> 8) & 255; }
+fn rgb_b(rgb: i32) -> i32 { return rgb & 255; }
+
+pub fn canvas_get_rgb(canvas: Buf, w: i32, h: i32, x: i32, y: i32) -> i32 {
+    if x < 0 || y < 0 || x >= w || y >= h { return -1; }
+    let off: i32 = (y * w + x) * 3;
+    let r: i32 = buf_get(canvas, off);
+    let g: i32 = buf_get(canvas, off + 1);
+    let b: i32 = buf_get(canvas, off + 2);
+    if r < 0 || g < 0 || b < 0 { return -1; }
+    return r * 65536 + g * 256 + b;
+}
+
+fn set_pixel_unchecked_clip(canvas: Buf, w: i32, x: i32, y: i32, r: i32, g: i32, b: i32) -> i32 {
+    let off: i32 = (y * w + x) * 3;
+    let _r0: i32 = buf_set(canvas, off, r);
+    let _r1: i32 = buf_set(canvas, off + 1, g);
+    let _r2: i32 = buf_set(canvas, off + 2, b);
+    return 0;
+}
+
+pub fn canvas_clear(canvas: Buf, w: i32, h: i32, rgb: i32) -> i32 {
+    let need: i32 = canvas_byte_size(w, h);
+    if need < 0 { return need; }
+    let _c: i32 = buf_clear(canvas);
+    let r: i32 = rgb_r(rgb);
+    let g: i32 = rgb_g(rgb);
+    let b: i32 = rgb_b(rgb);
+    let total: i32 = w * h;
+    let mut i: i32 = 0;
+    while i < total {
+        if buf_push(canvas, r) != 0 { return ERR_ALLOC(); }
+        if buf_push(canvas, g) != 0 { return ERR_ALLOC(); }
+        if buf_push(canvas, b) != 0 { return ERR_ALLOC(); }
+        i = i + 1;
+    }
+    return ERR_OK();
+}
+
+fn max_i(a: i32, b: i32) -> i32 {
+    if a > b { return a; }
+    return b;
+}
+fn min_i(a: i32, b: i32) -> i32 {
+    if a < b { return a; }
+    return b;
+}
+
+// Fills rectangle [x0, x1) x [y0, y1) clipped to [cx0, cx1) x [cy0, cy1).
+pub fn fill_rect_clipped(canvas: Buf, w: i32, h: i32,
+                         x0: i32, y0: i32, x1: i32, y1: i32,
+                         cx0: i32, cy0: i32, cx1: i32, cy1: i32,
+                         rgb: i32) -> i32 {
+    let mut ax: i32 = max_i(x0, max_i(cx0, 0));
+    let mut ay: i32 = max_i(y0, max_i(cy0, 0));
+    let mut bx: i32 = min_i(x1, min_i(cx1, w));
+    let mut by: i32 = min_i(y1, min_i(cy1, h));
+    if ax >= bx || ay >= by { return 0; }
+    let r: i32 = rgb_r(rgb);
+    let g: i32 = rgb_g(rgb);
+    let b: i32 = rgb_b(rgb);
+    let mut y: i32 = ay;
+    while y < by {
+        let mut x: i32 = ax;
+        while x < bx {
+            let _s: i32 = set_pixel_unchecked_clip(canvas, w, x, y, r, g, b);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+// Draws one 5x7 ASCII glyph at top-left (gx, gy) with integer pixel scale `scale`
+// (>= 1), clipped to [cx0, cx1) x [cy0, cy1).
+pub fn draw_glyph_scaled_clipped(canvas: Buf, w: i32, h: i32, ch: i32, gx: i32, gy: i32,
+                                 scale: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32, rgb: i32) -> i32 {
+    if ch <= 32 || ch > 126 { return 0; }
+    let mut sc: i32 = scale;
+    if sc < 1 { sc = 1; }
+    let lx0: i32 = max_i(cx0, 0);
+    let ly0: i32 = max_i(cy0, 0);
+    let lx1: i32 = min_i(cx1, w);
+    let ly1: i32 = min_i(cy1, h);
+    if gx >= lx1 || gy >= ly1 || gx + 5 * sc <= lx0 || gy + 7 * sc <= ly0 { return 0; }
+    let r: i32 = rgb_r(rgb);
+    let g: i32 = rgb_g(rgb);
+    let b: i32 = rgb_b(rgb);
+    let mut row: i32 = 0;
+    while row < 7 {
+        let bits: i32 = font_row_bits(ch, row);
+        let mut col: i32 = 0;
+        while col < 5 {
+            let mask: i32 = 1 << (4 - col);
+            if (bits & mask) != 0 {
+                let mut sy: i32 = 0;
+                while sy < sc {
+                    let py: i32 = gy + row * sc + sy;
+                    if py >= ly0 && py < ly1 {
+                        let mut sx: i32 = 0;
+                        while sx < sc {
+                            let px: i32 = gx + col * sc + sx;
+                            if px >= lx0 && px < lx1 {
+                                let _s: i32 = set_pixel_unchecked_clip(canvas, w, px, py, r, g, b);
+                            }
+                            sx = sx + 1;
+                        }
+                    }
+                    sy = sy + 1;
+                }
+            }
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    return 0;
+}
+
+// Draws one 5x7 ASCII glyph at top-left (gx, gy), clipped to [cx0, cx1) x [cy0, cy1).
+pub fn draw_glyph_clipped(canvas: Buf, w: i32, h: i32, ch: i32, gx: i32, gy: i32,
+                          cx0: i32, cy0: i32, cx1: i32, cy1: i32, rgb: i32) -> i32 {
+    return draw_glyph_scaled_clipped(canvas, w, h, ch, gx, gy, 1, cx0, cy0, cx1, cy1, rgb);
+}
+
+// Renders one wrapped text line [ls, le) aligned within [ox, ox + max_w).
+fn draw_text_line_aligned(canvas: Buf, w: i32, h: i32, d: &dom::Dom, off: i32,
+                          ls: i32, le: i32, line_w: i32, ox: i32, gy: i32, max_w: i32,
+                          font_w: i32, scale: i32, align: i32,
+                          cx0: i32, cy0: i32, cx1: i32, cy1: i32, rgb: i32) -> i32 {
+    let mut line_ox: i32 = ox;
+    if align == layout::ALIGN_CENTER() && max_w > line_w {
+        line_ox = ox + (max_w - line_w) / 2;
+    } else if align == layout::ALIGN_RIGHT() && max_w > line_w {
+        line_ox = ox + (max_w - line_w);
+    }
+    let mut cur_w: i32 = 0;
+    let mut i: i32 = ls;
+    while i < le {
+        let ch: i32 = dom::pool_byte(d, off + i);
+        if dom::ascii_is_ws(ch) == 1 {
+            if cur_w > 0 {
+                cur_w = cur_w + font_w;
+            }
+        } else {
+            if ch >= 32 && ch <= 126 {
+                let _g: i32 = draw_glyph_scaled_clipped(canvas, w, h, ch, line_ox + cur_w, gy,
+                                                        scale, cx0, cy0, cx1, cy1, rgb);
+            }
+            cur_w = cur_w + font_w;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Renders a DOM text node wrapped with the exact greedy byte-wrap rules of `layout.sting`,
+// applying integer glyph scaling and `text-align` (`left` / `center` / `right`).
+fn draw_text_node_clipped(canvas: Buf, w: i32, h: i32, d: &dom::Dom, off: i32, len: i32,
+                          ox: i32, oy: i32, max_w: i32, font_w: i32, line_h: i32,
+                          scale: i32, align: i32,
+                          cx0: i32, cy0: i32, cx1: i32, cy1: i32, rgb: i32) -> i32 {
+    let mut sc: i32 = scale;
+    if sc < 1 { sc = 1; }
+    let glyph_h: i32 = 7 * sc;
+    let mut glyph_y_off: i32 = 0;
+    if line_h > glyph_h {
+        glyph_y_off = (line_h - glyph_h) / 2;
+    }
+    let mut cur_w: i32 = 0;
+    let mut last_nonws_w: i32 = 0;
+    let mut line_start: i32 = 0;
+    let mut line_idx: i32 = 0;
+    let mut i: i32 = 0;
+    while i < len {
+        let ch: i32 = dom::pool_byte(d, off + i);
+        if dom::ascii_is_ws(ch) == 1 {
+            if cur_w > 0 {
+                cur_w = cur_w + font_w;
+                if cur_w > max_w {
+                    let gy: i32 = oy + line_idx * line_h + glyph_y_off;
+                    let _dl: i32 = draw_text_line_aligned(canvas, w, h, d, off, line_start, i,
+                                                          last_nonws_w, ox, gy, max_w, font_w, sc, align,
+                                                          cx0, cy0, cx1, cy1, rgb);
+                    line_idx = line_idx + 1;
+                    cur_w = 0;
+                    last_nonws_w = 0;
+                    line_start = i + 1;
+                }
+            } else {
+                line_start = i + 1;
+            }
+        } else {
+            if cur_w + font_w > max_w && cur_w > 0 {
+                let gy: i32 = oy + line_idx * line_h + glyph_y_off;
+                let _dl: i32 = draw_text_line_aligned(canvas, w, h, d, off, line_start, i,
+                                                      last_nonws_w, ox, gy, max_w, font_w, sc, align,
+                                                      cx0, cy0, cx1, cy1, rgb);
+                line_idx = line_idx + 1;
+                cur_w = 0;
+                last_nonws_w = 0;
+                line_start = i;
+            }
+            cur_w = cur_w + font_w;
+            last_nonws_w = cur_w;
+        }
+        i = i + 1;
+    }
+    if line_start < len && last_nonws_w > 0 {
+        let gy: i32 = oy + line_idx * line_h + glyph_y_off;
+        let _dl: i32 = draw_text_line_aligned(canvas, w, h, d, off, line_start, len,
+                                              last_nonws_w, ox, gy, max_w, font_w, sc, align,
+                                              cx0, cy0, cx1, cy1, rgb);
+    }
+    return (line_idx + 1) * line_h;
+}
+
+fn text_has_content(d: &dom::Dom, off: i32, len: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < len {
+        if dom::ascii_is_ws(dom::pool_byte(d, off + i)) == 0 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Clip rect cache helpers (4 LE u27 fields = 16 bytes per box).
+fn push_clip(clips: Buf, x0: i32, y0: i32, x1: i32, y1: i32) -> i32 {
+    if dom::buf_push_u32_le(clips, x0) != 0 { return ERR_LIMIT(); }
+    if dom::buf_push_u32_le(clips, y0) != 0 { return ERR_LIMIT(); }
+    if dom::buf_push_u32_le(clips, x1) != 0 { return ERR_LIMIT(); }
+    if dom::buf_push_u32_le(clips, y1) != 0 { return ERR_LIMIT(); }
+    return 0;
+}
+fn clip_x0(clips: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(clips, bi * 16); }
+fn clip_y0(clips: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(clips, bi * 16 + 4); }
+fn clip_x1(clips: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(clips, bi * 16 + 8); }
+fn clip_y1(clips: Buf, bi: i32) -> i32 { return dom::buf_get_u32_le(clips, bi * 16 + 12); }
+
+// ---- Full layout-tree paint pass ----
+
+pub fn render_to_canvas(d: &dom::Dom, boxes: Buf, styles: Buf, w: i32, h: i32,
+                        canvas: Buf, font_w: i32, line_h: i32) -> i32 {
+    return render_to_canvas_ex(d, boxes, styles, w, h, canvas, font_w, line_h, 0);
+}
+
+pub fn render_to_canvas_ua(d: &dom::Dom, boxes: Buf, styles: Buf, w: i32, h: i32,
+                           canvas: Buf, font_w: i32, line_h: i32) -> i32 {
+    return render_to_canvas_ex(d, boxes, styles, w, h, canvas, font_w, line_h, 1);
+}
+
+fn render_to_canvas_ex(d: &dom::Dom, boxes: Buf, styles: Buf, w: i32, h: i32,
+                       canvas: Buf, font_w: i32, line_h: i32, ua_defaults: i32) -> i32 {
+    if dom::dom_status(d) != 0 { return ERR_INVALID(); }
+    if font_w <= 0 || line_h <= 0 { return ERR_INVALID(); }
+    let need: i32 = canvas_byte_size(w, h);
+    if need < 0 { return need; }
+    let bcount: i32 = layout::layout_box_count(boxes);
+    let scount: i32 = layout::layout_style_count(styles);
+    if bcount < 0 || scount != bcount { return ERR_INVALID(); }
+
+    let clr: i32 = canvas_clear(canvas, w, h, 16777215);
+    if clr != 0 { return clr; }
+    if bcount == 0 { return ERR_OK(); }
+
+    let clips: Buf = buf_new(bcount * 16 + 16);
+    if buf_len(clips) < 0 { return ERR_ALLOC(); }
+    let spans: Buf = buf_new(64);
+    if buf_len(spans) < 0 {
+        let _fc: i32 = buf_free(clips);
+        return ERR_ALLOC();
+    }
+    let rules_buf: Buf = buf_new(256 * 20);
+    if buf_len(rules_buf) < 0 {
+        let _fs: i32 = buf_free(spans);
+        let _fc: i32 = buf_free(clips);
+        return ERR_ALLOC();
+    }
+
+    let mut bi: i32 = 0;
+    while bi < bcount {
+        let bx: i32 = layout::layout_box_x(boxes, bi);
+        let by: i32 = layout::layout_box_y(boxes, bi);
+        let bw: i32 = layout::layout_box_w(boxes, bi);
+        let bh: i32 = layout::layout_box_h(boxes, bi);
+        let parent: i32 = layout::layout_box_parent(boxes, bi);
+
+        let mut px0: i32 = 0;
+        let mut py0: i32 = 0;
+        let mut px1: i32 = w;
+        let mut py1: i32 = h;
+        if parent >= 0 {
+            px0 = clip_x0(clips, parent);
+            py0 = clip_y0(clips, parent);
+            px1 = clip_x1(clips, parent);
+            py1 = clip_y1(clips, parent);
+        }
+        let cx0: i32 = max_i(px0, max_i(bx, 0));
+        let cy0: i32 = max_i(py0, max_i(by, 0));
+        let cx1: i32 = min_i(px1, min_i(bx + bw, w));
+        let cy1: i32 = min_i(py1, min_i(by + bh, h));
+        let bt: i32 = layout::layout_style_bt(styles, bi);
+        let br: i32 = layout::layout_style_br(styles, bi);
+        let bb: i32 = layout::layout_style_bb(styles, bi);
+        let bl: i32 = layout::layout_style_bl(styles, bi);
+        // Store clamped non-negative clip rect for descendants.
+        // For `overflow: hidden`, clip descendants strictly inside the padding box
+        // so overflowing children/text never overwrite the box's borders.
+        let mut scx0: i32 = cx0;
+        let mut scy0: i32 = cy0;
+        let mut scx1: i32 = cx1;
+        let mut scy1: i32 = cy1;
+        if layout::layout_style_overflow(styles, bi) == layout::OVERFLOW_HIDDEN() {
+            scx0 = max_i(scx0, bx + bl);
+            scy0 = max_i(scy0, by + bt);
+            scx1 = min_i(scx1, bx + bw - br);
+            scy1 = min_i(scy1, by + bh - bb);
+        }
+        if scx1 < scx0 { scx1 = scx0; }
+        if scy1 < scy0 { scy1 = scy0; }
+        if push_clip(clips, scx0, scy0, scx1, scy1) != 0 {
+            let _fr: i32 = buf_free(rules_buf);
+            let _fs: i32 = buf_free(spans);
+            let _fc: i32 = buf_free(clips);
+            return ERR_LIMIT();
+        }
+
+        // Background fill
+        if layout::layout_style_has_bg(styles, bi) == 1 {
+            let bg: i32 = layout::layout_style_bg(styles, bi);
+            let _fb: i32 = fill_rect_clipped(canvas, w, h, bx, by, bx + bw, by + bh,
+                                             px0, py0, px1, py1, bg);
+        }
+
+        // 4-sided borders
+        let bcol: i32 = layout::layout_style_border_color(styles, bi);
+        if bt > 0 {
+            let _t: i32 = fill_rect_clipped(canvas, w, h, bx, by, bx + bw, by + bt,
+                                            px0, py0, px1, py1, bcol);
+        }
+        if bb > 0 {
+            let _b: i32 = fill_rect_clipped(canvas, w, h, bx, by + bh - bb, bx + bw, by + bh,
+                                            px0, py0, px1, py1, bcol);
+        }
+        if bl > 0 {
+            let _l: i32 = fill_rect_clipped(canvas, w, h, bx, by, bx + bl, by + bh,
+                                            px0, py0, px1, py1, bcol);
+        }
+        if br > 0 {
+            let _r: i32 = fill_rect_clipped(canvas, w, h, bx + bw - br, by, bx + bw, by + bh,
+                                            px0, py0, px1, py1, bcol);
+        }
+
+        // Direct text children of this box's DOM node, placed in flow order.
+        let node: i32 = layout::layout_box_node(boxes, bi);
+        let ox: i32 = bx + layout::layout_box_cx(boxes, bi);
+        let oy: i32 = by + layout::layout_box_cy(boxes, bi);
+        let cw: i32 = layout::layout_box_cw(boxes, bi);
+        let fg: i32 = layout::layout_style_fg(styles, bi);
+        let mut fscale: i32 = layout::layout_style_font_scale(styles, bi);
+        if fscale < 1 { fscale = 1; }
+        let eff_fw: i32 = font_w * fscale;
+        let mut eff_lh: i32 = layout::layout_style_line_h(styles, bi);
+        if eff_lh <= 0 { eff_lh = line_h * fscale; }
+        let align: i32 = layout::layout_style_text_align(styles, bi);
+
+        // List bullet marker for <li> inside <ul> (3x3 scaled square marker).
+        let lstyle: i32 = layout::layout_style_list_style(styles, bi);
+        if lstyle != layout::LIST_STYLE_NONE() {
+            let bsz: i32 = 3 * fscale;
+            let mut mx: i32 = bx - bsz - 5;
+            if mx < px0 { mx = bx + bl + 4; }
+            let mut my: i32 = oy;
+            if eff_lh > bsz { my = oy + (eff_lh - bsz) / 2; }
+            let _bm: i32 = fill_rect_clipped(canvas, w, h, mx, my, mx + bsz, my + bsz,
+                                             px0, py0, px1, py1, fg);
+        }
+
+        let mut cur_y: i32 = oy;
+        let mut next_child_box: i32 = bi + 1;
+        let mut child: i32 = dom::node_first_child(d, node);
+        while child >= 0 {
+            let kind: i32 = dom::node_kind(d, child);
+            if kind == dom::NODE_ELEMENT() {
+                // Find the box corresponding to this child element (if visible).
+                let mut found: i32 = -1;
+                let mut probe: i32 = next_child_box;
+                while probe < bcount {
+                    let pp: i32 = layout::layout_box_parent(boxes, probe);
+                    if pp < bi { break; }
+                    if pp == bi && layout::layout_box_node(boxes, probe) == child {
+                        found = probe;
+                        break;
+                    }
+                    probe = probe + 1;
+                }
+                if found >= 0 {
+                    let cy_bot: i32 = layout::layout_box_y(boxes, found) + layout::layout_box_h(boxes, found);
+                    let mb: i32 = layout::node_margin_bottom_ex(d, child, cw, ua_defaults, spans, rules_buf);
+                    if cy_bot + mb > cur_y { cur_y = cy_bot + mb; }
+                    next_child_box = found + 1;
+                }
+            } else if kind == dom::NODE_TEXT() {
+                let toff: i32 = dom::node_val_off(d, child);
+                let tlen: i32 = dom::node_val_len(d, child);
+                if text_has_content(d, toff, tlen) == 1 {
+                    let adv: i32 = draw_text_node_clipped(canvas, w, h, d, toff, tlen,
+                                                          ox, cur_y, cw, eff_fw, eff_lh,
+                                                          fscale, align,
+                                                          scx0, scy0, scx1, scy1, fg);
+                    cur_y = cur_y + adv;
+                }
+            }
+            child = dom::node_next_sibling(d, child);
+        }
+
+        bi = bi + 1;
+    }
+
+    let _fr: i32 = buf_free(rules_buf);
+    let _fs: i32 = buf_free(spans);
+    let _fc: i32 = buf_free(clips);
+    return ERR_OK();
+}
+
+// ---- Image encoders ----
+
+fn push_u16_le(out: Buf, v: i32) -> i32 {
+    if buf_push(out, v & 255) != 0 { return ERR_ALLOC(); }
+    if buf_push(out, (v >> 8) & 255) != 0 { return ERR_ALLOC(); }
+    return 0;
+}
+
+fn push_u32_le_exact(out: Buf, v: i32) -> i32 {
+    if buf_push(out, v & 255) != 0 { return ERR_ALLOC(); }
+    if buf_push(out, (v >> 8) & 255) != 0 { return ERR_ALLOC(); }
+    if buf_push(out, (v >> 16) & 255) != 0 { return ERR_ALLOC(); }
+    if buf_push(out, (v >> 24) & 255) != 0 { return ERR_ALLOC(); }
+    return 0;
+}
+
+// Exports RGB24 canvas as binary PPM (P6).
+pub fn encode_ppm(canvas: Buf, w: i32, h: i32, out: Buf) -> i32 {
+    let need: i32 = canvas_byte_size(w, h);
+    if need < 0 { return need; }
+    if buf_len(canvas) != need || buf_len(out) < 0 { return ERR_INVALID(); }
+    let _c: i32 = buf_clear(out);
+    if dom::out_push_str(out, "P6\n") != 0 { return ERR_ALLOC(); }
+    if layout::append_i32(out, w) != 0 { return ERR_ALLOC(); }
+    if buf_push(out, 32) != 0 { return ERR_ALLOC(); }
+    if layout::append_i32(out, h) != 0 { return ERR_ALLOC(); }
+    if dom::out_push_str(out, "\n255\n") != 0 { return ERR_ALLOC(); }
+    let mut i: i32 = 0;
+    while i < need {
+        let v: i32 = buf_get(canvas, i);
+        if v < 0 { return ERR_INVALID(); }
+        if buf_push(out, v) != 0 { return ERR_ALLOC(); }
+        i = i + 1;
+    }
+    return ERR_OK();
+}
+
+// Exports RGB24 canvas as 24-bit uncompressed bottom-up BMP (BITMAPINFOHEADER).
+pub fn encode_bmp(canvas: Buf, w: i32, h: i32, out: Buf) -> i32 {
+    let need: i32 = canvas_byte_size(w, h);
+    if need < 0 { return need; }
+    if buf_len(canvas) != need || buf_len(out) < 0 { return ERR_INVALID(); }
+    let stride: i32 = bmp_row_stride(w);
+    let fsize: i32 = bmp_file_size(w, h);
+    if stride < 0 || fsize < 0 { return ERR_LIMIT(); }
+    let pixel_bytes: i32 = stride * h;
+    let pad: i32 = stride - w * 3;
+    let _c: i32 = buf_clear(out);
+
+    // BITMAPFILEHEADER (14 bytes)
+    if buf_push(out, 66) != 0 { return ERR_ALLOC(); }  // 'B'
+    if buf_push(out, 77) != 0 { return ERR_ALLOC(); }  // 'M'
+    if push_u32_le_exact(out, fsize) != 0 { return ERR_ALLOC(); }
+    if push_u32_le_exact(out, 0) != 0 { return ERR_ALLOC(); }
+    if push_u32_le_exact(out, 54) != 0 { return ERR_ALLOC(); }
+
+    // BITMAPINFOHEADER (40 bytes)
+    if push_u32_le_exact(out, 40) != 0 { return ERR_ALLOC(); }
+    if push_u32_le_exact(out, w) != 0 { return ERR_ALLOC(); }
+    if push_u32_le_exact(out, h) != 0 { return ERR_ALLOC(); }
+    if push_u16_le(out, 1) != 0 { return ERR_ALLOC(); }     // planes
+    if push_u16_le(out, 24) != 0 { return ERR_ALLOC(); }    // bits per pixel
+    if push_u32_le_exact(out, 0) != 0 { return ERR_ALLOC(); } // BI_RGB
+    if push_u32_le_exact(out, pixel_bytes) != 0 { return ERR_ALLOC(); }
+    if push_u32_le_exact(out, 2835) != 0 { return ERR_ALLOC(); } // 72 DPI
+    if push_u32_le_exact(out, 2835) != 0 { return ERR_ALLOC(); }
+    if push_u32_le_exact(out, 0) != 0 { return ERR_ALLOC(); }
+    if push_u32_le_exact(out, 0) != 0 { return ERR_ALLOC(); }
+
+    // Pixel rows bottom-up, BGR byte order, padded to 4-byte boundary.
+    let mut y: i32 = h - 1;
+    while y >= 0 {
+        let mut x: i32 = 0;
+        let row_off: i32 = y * w * 3;
+        while x < w {
+            let p: i32 = row_off + x * 3;
+            let r: i32 = buf_get(canvas, p);
+            let g: i32 = buf_get(canvas, p + 1);
+            let b: i32 = buf_get(canvas, p + 2);
+            if r < 0 || g < 0 || b < 0 { return ERR_INVALID(); }
+            if buf_push(out, b) != 0 { return ERR_ALLOC(); }
+            if buf_push(out, g) != 0 { return ERR_ALLOC(); }
+            if buf_push(out, r) != 0 { return ERR_ALLOC(); }
+            x = x + 1;
+        }
+        let mut pk: i32 = 0;
+        while pk < pad {
+            if buf_push(out, 0) != 0 { return ERR_ALLOC(); }
+            pk = pk + 1;
+        }
+        y = y - 1;
+    }
+    return ERR_OK();
+}
+
+// High-level helper: styled layout + rasterize into `canvas`.
+pub fn render_document(d: &dom::Dom, w: i32, h: i32, canvas: Buf, font_w: i32, line_h: i32) -> i32 {
+    return render_document_ex(d, w, h, canvas, font_w, line_h, 0);
+}
+
+// High-level helper with Track B5 UA defaults enabled.
+pub fn render_document_ua(d: &dom::Dom, w: i32, h: i32, canvas: Buf, font_w: i32, line_h: i32) -> i32 {
+    return render_document_ex(d, w, h, canvas, font_w, line_h, 1);
+}
+
+fn render_document_ex(d: &dom::Dom, w: i32, h: i32, canvas: Buf, font_w: i32, line_h: i32,
+                      ua_defaults: i32) -> i32 {
+    let need: i32 = canvas_byte_size(w, h);
+    if need < 0 { return need; }
+    let boxes: Buf = buf_new(layout::MAX_BOXES() * layout::BOX_FIELDS() * 4 + 16);
+    if buf_len(boxes) < 0 { return ERR_ALLOC(); }
+    let styles: Buf = buf_new(layout::MAX_BOXES() * layout::STYLE_FIELDS() * 4 + 16);
+    if buf_len(styles) < 0 {
+        let _fb: i32 = buf_free(boxes);
+        return ERR_ALLOC();
+    }
+    let mut lrc: i32 = 0;
+    if ua_defaults == 1 {
+        lrc = layout::layout_compute_styled_ua_ex(d, w, h, boxes, styles, font_w, line_h);
+    } else {
+        lrc = layout::layout_compute_styled_ex(d, w, h, boxes, styles, font_w, line_h);
+    }
+    if lrc != 0 {
+        let _fs: i32 = buf_free(styles);
+        let _fb: i32 = buf_free(boxes);
+        return lrc;
+    }
+    let rrc: i32 = render_to_canvas_ex(d, boxes, styles, w, h, canvas, font_w, line_h, ua_defaults);
+    let _fs: i32 = buf_free(styles);
+    let _fb: i32 = buf_free(boxes);
+    return rrc;
+}

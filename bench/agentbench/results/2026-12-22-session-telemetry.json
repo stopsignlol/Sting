@@ -1,0 +1,91 @@
+[
+  {
+    "model": "flash_lite",
+    "language": "Sting",
+    "conversation_id": "0cfd0b72-47ce-4666-a348-71a36f69c2a1",
+    "planner_steps": 114,
+    "tool_calls": 113,
+    "input_tokens": 419423,
+    "cache_read_tokens": 7747042,
+    "output_tokens": 74740,
+    "total_fresh_tokens": 494163,
+    "total_context_tokens": 8241205,
+    "contamination_flags": [
+      "VERIFIERS",
+      "suite_v2.py"
+    ]
+  },
+  {
+    "model": "flash_lite",
+    "language": "Rust",
+    "conversation_id": "545d5476-aa9a-42b7-b1fe-15d051d92ee3",
+    "planner_steps": 60,
+    "tool_calls": 105,
+    "input_tokens": 155936,
+    "cache_read_tokens": 1550647,
+    "output_tokens": 15435,
+    "total_fresh_tokens": 171371,
+    "total_context_tokens": 1722018,
+    "contamination_flags": [
+      "VERIFIERS"
+    ]
+  },
+  {
+    "model": "flash",
+    "language": "Sting",
+    "conversation_id": "7eb4587c-656e-4381-bf93-0ac4d3a75703",
+    "planner_steps": 6,
+    "tool_calls": 5,
+    "input_tokens": 58345,
+    "cache_read_tokens": 168519,
+    "output_tokens": 40406,
+    "total_fresh_tokens": 98751,
+    "total_context_tokens": 267270,
+    "contamination_flags": []
+  },
+  {
+    "model": "flash",
+    "language": "Rust",
+    "conversation_id": "31318782-ff99-481e-88bb-e25835a0028b",
+    "planner_steps": 8,
+    "tool_calls": 7,
+    "input_tokens": 51174,
+    "cache_read_tokens": 208418,
+    "output_tokens": 21115,
+    "total_fresh_tokens": 72289,
+    "total_context_tokens": 280707,
+    "contamination_flags": []
+  },
+  {
+    "model": "pro",
+    "language": "Sting",
+    "conversation_id": "471e6404-7ab2-48a9-b011-60a447e08395",
+    "planner_steps": 7,
+    "tool_calls": 6,
+    "input_tokens": 57727,
+    "cache_read_tokens": 172606,
+    "output_tokens": 38301,
+    "total_fresh_tokens": 96028,
+    "total_context_tokens": 268634,
+    "contamination_flags": [
+      "VERIFIERS"
+    ]
+  },
+  {
+    "model": "pro",
+    "language": "Rust",
+    "conversation_id": "a181fa06-3b46-4c77-8293-2d4870123d7f",
+    "planner_steps": 7,
+    "tool_calls": 10,
+    "input_tokens": 42923,
+    "cache_read_tokens": 139018,
+    "output_tokens": 19433,
+    "total_fresh_tokens": 62356,
+    "total_context_tokens": 201374,
+    "contamination_flags": [
+      "VERIFIERS",
+      "examples/",
+      "selfhost/"
+    ]
+  }
+]

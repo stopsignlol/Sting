@@ -1,0 +1,207 @@
+// stdlib/http_util_test.sting
+// Test harness for stdlib/http_util.sting (RFC 9110 / RFC 3986 security checks).
+mod http_util;
+
+fn is_ok_i64(r: Result<i64, i32>, want: i64) -> bool {
+    match r {
+        Ok(v) => if v == want { true } else { false },
+        Err(_) => false,
+    }
+}
+
+fn is_err_i64(r: Result<i64, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_ok_unit(r: Result<(), i32>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_err_unit(r: Result<(), i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn check_url_ok(src: str, want: str) {
+    let mut out = String::new();
+    assert(is_ok_unit(http_util::url_decode(src, &mut out)));
+    assert(str_eq(out.as_str(), want) == 1);
+}
+
+fn check_url_err(src: str, want_err: i32) {
+    let mut out = String::from("keep");
+    assert(is_err_unit(http_util::url_decode(src, &mut out), want_err));
+    // Verify atomic error behavior: out must be untouched.
+    assert(str_eq(out.as_str(), "keep") == 1);
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+
+    // 1. validate_header_name — positive RFC 9110 tchar vectors.
+    assert(http_util::validate_header_name("Host"));
+    assert(http_util::validate_header_name("Content-Type"));
+    assert(http_util::validate_header_name("X-Custom_Header.1"));
+    assert(http_util::validate_header_name("!#$%&'*+-.^_`|~09AZaz"));
+    assert(http_util::validate_header_name("a"));
+    passed += 5;
+
+    // 2. validate_header_name — negative vectors (empty, space, colon, CRLF, CTL, delims).
+    assert(!http_util::validate_header_name(""));
+    assert(!http_util::validate_header_name("Content Type"));
+    assert(!http_util::validate_header_name(" Host"));
+    assert(!http_util::validate_header_name("Host "));
+    assert(!http_util::validate_header_name("Host:"));
+    assert(!http_util::validate_header_name("X:Injected"));
+    assert(!http_util::validate_header_name("X\r\nY"));
+    assert(!http_util::validate_header_name("X\rY"));
+    assert(!http_util::validate_header_name("X\nY"));
+    assert(!http_util::validate_header_name("X\tY"));
+    assert(!http_util::validate_header_name("Bad/Name"));
+    assert(!http_util::validate_header_name("Bad(Name)"));
+    assert(!http_util::validate_header_name("Bad<Name>"));
+    assert(!http_util::validate_header_name("Bad\"Name"));
+    assert(!http_util::validate_header_name("Bad=Name"));
+    assert(!http_util::validate_header_name("Bad?Name"));
+    let mut hname_ctl = String::from("X");
+    hname_ctl.push_byte(0x01);
+    assert(!http_util::validate_header_name(hname_ctl.as_str()));
+    let mut hname_del = String::from("X");
+    hname_del.push_byte(0x7F);
+    assert(!http_util::validate_header_name(hname_del.as_str()));
+    let mut hname_hi = String::from("X");
+    hname_hi.push_byte(0x80);
+    assert(!http_util::validate_header_name(hname_hi.as_str()));
+    passed += 19;
+
+    // 3. validate_header_value — positive vectors (empty, ASCII, SP, HTAB, obs-text).
+    assert(http_util::validate_header_value(""));
+    assert(http_util::validate_header_value("application/json; charset=utf-8"));
+    assert(http_util::validate_header_value("a\tb\tc"));
+    assert(http_util::validate_header_value("hello world!"));
+    let mut hval_obs = String::from("v:");
+    hval_obs.push_byte(0x80);
+    hval_obs.push_byte(0xFE);
+    assert(http_util::validate_header_value(hval_obs.as_str()));
+    passed += 5;
+
+    // 4. validate_header_value — negative vectors (CRLF smuggling, CTL, DEL).
+    assert(!http_util::validate_header_value("ok\r\nEvil: 1"));
+    assert(!http_util::validate_header_value("ok\rEvil"));
+    assert(!http_util::validate_header_value("ok\nEvil"));
+    assert(!http_util::validate_header_value("\r\n"));
+    let mut hval_vt = String::from("ok");
+    hval_vt.push_byte(0x0B);
+    assert(!http_util::validate_header_value(hval_vt.as_str()));
+    let mut hval_ff = String::from("ok");
+    hval_ff.push_byte(0x0C);
+    assert(!http_util::validate_header_value(hval_ff.as_str()));
+    let mut hval_esc = String::from("ok");
+    hval_esc.push_byte(0x1B);
+    assert(!http_util::validate_header_value(hval_esc.as_str()));
+    let mut hval_del = String::from("ok");
+    hval_del.push_byte(0x7F);
+    assert(!http_util::validate_header_value(hval_del.as_str()));
+    let mut hval_soh = String::from("ok");
+    hval_soh.push_byte(0x01);
+    assert(!http_util::validate_header_value(hval_soh.as_str()));
+    passed += 9;
+
+    // 5. validate_content_length — positive and negative vectors.
+    assert(is_ok_i64(http_util::validate_content_length("0", 1024), 0));
+    assert(is_ok_i64(http_util::validate_content_length("42", 1024), 42));
+    assert(is_ok_i64(http_util::validate_content_length("1024", 1024), 1024));
+    assert(is_ok_i64(http_util::validate_content_length("9223372036854775807", 9223372036854775807), 9223372036854775807));
+    assert(is_err_i64(http_util::validate_content_length("", 1024), 1));
+    assert(is_err_i64(http_util::validate_content_length("10", -1), 1));
+    assert(is_err_i64(http_util::validate_content_length("+10", 1024), 2));
+    assert(is_err_i64(http_util::validate_content_length("-1", 1024), 2));
+    assert(is_err_i64(http_util::validate_content_length(" 10", 1024), 2));
+    assert(is_err_i64(http_util::validate_content_length("10 ", 1024), 2));
+    assert(is_err_i64(http_util::validate_content_length("\t10", 1024), 2));
+    assert(is_err_i64(http_util::validate_content_length("10\r\n", 1024), 2));
+    assert(is_err_i64(http_util::validate_content_length("10, 10", 1024), 2));
+    assert(is_err_i64(http_util::validate_content_length("10a", 1024), 2));
+    assert(is_err_i64(http_util::validate_content_length("0x10", 1024), 2));
+    assert(is_err_i64(http_util::validate_content_length("9223372036854775808", 9223372036854775807), 3));
+    assert(is_err_i64(http_util::validate_content_length("99999999999999999999", 9223372036854775807), 3));
+    assert(is_err_i64(http_util::validate_content_length("1025", 1024), 4));
+    passed += 18;
+
+    // 6. validate_request_path — positive vectors.
+    assert(http_util::validate_request_path("/"));
+    assert(http_util::validate_request_path("/index.html"));
+    assert(http_util::validate_request_path("/api/v1/users/42?role=admin&sort=asc"));
+    assert(http_util::validate_request_path("/files/report..v2.pdf"));
+    assert(http_util::validate_request_path("/search?q=1..10#top"));
+    assert(http_util::validate_request_path("/users/jane%20doe"));
+    assert(http_util::validate_request_path("/static/app.js"));
+    passed += 7;
+
+    // 7. validate_request_path — negative vectors (smuggling, traversal, NUL, space, backslash).
+    assert(!http_util::validate_request_path(""));
+    assert(!http_util::validate_request_path("index.html"));
+    assert(!http_util::validate_request_path("http://evil.com/"));
+    assert(!http_util::validate_request_path("/a b"));
+    assert(!http_util::validate_request_path("/a\r\nHost: evil"));
+    assert(!http_util::validate_request_path("/a\nb"));
+    assert(!http_util::validate_request_path("/a\rb"));
+    assert(!http_util::validate_request_path("/a\tb"));
+    assert(!http_util::validate_request_path("/a\\b"));
+    assert(!http_util::validate_request_path("/.."));
+    assert(!http_util::validate_request_path("/../etc/passwd"));
+    assert(!http_util::validate_request_path("/a/../b"));
+    assert(!http_util::validate_request_path("/a/.."));
+    assert(!http_util::validate_request_path("/a/../"));
+    assert(!http_util::validate_request_path("/%2e%2e/etc/passwd"));
+    assert(!http_util::validate_request_path("/%2E%2E/secret"));
+    assert(!http_util::validate_request_path("/.%2e/secret"));
+    assert(!http_util::validate_request_path("/%2e./secret"));
+    assert(!http_util::validate_request_path("/a/%2f/b"));
+    assert(!http_util::validate_request_path("/a/%5c/b"));
+    assert(!http_util::validate_request_path("/a%00b"));
+    assert(!http_util::validate_request_path("/search?q=a%00b"));
+    assert(!http_util::validate_request_path("/bad%2"));
+    assert(!http_util::validate_request_path("/bad%ZZ"));
+    let mut path_del = String::from("/a");
+    path_del.push_byte(0x7F);
+    assert(!http_util::validate_request_path(path_del.as_str()));
+    passed += 25;
+
+    // 8. url_decode — positive vectors (including '+' literal preservation).
+    check_url_ok("", "");
+    check_url_ok("hello", "hello");
+    check_url_ok("hello%20world", "hello world");
+    check_url_ok("%2F%2f%3A%3a%2B", "//::+");
+    check_url_ok("a+b=c%21", "a+b=c!");
+    check_url_ok("%7e", "~");
+    check_url_ok("%C3%A9", "é");
+    passed += 7;
+
+    // 9. url_decode — negative vectors (truncated '%', invalid hex, NUL '%00').
+    check_url_err("%", 2);
+    check_url_err("%2", 2);
+    check_url_err("abc%", 2);
+    check_url_err("abc%A", 2);
+    check_url_err("%ZZ", 3);
+    check_url_err("%2G", 3);
+    check_url_err("%g0", 3);
+    check_url_err("% 0", 3);
+    check_url_err("%00", 4);
+    check_url_err("ok%00evil", 4);
+    check_url_err("ok%20then%00", 4);
+    passed += 11;
+
+    print_str("http_util_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

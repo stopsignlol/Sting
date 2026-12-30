@@ -1,0 +1,32 @@
+copy struct Acc { val: i32 }
+
+trait Counter {
+    fn get(&self) -> i32;
+    fn add(&mut self, delta: i32) -> i32;
+    fn scaled(self, k: i32) -> i32;
+}
+
+impl Counter for Acc {
+    fn get(&self) -> i32 {
+        return self.val;
+    }
+    fn add(&mut self, delta: i32) -> i32 {
+        self.val = self.val + delta;
+        return self.val;
+    }
+    fn scaled(self, k: i32) -> i32 {
+        return self.val * k;
+    }
+}
+
+fn read_counter<T: Counter>(c: T) -> i32 {
+    return c.scaled(3);
+}
+fn main() -> i32 {
+    let mut a = Acc { val: 5 };
+    if a.get() != 5 { return 7; }
+    if a.add(7) != 12 { return 8; }
+    if read_counter(a) != 36 { return 9; }
+    if a.scaled(2) != 24 { return 10; }
+    return 0;
+}

@@ -1,0 +1,229 @@
+// stdlib/base64_test.sting
+// Test harness for stdlib/base64.sting (RFC 4648 Base64 + strict lowercase hex).
+mod base64;
+
+fn is_ok_unit(r: Result<(), i32>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_err_code_unit(r: Result<(), i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_ok_i32(r: Result<i32, i32>, want: i32) -> bool {
+    match r {
+        Ok(v) => if v == want { true } else { false },
+        Err(_) => false,
+    }
+}
+
+fn is_err_code_i32(r: Result<i32, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn check_b64_vec(plain: str, expected: str) {
+    let mut enc = String::new();
+    assert(is_ok_unit(base64::b64_encode_str(plain, &mut enc)));
+    assert(str_eq(enc.as_str(), expected) == 1);
+    assert(base64::b64_encoded_len(str_len(plain)) == str_len(expected));
+
+    let plen = str_len(plain);
+    assert(is_ok_i32(base64::b64_decoded_len(expected), plen));
+
+    let dec = buf_new(plen + 16);
+    defer { dec.free(); }
+    assert(is_ok_i32(base64::b64_decode(expected, dec), plen));
+    assert(dec.len() == plen);
+    for i in 0..plen {
+        assert(dec.get(i) == str_byte(plain, i));
+    }
+}
+
+fn check_hex_vec(plain: str, expected: str) {
+    let mut enc = String::new();
+    assert(is_ok_unit(base64::hex_encode_str(plain, &mut enc)));
+    assert(str_eq(enc.as_str(), expected) == 1);
+    assert(base64::hex_encoded_len(str_len(plain)) == str_len(expected));
+
+    let plen = str_len(plain);
+    assert(is_ok_i32(base64::hex_decoded_len(expected), plen));
+
+    let dec = buf_new(plen + 16);
+    defer { dec.free(); }
+    assert(is_ok_i32(base64::hex_decode(expected, dec), plen));
+    assert(dec.len() == plen);
+    for i in 0..plen {
+        assert(dec.get(i) == str_byte(plain, i));
+    }
+}
+
+fn check_b64_err(input: str, want_err: i32) {
+    assert(is_err_code_i32(base64::b64_decoded_len(input), want_err));
+    let out = buf_new(64);
+    defer { out.free(); }
+    // Pre-populate sentinel byte to prove error path is atomic (no partial writes).
+    out.push(0xAA);
+    assert(is_err_code_i32(base64::b64_decode(input, out), want_err));
+    assert(out.len() == 1);
+    assert(out.get(0) == 0xAA);
+}
+
+fn check_hex_err(input: str, want_err: i32) {
+    assert(is_err_code_i32(base64::hex_decoded_len(input), want_err));
+    let out = buf_new(64);
+    defer { out.free(); }
+    out.push(0xBB);
+    assert(is_err_code_i32(base64::hex_decode(input, out), want_err));
+    assert(out.len() == 1);
+    assert(out.get(0) == 0xBB);
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+
+    // 1. Official RFC 4648 section 10 Base64 test vectors (7 vectors).
+    check_b64_vec("", "");
+    check_b64_vec("f", "Zg==");
+    check_b64_vec("fo", "Zm8=");
+    check_b64_vec("foo", "Zm9v");
+    check_b64_vec("foob", "Zm9vYg==");
+    check_b64_vec("fooba", "Zm9vYmE=");
+    check_b64_vec("foobar", "Zm9vYmFy");
+    passed += 7;
+
+    // 2. Official RFC 4648 section 10 lowercase hex vectors (7 vectors).
+    check_hex_vec("", "");
+    check_hex_vec("f", "66");
+    check_hex_vec("fo", "666f");
+    check_hex_vec("foo", "666f6f");
+    check_hex_vec("foob", "666f6f62");
+    check_hex_vec("fooba", "666f6f6261");
+    check_hex_vec("foobar", "666f6f626172");
+    passed += 7;
+
+    // 3. Full binary byte round-trip 0x00..=0xFF for Base64 (1 vector).
+    let bin = buf_new(256);
+    defer { bin.free(); }
+    for i in 0..=255 {
+        assert(bin.push(i) >= 0);
+    }
+    let mut b64_bin = String::new();
+    assert(is_ok_unit(base64::b64_encode(bin, &mut b64_bin)));
+    assert(b64_bin.len() == 344); // ceil(256/3) * 4 = 86 * 4
+    let b64_dec = buf_new(256);
+    defer { b64_dec.free(); }
+    assert(is_ok_i32(base64::b64_decode(b64_bin.as_str(), b64_dec), 256));
+    assert(b64_dec.len() == 256);
+    for i in 0..=255 {
+        assert(b64_dec.get(i) == i);
+    }
+    passed += 1;
+
+    // 4. Full binary byte round-trip 0x00..=0xFF for lowercase hex (1 vector).
+    let mut hex_bin = String::new();
+    assert(is_ok_unit(base64::hex_encode(bin, &mut hex_bin)));
+    assert(hex_bin.len() == 512);
+    let hex_dec = buf_new(256);
+    defer { hex_dec.free(); }
+    assert(is_ok_i32(base64::hex_decode(hex_bin.as_str(), hex_dec), 256));
+    assert(hex_dec.len() == 256);
+    for i in 0..=255 {
+        assert(hex_dec.get(i) == i);
+    }
+    passed += 1;
+
+    // 5. Special 3-byte binary vectors exercising '+' (62) and '/' (63).
+    let spec = buf_new(3);
+    defer { spec.free(); }
+    spec.push(0xFB); spec.push(0xEF); spec.push(0xBE); // 111110 111110 111110 111110 -> "++++"
+    let mut spec_s = String::new();
+    assert(is_ok_unit(base64::b64_encode(spec, &mut spec_s)));
+    assert(str_eq(spec_s.as_str(), "++++") == 1);
+    spec.clear(); spec_s.clear();
+    spec.push(0xFF); spec.push(0xFF); spec.push(0xFF); // "////"
+    assert(is_ok_unit(base64::b64_encode(spec, &mut spec_s)));
+    assert(str_eq(spec_s.as_str(), "////") == 1);
+    let spec_d = buf_new(8);
+    defer { spec_d.free(); }
+    assert(is_ok_i32(base64::b64_decode("++//", spec_d), 3));
+    assert(spec_d.get(0) == 0xFB && spec_d.get(1) == 0xEF && spec_d.get(2) == 0xFF);
+    passed += 3;
+
+    // 6. Encoded-len edge cases (overflow & negative).
+    assert(base64::b64_encoded_len(-1) == -1);
+    assert(base64::b64_encoded_len(0x7FFF_FFFF) == -1);
+    assert(base64::hex_encoded_len(-1) == -1);
+    assert(base64::hex_encoded_len(0x4000_0000) == -1);
+    passed += 4;
+
+    // 7. Invalid Base64 inputs: length, alphabet, URL-safe chars, whitespace, padding, non-canonical.
+    check_b64_err("Z", 2);         // len % 4 != 0
+    check_b64_err("Zg", 2);        // missing padding
+    check_b64_err("Zg=", 2);       // truncated padding
+    check_b64_err("Zg==A", 2);     // trailing char after padding
+    check_b64_err("Zm9vY", 2);     // len 5
+    check_b64_err("Zm9!", 1);      // invalid char '!'
+    check_b64_err("Zm9-", 1);      // URL-safe '-' rejected in standard alphabet
+    check_b64_err("Zm9_", 1);      // URL-safe '_' rejected in standard alphabet
+    check_b64_err("Zm 9", 1);      // embedded space rejected
+    check_b64_err("Zm9\n", 1);     // trailing LF rejected
+    check_b64_err("====", 3);      // padding in first 2 chars
+    check_b64_err("=AAA", 3);      // leading '='
+    check_b64_err("A=AA", 3);      // '=' at pos 1
+    check_b64_err("AA=A", 3);      // '=' at pos 2 without pos 3 '='
+    check_b64_err("A===", 3);      // triple padding
+    check_b64_err("Zg==AAAA", 3);  // padding not in final quantum
+    check_b64_err("Zm8=AAAA", 3);  // single padding not in final quantum
+    check_b64_err("Zh==", 4);      // non-canonical: 'h' (33) has low 4 bits 0001 != 0
+    check_b64_err("Zz==", 4);      // non-canonical: low 4 bits nonzero
+    check_b64_err("Zm9=", 4);      // non-canonical: '9' (61) has low 2 bits 01 != 0
+    check_b64_err("Zm-=", 1);      // invalid char before non-canonical check
+    passed += 21;
+
+    // 8. Invalid lowercase hex inputs.
+    check_hex_err("6", 2);         // odd len
+    check_hex_err("666", 2);       // odd len
+    check_hex_err("666F", 1);      // uppercase 'F' rejected (strict lowercase)
+    check_hex_err("AB", 1);        // uppercase rejected
+    check_hex_err("0x66", 1);      // '0x' prefix rejected
+    check_hex_err("66 6f", 2);     // space (odd len)
+    check_hex_err("66  ", 1);      // spaces (even len)
+    check_hex_err("zz", 1);        // non-hex letters
+    check_hex_err("6g", 1);        // 'g' out of range
+    passed += 9;
+
+    // 9. Capacity exceeded / invalid Buf handle errors.
+    let small = buf_new(2);
+    defer { small.free(); }
+    assert(is_err_code_i32(base64::b64_decode("Zm9v", small), 5));
+    assert(is_err_code_i32(base64::hex_decode("666f6f", small), 5));
+    let bad = buf_new(-5);
+    let mut dummy = String::new();
+    assert(is_err_code_unit(base64::b64_encode(bad, &mut dummy), 5));
+    assert(is_err_code_unit(base64::hex_encode(bad, &mut dummy), 5));
+    assert(is_err_code_i32(base64::b64_decode("Zg==", bad), 5));
+    assert(is_err_code_i32(base64::hex_decode("66", bad), 5));
+    passed += 6;
+
+    // 10. Appending semantics on non-empty output String.
+    let mut app = String::from("hdr:");
+    assert(is_ok_unit(base64::b64_encode_str("fo", &mut app)));
+    assert(str_eq(app.as_str(), "hdr:Zm8=") == 1);
+    assert(is_ok_unit(base64::hex_encode_str("f", &mut app)));
+    assert(str_eq(app.as_str(), "hdr:Zm8=66") == 1);
+    passed += 2;
+
+    print_str("base64_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

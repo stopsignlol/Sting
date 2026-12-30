@@ -1,0 +1,951 @@
+{
+  "tiktoken_version": "0.14.0",
+  "tokenizers": [
+    "o200k_base",
+    "cl100k_base"
+  ],
+  "baselines": [
+    {
+      "task": "kv_store",
+      "variant": "sting_m66",
+      "file": "examples/kv_store_m66.sting",
+      "metrics": {
+        "lines": 115,
+        "nbnc": 99,
+        "bytes": 4137,
+        "code_toks": 1299,
+        "o200k": 1487,
+        "cl100k": 1457,
+        "o200k_no_comments": 1437,
+        "cl100k_no_comments": 1407
+      },
+      "sections_o200k": {
+        "total_tokens": 1487,
+        "by_span_assignment": {
+          "comments": 51,
+          "structs": 69,
+          "helpers_new_err_empty": 95,
+          "core_ops": 516,
+          "kv_eq_helper": 43,
+          "main_tests": 713
+        }
+      },
+      "sections_cl100k": {
+        "total_tokens": 1457,
+        "by_span_assignment": {
+          "comments": 51,
+          "structs": 69,
+          "helpers_new_err_empty": 95,
+          "core_ops": 518,
+          "kv_eq_helper": 43,
+          "main_tests": 681
+        }
+      },
+      "categories_o200k": {
+        "total_tokens": 1487,
+        "cross_boundary_tokens": 637,
+        "categories": {
+          "comments": 51,
+          "attributes_vis": 0,
+          "free_fn_prefixes": 114,
+          "io_and_buf_helpers": 0,
+          "eq_helper_calls": 20,
+          "checked_math_helpers": 0,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 130,
+          "error_result_flow": 0,
+          "test_assert_macros": 32,
+          "types_and_decls": 91,
+          "control_flow_kw": 70,
+          "operators": 104,
+          "identifiers_literals": 319,
+          "punctuation": 359,
+          "whitespace_newlines": 197
+        }
+      },
+      "categories_cl100k": {
+        "total_tokens": 1457,
+        "cross_boundary_tokens": 637,
+        "categories": {
+          "comments": 51,
+          "attributes_vis": 0,
+          "free_fn_prefixes": 88,
+          "io_and_buf_helpers": 0,
+          "eq_helper_calls": 14,
+          "checked_math_helpers": 0,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 130,
+          "error_result_flow": 0,
+          "test_assert_macros": 32,
+          "types_and_decls": 93,
+          "control_flow_kw": 70,
+          "operators": 104,
+          "identifiers_literals": 319,
+          "punctuation": 359,
+          "whitespace_newlines": 197
+        }
+      }
+    },
+    {
+      "task": "kv_store",
+      "variant": "rust",
+      "file": "bench/suite/workloads/incremental_edit/kv_store_rs/src/main.rs",
+      "metrics": {
+        "lines": 142,
+        "nbnc": 124,
+        "bytes": 4219,
+        "code_toks": 1289,
+        "o200k": 1387,
+        "cl100k": 1384,
+        "o200k_no_comments": 1354,
+        "cl100k_no_comments": 1352
+      },
+      "sections_o200k": {
+        "total_tokens": 1387,
+        "by_span_assignment": {
+          "comments": 34,
+          "structs_and_derives": 102,
+          "impl_kvresult": 38,
+          "struct_kvstore": 21,
+          "impl_kvstore": 510,
+          "main_tests": 682
+        }
+      },
+      "sections_cl100k": {
+        "total_tokens": 1384,
+        "by_span_assignment": {
+          "comments": 33,
+          "structs_and_derives": 100,
+          "impl_kvresult": 38,
+          "struct_kvstore": 21,
+          "impl_kvstore": 510,
+          "main_tests": 682
+        }
+      },
+      "categories_o200k": {
+        "total_tokens": 1387,
+        "cross_boundary_tokens": 589,
+        "categories": {
+          "comments": 34,
+          "attributes_vis": 46,
+          "free_fn_prefixes": 0,
+          "io_and_buf_helpers": 0,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 0,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 64,
+          "error_result_flow": 6,
+          "test_assert_macros": 64,
+          "types_and_decls": 91,
+          "control_flow_kw": 46,
+          "operators": 114,
+          "identifiers_literals": 369,
+          "punctuation": 342,
+          "whitespace_newlines": 211
+        }
+      },
+      "categories_cl100k": {
+        "total_tokens": 1384,
+        "cross_boundary_tokens": 589,
+        "categories": {
+          "comments": 33,
+          "attributes_vis": 44,
+          "free_fn_prefixes": 0,
+          "io_and_buf_helpers": 0,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 0,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 64,
+          "error_result_flow": 6,
+          "test_assert_macros": 64,
+          "types_and_decls": 91,
+          "control_flow_kw": 46,
+          "operators": 114,
+          "identifiers_literals": 369,
+          "punctuation": 342,
+          "whitespace_newlines": 211
+        }
+      }
+    },
+    {
+      "task": "bmp_decode",
+      "variant": "sting_m66",
+      "file": "examples/bmp_m66.sting",
+      "metrics": {
+        "lines": 125,
+        "nbnc": 104,
+        "bytes": 4182,
+        "code_toks": 1248,
+        "o200k": 1587,
+        "cl100k": 1577,
+        "o200k_no_comments": 1528,
+        "cl100k_no_comments": 1519
+      },
+      "sections_o200k": {
+        "total_tokens": 1587,
+        "by_span_assignment": {
+          "comments": 48,
+          "structs": 56,
+          "fail_helper": 47,
+          "cursor_helpers": 280,
+          "decode_logic": 570,
+          "write_and_alloc_helpers": 225,
+          "main_tests": 361
+        }
+      },
+      "sections_cl100k": {
+        "total_tokens": 1577,
+        "by_span_assignment": {
+          "comments": 47,
+          "structs": 56,
+          "fail_helper": 47,
+          "cursor_helpers": 280,
+          "decode_logic": 568,
+          "write_and_alloc_helpers": 219,
+          "main_tests": 360
+        }
+      },
+      "categories_o200k": {
+        "total_tokens": 1587,
+        "cross_boundary_tokens": 693,
+        "categories": {
+          "comments": 60,
+          "attributes_vis": 0,
+          "free_fn_prefixes": 28,
+          "io_and_buf_helpers": 172,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 0,
+          "resource_defer_drop": 9,
+          "receiver_and_slot_refs": 46,
+          "error_result_flow": 48,
+          "test_assert_macros": 5,
+          "types_and_decls": 107,
+          "control_flow_kw": 87,
+          "operators": 108,
+          "identifiers_literals": 405,
+          "punctuation": 328,
+          "whitespace_newlines": 184
+        }
+      },
+      "categories_cl100k": {
+        "total_tokens": 1577,
+        "cross_boundary_tokens": 693,
+        "categories": {
+          "comments": 59,
+          "attributes_vis": 0,
+          "free_fn_prefixes": 28,
+          "io_and_buf_helpers": 172,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 0,
+          "resource_defer_drop": 9,
+          "receiver_and_slot_refs": 46,
+          "error_result_flow": 48,
+          "test_assert_macros": 5,
+          "types_and_decls": 107,
+          "control_flow_kw": 87,
+          "operators": 108,
+          "identifiers_literals": 396,
+          "punctuation": 328,
+          "whitespace_newlines": 184
+        }
+      }
+    },
+    {
+      "task": "bmp_decode",
+      "variant": "rust",
+      "file": "bench/suite/workloads/incremental_edit/bmp_rs/src/main.rs",
+      "metrics": {
+        "lines": 157,
+        "nbnc": 147,
+        "bytes": 4593,
+        "code_toks": 1221,
+        "o200k": 1465,
+        "cl100k": 1462,
+        "o200k_no_comments": 1427,
+        "cl100k_no_comments": 1426
+      },
+      "sections_o200k": {
+        "total_tokens": 1465,
+        "by_span_assignment": {
+          "comments": 39,
+          "structs_and_derives": 64,
+          "impl_bmpinfo": 51,
+          "struct_cursor": 21,
+          "impl_cursor": 175,
+          "decode_logic": 797,
+          "main_tests": 318
+        }
+      },
+      "sections_cl100k": {
+        "total_tokens": 1462,
+        "by_span_assignment": {
+          "comments": 37,
+          "structs_and_derives": 63,
+          "impl_bmpinfo": 51,
+          "struct_cursor": 21,
+          "impl_cursor": 175,
+          "decode_logic": 798,
+          "main_tests": 317
+        }
+      },
+      "categories_o200k": {
+        "total_tokens": 1465,
+        "cross_boundary_tokens": 597,
+        "categories": {
+          "comments": 39,
+          "attributes_vis": 21,
+          "free_fn_prefixes": 27,
+          "io_and_buf_helpers": 115,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 4,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 43,
+          "error_result_flow": 36,
+          "test_assert_macros": 11,
+          "types_and_decls": 149,
+          "control_flow_kw": 92,
+          "operators": 122,
+          "identifiers_literals": 334,
+          "punctuation": 301,
+          "whitespace_newlines": 171
+        }
+      },
+      "categories_cl100k": {
+        "total_tokens": 1462,
+        "cross_boundary_tokens": 594,
+        "categories": {
+          "comments": 37,
+          "attributes_vis": 20,
+          "free_fn_prefixes": 27,
+          "io_and_buf_helpers": 115,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 4,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 43,
+          "error_result_flow": 36,
+          "test_assert_macros": 11,
+          "types_and_decls": 149,
+          "control_flow_kw": 92,
+          "operators": 122,
+          "identifiers_literals": 331,
+          "punctuation": 304,
+          "whitespace_newlines": 171
+        }
+      }
+    },
+    {
+      "task": "compute",
+      "variant": "sting",
+      "file": "bench/suite/workloads/compute/compute.sting",
+      "metrics": {
+        "lines": 100,
+        "nbnc": 92,
+        "bytes": 1973,
+        "code_toks": 556,
+        "o200k": 718,
+        "cl100k": 718,
+        "o200k_no_comments": 718,
+        "cl100k_no_comments": 718
+      },
+      "sections_o200k": {
+        "total_tokens": 718,
+        "by_span_assignment": {
+          "rem_helper": 29,
+          "core_math": 611,
+          "main_io": 78
+        }
+      },
+      "sections_cl100k": {
+        "total_tokens": 718,
+        "by_span_assignment": {
+          "rem_helper": 29,
+          "core_math": 611,
+          "main_io": 78
+        }
+      },
+      "categories_o200k": {
+        "total_tokens": 718,
+        "cross_boundary_tokens": 413,
+        "categories": {
+          "comments": 0,
+          "attributes_vis": 0,
+          "free_fn_prefixes": 0,
+          "io_and_buf_helpers": 4,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 8,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 2,
+          "error_result_flow": 0,
+          "test_assert_macros": 0,
+          "types_and_decls": 82,
+          "control_flow_kw": 69,
+          "operators": 80,
+          "identifiers_literals": 209,
+          "punctuation": 150,
+          "whitespace_newlines": 114
+        }
+      },
+      "categories_cl100k": {
+        "total_tokens": 718,
+        "cross_boundary_tokens": 413,
+        "categories": {
+          "comments": 0,
+          "attributes_vis": 0,
+          "free_fn_prefixes": 0,
+          "io_and_buf_helpers": 4,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 8,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 2,
+          "error_result_flow": 0,
+          "test_assert_macros": 0,
+          "types_and_decls": 82,
+          "control_flow_kw": 69,
+          "operators": 80,
+          "identifiers_literals": 209,
+          "punctuation": 150,
+          "whitespace_newlines": 114
+        }
+      }
+    },
+    {
+      "task": "compute",
+      "variant": "rust_checked",
+      "file": "bench/suite/workloads/compute/compute_checked.rs",
+      "metrics": {
+        "lines": 141,
+        "nbnc": 128,
+        "bytes": 2947,
+        "code_toks": 824,
+        "o200k": 1000,
+        "cl100k": 999,
+        "o200k_no_comments": 1000,
+        "cl100k_no_comments": 999
+      },
+      "sections_o200k": {
+        "total_tokens": 1000,
+        "by_span_assignment": {
+          "imports": 10,
+          "checked_math_wrappers": 259,
+          "core_math": 641,
+          "main_io": 90
+        }
+      },
+      "sections_cl100k": {
+        "total_tokens": 999,
+        "by_span_assignment": {
+          "imports": 10,
+          "checked_math_wrappers": 259,
+          "core_math": 640,
+          "main_io": 90
+        }
+      },
+      "categories_o200k": {
+        "total_tokens": 1000,
+        "cross_boundary_tokens": 491,
+        "categories": {
+          "comments": 0,
+          "attributes_vis": 12,
+          "free_fn_prefixes": 0,
+          "io_and_buf_helpers": 3,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 107,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 2,
+          "error_result_flow": 42,
+          "test_assert_macros": 0,
+          "types_and_decls": 92,
+          "control_flow_kw": 66,
+          "operators": 77,
+          "identifiers_literals": 241,
+          "punctuation": 218,
+          "whitespace_newlines": 140
+        }
+      },
+      "categories_cl100k": {
+        "total_tokens": 999,
+        "cross_boundary_tokens": 492,
+        "categories": {
+          "comments": 0,
+          "attributes_vis": 12,
+          "free_fn_prefixes": 0,
+          "io_and_buf_helpers": 3,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 107,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 2,
+          "error_result_flow": 42,
+          "test_assert_macros": 0,
+          "types_and_decls": 92,
+          "control_flow_kw": 66,
+          "operators": 77,
+          "identifiers_literals": 241,
+          "punctuation": 217,
+          "whitespace_newlines": 140
+        }
+      }
+    },
+    {
+      "task": "compute",
+      "variant": "rust_release",
+      "file": "bench/suite/workloads/compute/compute_release.rs",
+      "metrics": {
+        "lines": 103,
+        "nbnc": 94,
+        "bytes": 1895,
+        "code_toks": 525,
+        "o200k": 671,
+        "cl100k": 671,
+        "o200k_no_comments": 671,
+        "cl100k_no_comments": 671
+      },
+      "sections_o200k": {
+        "total_tokens": 671,
+        "by_span_assignment": {
+          "imports": 10,
+          "rem_helper": 28,
+          "core_math": 545,
+          "main_io": 88
+        }
+      },
+      "sections_cl100k": {
+        "total_tokens": 671,
+        "by_span_assignment": {
+          "imports": 10,
+          "rem_helper": 28,
+          "core_math": 545,
+          "main_io": 88
+        }
+      },
+      "categories_o200k": {
+        "total_tokens": 671,
+        "cross_boundary_tokens": 367,
+        "categories": {
+          "comments": 0,
+          "attributes_vis": 0,
+          "free_fn_prefixes": 0,
+          "io_and_buf_helpers": 3,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 8,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 2,
+          "error_result_flow": 10,
+          "test_assert_macros": 0,
+          "types_and_decls": 59,
+          "control_flow_kw": 59,
+          "operators": 73,
+          "identifiers_literals": 200,
+          "punctuation": 142,
+          "whitespace_newlines": 115
+        }
+      },
+      "categories_cl100k": {
+        "total_tokens": 671,
+        "cross_boundary_tokens": 367,
+        "categories": {
+          "comments": 0,
+          "attributes_vis": 0,
+          "free_fn_prefixes": 0,
+          "io_and_buf_helpers": 3,
+          "eq_helper_calls": 0,
+          "checked_math_helpers": 8,
+          "resource_defer_drop": 0,
+          "receiver_and_slot_refs": 2,
+          "error_result_flow": 10,
+          "test_assert_macros": 0,
+          "types_and_decls": 59,
+          "control_flow_kw": 59,
+          "operators": 73,
+          "identifiers_literals": 200,
+          "punctuation": 142,
+          "whitespace_newlines": 115
+        }
+      }
+    }
+  ],
+  "ablations": {
+    "kv_store_sting_m66": [
+      {
+        "transform": "remove_kv_eq_helper_and_wrappers",
+        "o200k_before": 1487,
+        "o200k_after": 1444,
+        "o200k_delta": -43,
+        "cl100k_before": 1457,
+        "cl100k_after": 1414,
+        "cl100k_delta": -43
+      },
+      {
+        "transform": "remove_kv_free_fn_prefixes",
+        "o200k_before": 1487,
+        "o200k_after": 1432,
+        "o200k_delta": -55,
+        "cl100k_before": 1457,
+        "cl100k_after": 1428,
+        "cl100k_delta": -29
+      },
+      {
+        "transform": "remove_callsite_ref_st_args",
+        "o200k_before": 1487,
+        "o200k_after": 1415,
+        "o200k_delta": -72,
+        "cl100k_before": 1457,
+        "cl100k_after": 1385,
+        "cl100k_delta": -72
+      },
+      {
+        "transform": "replace_st_slots_i_with_binding",
+        "o200k_before": 1487,
+        "o200k_after": 1411,
+        "o200k_delta": -76,
+        "cl100k_before": 1457,
+        "cl100k_after": 1381,
+        "cl100k_delta": -76
+      },
+      {
+        "transform": "replace_empty_entry_with_zero",
+        "o200k_before": 1487,
+        "o200k_after": 1450,
+        "o200k_delta": -37,
+        "cl100k_before": 1457,
+        "cl100k_after": 1420,
+        "cl100k_delta": -37
+      }
+    ],
+    "bmp_decode_sting_m66": [
+      {
+        "transform": "remove_defer_buf_free_lines",
+        "o200k_before": 1587,
+        "o200k_after": 1561,
+        "o200k_delta": -26,
+        "cl100k_before": 1577,
+        "cl100k_after": 1551,
+        "cl100k_delta": -26
+      },
+      {
+        "transform": "remove_callsite_ref_mut_c",
+        "o200k_before": 1587,
+        "o200k_after": 1537,
+        "o200k_delta": -50,
+        "cl100k_before": 1577,
+        "cl100k_after": 1527,
+        "cl100k_delta": -50
+      },
+      {
+        "transform": "remove_cursor_reader_helpers_defs",
+        "o200k_before": 1587,
+        "o200k_after": 1307,
+        "o200k_delta": -280,
+        "cl100k_before": 1577,
+        "cl100k_after": 1297,
+        "cl100k_delta": -280
+      },
+      {
+        "transform": "remove_put_and_make_bmp_helpers_defs",
+        "o200k_before": 1587,
+        "o200k_after": 1362,
+        "o200k_delta": -225,
+        "cl100k_before": 1577,
+        "cl100k_after": 1358,
+        "cl100k_delta": -219
+      },
+      {
+        "transform": "buf_free_fn_to_method_syntax",
+        "o200k_before": 1587,
+        "o200k_after": 1582,
+        "o200k_delta": -5,
+        "cl100k_before": 1577,
+        "cl100k_after": 1572,
+        "cl100k_delta": -5
+      }
+    ],
+    "rust_overhead": [
+      {
+        "transform": "kv_rs_remove_derive_and_pub",
+        "o200k_before": 1387,
+        "o200k_after": 1341,
+        "o200k_delta": -46,
+        "cl100k_before": 1384,
+        "cl100k_after": 1340,
+        "cl100k_delta": -44
+      },
+      {
+        "transform": "bmp_rs_remove_derive_and_pub",
+        "o200k_before": 1465,
+        "o200k_after": 1444,
+        "o200k_delta": -21,
+        "cl100k_before": 1462,
+        "cl100k_after": 1442,
+        "cl100k_delta": -20
+      },
+      {
+        "transform": "compute_rs_remove_checked_wrappers",
+        "o200k_before": 1000,
+        "o200k_after": 741,
+        "o200k_delta": -259,
+        "cl100k_before": 999,
+        "cl100k_after": 740,
+        "cl100k_delta": -259
+      }
+    ]
+  },
+  "std_binary_helper_cost": {
+    "reader_helpers_o200k": 280,
+    "writer_helpers_o200k": 184,
+    "combined_o200k": 464,
+    "combined_cl100k": 458
+  },
+  "prototypes": [
+    {
+      "file": "docs/research/semantic_density/prototypes/bmp_01_impl_methods.sting",
+      "name": "bmp_01_impl_methods.sting",
+      "suite": "bmp",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 129,
+        "nbnc": 108,
+        "bytes": 4215,
+        "code_toks": 1230,
+        "o200k": 1552,
+        "cl100k": 1543,
+        "o200k_no_comments": 1501,
+        "cl100k_no_comments": 1492
+      },
+      "delta_vs_sting_m66_o200k": -35,
+      "delta_vs_rust_o200k": 87,
+      "pct_vs_rust_o200k": 5.9,
+      "under_1000_o200k": false,
+      "under_1000_cl100k": false
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/bmp_02_drop_eq_and_buf_methods.sting",
+      "name": "bmp_02_drop_eq_and_buf_methods.sting",
+      "suite": "bmp",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 114,
+        "nbnc": 96,
+        "bytes": 3850,
+        "code_toks": 1149,
+        "o200k": 1442,
+        "cl100k": 1434,
+        "o200k_no_comments": 1395,
+        "cl100k_no_comments": 1387
+      },
+      "delta_vs_sting_m66_o200k": -145,
+      "delta_vs_rust_o200k": -23,
+      "pct_vs_rust_o200k": -1.6,
+      "under_1000_o200k": false,
+      "under_1000_cl100k": false
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/bmp_03_std_cursor.sting",
+      "name": "bmp_03_std_cursor.sting",
+      "suite": "bmp",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 70,
+        "nbnc": 57,
+        "bytes": 2527,
+        "code_toks": 678,
+        "o200k": 876,
+        "cl100k": 875,
+        "o200k_no_comments": 811,
+        "cl100k_no_comments": 810
+      },
+      "delta_vs_sting_m66_o200k": -711,
+      "delta_vs_rust_o200k": -589,
+      "pct_vs_rust_o200k": -40.2,
+      "under_1000_o200k": true,
+      "under_1000_cl100k": true
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/bmp_04_declarative_layout.sting",
+      "name": "bmp_04_declarative_layout.sting",
+      "suite": "bmp",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 80,
+        "nbnc": 67,
+        "bytes": 2678,
+        "code_toks": 675,
+        "o200k": 875,
+        "cl100k": 874,
+        "o200k_no_comments": 814,
+        "cl100k_no_comments": 812
+      },
+      "delta_vs_sting_m66_o200k": -712,
+      "delta_vs_rust_o200k": -590,
+      "pct_vs_rust_o200k": -40.3,
+      "under_1000_o200k": true,
+      "under_1000_cl100k": true
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/bmp_05_clean_self_contained.sting",
+      "name": "bmp_05_clean_self_contained.sting",
+      "suite": "bmp",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 65,
+        "nbnc": 53,
+        "bytes": 2497,
+        "code_toks": 690,
+        "o200k": 868,
+        "cl100k": 867,
+        "o200k_no_comments": 804,
+        "cl100k_no_comments": 804
+      },
+      "delta_vs_sting_m66_o200k": -719,
+      "delta_vs_rust_o200k": -597,
+      "pct_vs_rust_o200k": -40.8,
+      "under_1000_o200k": true,
+      "under_1000_cl100k": true
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/compute_01_idiomatic.sting",
+      "name": "compute_01_idiomatic.sting",
+      "suite": "compute",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 71,
+        "nbnc": 61,
+        "bytes": 1492,
+        "code_toks": 377,
+        "o200k": 543,
+        "cl100k": 544,
+        "o200k_no_comments": 508,
+        "cl100k_no_comments": 508
+      },
+      "delta_vs_sting_m66_o200k": -175,
+      "delta_vs_rust_o200k": -457,
+      "pct_vs_rust_o200k": -45.7,
+      "under_1000_o200k": true,
+      "under_1000_cl100k": true
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/kv_01_impl_methods.sting",
+      "name": "kv_01_impl_methods.sting",
+      "suite": "kv",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 121,
+        "nbnc": 105,
+        "bytes": 4191,
+        "code_toks": 1275,
+        "o200k": 1386,
+        "cl100k": 1386,
+        "o200k_no_comments": 1345,
+        "cl100k_no_comments": 1345
+      },
+      "delta_vs_sting_m66_o200k": -101,
+      "delta_vs_rust_o200k": -1,
+      "pct_vs_rust_o200k": -0.1,
+      "under_1000_o200k": false,
+      "under_1000_cl100k": false
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/kv_02_struct_eq.sting",
+      "name": "kv_02_struct_eq.sting",
+      "suite": "kv",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 118,
+        "nbnc": 102,
+        "bytes": 4038,
+        "code_toks": 1213,
+        "o200k": 1343,
+        "cl100k": 1343,
+        "o200k_no_comments": 1299,
+        "cl100k_no_comments": 1299
+      },
+      "delta_vs_sting_m66_o200k": -144,
+      "delta_vs_rust_o200k": -44,
+      "pct_vs_rust_o200k": -3.2,
+      "under_1000_o200k": false,
+      "under_1000_cl100k": false
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/kv_03_destructuring.sting",
+      "name": "kv_03_destructuring.sting",
+      "suite": "kv",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 114,
+        "nbnc": 99,
+        "bytes": 3954,
+        "code_toks": 1176,
+        "o200k": 1300,
+        "cl100k": 1300,
+        "o200k_no_comments": 1254,
+        "cl100k_no_comments": 1254
+      },
+      "delta_vs_sting_m66_o200k": -187,
+      "delta_vs_rust_o200k": -87,
+      "pct_vs_rust_o200k": -6.3,
+      "under_1000_o200k": false,
+      "under_1000_cl100k": false
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/kv_04_iterators.sting",
+      "name": "kv_04_iterators.sting",
+      "suite": "kv",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 99,
+        "nbnc": 84,
+        "bytes": 3588,
+        "code_toks": 1114,
+        "o200k": 1218,
+        "cl100k": 1217,
+        "o200k_no_comments": 1171,
+        "cl100k_no_comments": 1171
+      },
+      "delta_vs_sting_m66_o200k": -269,
+      "delta_vs_rust_o200k": -169,
+      "pct_vs_rust_o200k": -12.2,
+      "under_1000_o200k": false,
+      "under_1000_cl100k": false
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/kv_05_clean_idiomatic.sting",
+      "name": "kv_05_clean_idiomatic.sting",
+      "suite": "kv",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 99,
+        "nbnc": 83,
+        "bytes": 3595,
+        "code_toks": 1097,
+        "o200k": 1213,
+        "cl100k": 1214,
+        "o200k_no_comments": 1158,
+        "cl100k_no_comments": 1158
+      },
+      "delta_vs_sting_m66_o200k": -274,
+      "delta_vs_rust_o200k": -174,
+      "pct_vs_rust_o200k": -12.5,
+      "under_1000_o200k": false,
+      "under_1000_cl100k": false
+    },
+    {
+      "file": "docs/research/semantic_density/prototypes/kv_06_zero_and_grouped_tests.sting",
+      "name": "kv_06_zero_and_grouped_tests.sting",
+      "suite": "kv",
+      "status": "design_prototype_not_compiled",
+      "metrics": {
+        "lines": 86,
+        "nbnc": 69,
+        "bytes": 3402,
+        "code_toks": 1028,
+        "o200k": 1159,
+        "cl100k": 1158,
+        "o200k_no_comments": 1099,
+        "cl100k_no_comments": 1099
+      },
+      "delta_vs_sting_m66_o200k": -328,
+      "delta_vs_rust_o200k": -228,
+      "pct_vs_rust_o200k": -16.4,
+      "under_1000_o200k": false,
+      "under_1000_cl100k": false
+    }
+  ]
+}

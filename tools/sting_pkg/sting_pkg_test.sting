@@ -1,0 +1,371 @@
+// tools/sting_pkg/sting_pkg_test.sting
+// Comprehensive offline test suite for tools/sting_pkg/sting_pkg.sting.
+mod sting_pkg;
+
+fn is_err_unit(r: Result<(), i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_err_i32(r: Result<i32, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_some_ver(o: Option<sting_pkg::SemVer>, maj: i32, min: i32, pat: i32) -> bool {
+    match o {
+        Some(v) => if v == sting_pkg::semver_new(maj, min, pat) { true } else { false },
+        None => false,
+    }
+}
+
+fn must_add(reg: &mut sting_pkg::Registry, name: str, ver: str, payload: str) -> i32 {
+    match sting_pkg::registry_add_pkg(reg, name, ver, payload) {
+        Ok(id) => id,
+        Err(_) => {
+            assert(false);
+            -1
+        },
+    }
+}
+
+fn check_manifest_err(src: str, want_err: i32) {
+    let mut m = sting_pkg::manifest_new();
+    match sting_pkg::parse_manifest(
+        "[package]\nname = \"kept\"\nversion = \"1.0.0\"\nedition = 2026\nentry = \"src/main.sting\"\n",
+        &mut m,
+    ) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    assert(is_err_unit(sting_pkg::parse_manifest(src, &mut m), want_err));
+    // Verify atomicity on error: prior manifest remains intact.
+    assert(str_eq(m.name.as_str(), "kept") == 1);
+    assert(m.edition == 2026);
+}
+
+fn check_lock_err(src: str, want_err: i32) {
+    let mut lf = sting_pkg::lock_file_new();
+    assert(is_err_i32(sting_pkg::parse_lock(src, &mut lf), want_err));
+}
+
+fn run_stress_iter(iter: i32) {
+    let mut src = String::from("[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = 2026\nentry = \"src/main.sting\"\n[dependencies]\nalpha = \"^1.0.0\"\nbeta = \"^1.0.0\"\n");
+    let mut m = sting_pkg::manifest_new();
+    match sting_pkg::parse_manifest(src.as_str(), &mut m) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    let mut reg = sting_pkg::registry_new();
+    let a = must_add(&mut reg, "alpha", "1.2.0", if iter % 2 == 0 { "a0" } else { "a1" });
+    let b = must_add(&mut reg, "beta", "1.1.0", "b0");
+    let _c = must_add(&mut reg, "core", "1.0.0", "c0");
+    match sting_pkg::registry_add_dep(&mut reg, a, "core", "^1.0.0") {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    match sting_pkg::registry_add_dep(&mut reg, b, "core", "=1.0.0") {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    let mut plan = sting_pkg::resolve_plan_new();
+    match sting_pkg::resolve_deps(&m, &reg, &mut plan) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    let mut lock_txt = String::new();
+    sting_pkg::generate_lock(&m, &plan, &mut lock_txt);
+    match sting_pkg::verify_lock(lock_txt.as_str(), &m, &plan) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+
+    // 1. Canonical SHA-256 self-check.
+    let d_abc = sting_pkg::sha256_hex("abc");
+    assert(str_eq(d_abc.as_str(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 1);
+    passed += 1;
+
+    // 2. SemVer constraints (=, exact, ^, ~, >=/<, invalid).
+    match sting_pkg::parse_constraint("=1.2.3") {
+        Ok(c_eq) => {
+            assert(sting_pkg::constraint_matches(c_eq, sting_pkg::semver_new(1, 2, 3)));
+            assert(!sting_pkg::constraint_matches(c_eq, sting_pkg::semver_new(1, 2, 4)));
+        },
+        Err(_) => { assert(false); },
+    };
+
+    match sting_pkg::parse_constraint("^1.2.3") {
+        Ok(c) => {
+            assert(sting_pkg::constraint_matches(c, sting_pkg::semver_new(1, 2, 3)));
+            assert(sting_pkg::constraint_matches(c, sting_pkg::semver_new(1, 9, 9)));
+            assert(!sting_pkg::constraint_matches(c, sting_pkg::semver_new(1, 2, 2)));
+            assert(!sting_pkg::constraint_matches(c, sting_pkg::semver_new(2, 0, 0)));
+        },
+        Err(_) => { assert(false); },
+    };
+    match sting_pkg::parse_constraint("^0.2.3") {
+        Ok(c) => {
+            assert(sting_pkg::constraint_matches(c, sting_pkg::semver_new(0, 2, 9)));
+            assert(!sting_pkg::constraint_matches(c, sting_pkg::semver_new(0, 3, 0)));
+        },
+        Err(_) => { assert(false); },
+    };
+    match sting_pkg::parse_constraint("^0.0.3") {
+        Ok(c) => {
+            assert(sting_pkg::constraint_matches(c, sting_pkg::semver_new(0, 0, 3)));
+            assert(!sting_pkg::constraint_matches(c, sting_pkg::semver_new(0, 0, 4)));
+        },
+        Err(_) => { assert(false); },
+    };
+    match sting_pkg::parse_constraint("~1.2.3") {
+        Ok(c) => {
+            assert(sting_pkg::constraint_matches(c, sting_pkg::semver_new(1, 2, 9)));
+            assert(!sting_pkg::constraint_matches(c, sting_pkg::semver_new(1, 3, 0)));
+            assert(!sting_pkg::constraint_matches(c, sting_pkg::semver_new(1, 2, 2)));
+        },
+        Err(_) => { assert(false); },
+    };
+    match sting_pkg::parse_constraint(">=1.1.0, <2.0.0") {
+        Ok(c) => {
+            assert(sting_pkg::constraint_matches(c, sting_pkg::semver_new(1, 1, 0)));
+            assert(sting_pkg::constraint_matches(c, sting_pkg::semver_new(1, 9, 0)));
+            assert(!sting_pkg::constraint_matches(c, sting_pkg::semver_new(1, 0, 9)));
+            assert(!sting_pkg::constraint_matches(c, sting_pkg::semver_new(2, 0, 0)));
+        },
+        Err(_) => { assert(false); },
+    };
+    let ce1 = sting_pkg::parse_constraint("");
+    assert(ce1.is_err());
+    let ce2 = sting_pkg::parse_constraint(">1.0.0");
+    assert(ce2.is_err());
+    let ce3 = sting_pkg::parse_constraint(">=2.0.0, <1.0.0");
+    assert(ce3.is_err());
+    let ce4 = sting_pkg::parse_constraint("^01.0.0");
+    assert(ce4.is_err());
+    let ce5 = sting_pkg::parse_constraint("1.2.3, 1.2.4, 1.2.5");
+    assert(ce5.is_err());
+    let ce6 = sting_pkg::parse_constraint("=1.2.3, >=2.0.0");
+    assert(ce6.is_err());
+    passed += 11;
+
+    // 3. Valid manifest parsing (incl. CRLF, comments, path dep normalization).
+    let mut m = sting_pkg::manifest_new();
+    let m_src = "# sample sting.toml\r\n[package]\r\nname = \"demo_app\"\r\nversion = \"0.2.1\"\r\nedition = 2026\r\nentry = \"./src//main.sting\"\r\n\r\n[dependencies]\r\nzeta = \"^1.0.0\"\r\nalpha = \">=1.0.0, <2.0.0\"\r\nlocal = { path = \"./deps//local/../local_mod/\" }\r\n";
+    match sting_pkg::parse_manifest(m_src, &mut m) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    assert(str_eq(m.name.as_str(), "demo_app") == 1);
+    assert(m.version == sting_pkg::semver_new(0, 2, 1));
+    assert(m.edition == 2026);
+    assert(str_eq(m.entry.as_str(), "src/main.sting") == 1);
+    assert(m.dep_count == 3);
+    passed += 1;
+
+    // 4. Malformed manifest, path traversal, TOML, semver, and constraint rejections.
+    check_manifest_err("", 1);
+    check_manifest_err("[package\nname=\"a\"\n", 2);
+    check_manifest_err("[package]\nname=\"a\"\nname=\"b\"\n", 2);
+    check_manifest_err("[unknown]\nx=\"1\"\n", 3);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\n", 3); // missing entry
+    check_manifest_err("[package]\nname=\"1bad\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n", 3);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=1999\nentry=\"src/m.sting\"\n", 3);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"README.md\"\n", 3);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"../evil.sting\"\n", 6);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"/abs/main.sting\"\n", 6);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"01.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n", 4);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\nfoo=\"bad\"\n", 5);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\nfoo={ path = \"../escape\" }\n", 6);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\nfoo={ path = \"/etc/passwd\" }\n", 6);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\nfoo={ path = \"a\\\\b\" }\n", 6);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\nfoo={}\n", 3);
+    check_manifest_err("[package]\nname=\"a\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\r", 2); // bare CR
+    passed += 17;
+
+    // 5. Valid multi-package graph with compatible diamond downgrade & path dep.
+    //    demo_app -> alpha (>=1.0.0,<2.0.0), zeta (^1.0.0), local (path:deps/local_mod)
+    //    alpha 1.5.0 -> core (>=1.0.0,<3.0.0)   (initially wants core 2.1.0 -> stale dep old_only!)
+    //    zeta  1.2.0 -> core (^1.0.0)            (forces downgrade to core 1.4.0!)
+    let mut reg = sting_pkg::registry_new();
+    let _old = must_add(&mut reg, "old_only", "1.0.0", "stale-dep");
+    let c21_id = must_add(&mut reg, "core", "2.1.0", "core-v2");
+    let _c14 = must_add(&mut reg, "core", "1.4.0", "core-v1.4");
+    let _c12 = must_add(&mut reg, "core", "1.2.0", "core-v1.2");
+    let a15 = must_add(&mut reg, "alpha", "1.5.0", "alpha-v1.5");
+    let z12 = must_add(&mut reg, "zeta", "1.2.0", "zeta-v1.2");
+    let _z20 = must_add(&mut reg, "zeta", "2.0.0", "zeta-v2.0");
+    // Duplicate (name, version) in registry rejected with Err(12).
+    assert(is_err_i32(sting_pkg::registry_add_pkg(&mut reg, "core", "1.4.0", "dup"), 12));
+
+    match sting_pkg::registry_add_dep(&mut reg, c21_id, "old_only", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg, a15, "core", ">=1.0.0, <3.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg, z12, "core", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+
+    let mut plan = sting_pkg::resolve_plan_new();
+    match sting_pkg::resolve_deps(&m, &reg, &mut plan) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    assert(plan.count == 4); // core, alpha, zeta, local (old_only dropped!)
+    assert(is_some_ver(sting_pkg::plan_get_version(&plan, "alpha"), 1, 5, 0));
+    assert(is_some_ver(sting_pkg::plan_get_version(&plan, "zeta"), 1, 2, 0));
+    assert(is_some_ver(sting_pkg::plan_get_version(&plan, "core"), 1, 4, 0));
+    let old_v = sting_pkg::plan_get_version(&plan, "old_only");
+    assert(old_v.is_none());
+    let mut lsrc = String::new();
+    assert(sting_pkg::plan_get_source(&plan, "local", &mut lsrc));
+    assert(str_eq(lsrc.as_str(), "path:deps/local_mod") == 1);
+    let mut topo = String::new();
+    sting_pkg::plan_topo_csv(&plan, &mut topo);
+    // Dependencies before dependents, global lex tie-break: popping core unlocks {alpha, zeta} -> {alpha, local, zeta}.
+    assert(str_eq(topo.as_str(), "core,alpha,local,zeta,demo_app") == 1);
+    passed += 2;
+
+    // 6. Lockfile determinism across reversed manifest dep order & reversed registry order!
+    let mut m_rev = sting_pkg::manifest_new();
+    let m_rev_src = "[package]\nname = \"demo_app\"\nversion = \"0.2.1\"\nedition = 2026\nentry = \"src/main.sting\"\n[dependencies]\nlocal = { path = \"deps/local_mod\" }\nalpha = \">=1.0.0, <2.0.0\"\nzeta = \"^1.0.0\"\n";
+    match sting_pkg::parse_manifest(m_rev_src, &mut m_rev) { Ok(_) => {}, Err(_) => { assert(false); } };
+    let mut reg_rev = sting_pkg::registry_new();
+    let z20_r = must_add(&mut reg_rev, "zeta", "2.0.0", "zeta-v2.0");
+    let z12_r = must_add(&mut reg_rev, "zeta", "1.2.0", "zeta-v1.2");
+    let a15_r = must_add(&mut reg_rev, "alpha", "1.5.0", "alpha-v1.5");
+    let _c12_r = must_add(&mut reg_rev, "core", "1.2.0", "core-v1.2");
+    let _c14_r = must_add(&mut reg_rev, "core", "1.4.0", "core-v1.4");
+    let c21_r = must_add(&mut reg_rev, "core", "2.1.0", "core-v2");
+    let _old_r = must_add(&mut reg_rev, "old_only", "1.0.0", "stale-dep");
+    let _unused_z20 = z20_r;
+    match sting_pkg::registry_add_dep(&mut reg_rev, c21_r, "old_only", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg_rev, z12_r, "core", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg_rev, a15_r, "core", ">=1.0.0, <3.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+
+    let mut plan_rev = sting_pkg::resolve_plan_new();
+    match sting_pkg::resolve_deps(&m_rev, &reg_rev, &mut plan_rev) { Ok(_) => {}, Err(_) => { assert(false); } };
+    let mut topo_rev = String::new();
+    sting_pkg::plan_topo_csv(&plan_rev, &mut topo_rev);
+    assert(str_eq(topo.as_str(), topo_rev.as_str()) == 1);
+
+    let mut lock1 = String::new();
+    sting_pkg::generate_lock(&m, &plan, &mut lock1);
+    let mut lock2 = String::new();
+    sting_pkg::generate_lock(&m_rev, &plan_rev, &mut lock2);
+    // Notice root_digest differs (manifest text changed), while all [pkg.*] sections & build_order match.
+    let mut lf1 = sting_pkg::lock_file_new();
+    let mut lf2 = sting_pkg::lock_file_new();
+    match sting_pkg::parse_lock(lock1.as_str(), &mut lf1) { Ok(c) => { assert(c == 4); }, Err(_) => { assert(false); } };
+    match sting_pkg::parse_lock(lock2.as_str(), &mut lf2) { Ok(c) => { assert(c == 4); }, Err(_) => { assert(false); } };
+    assert(str_eq(lf1.build_order.as_str(), lf2.build_order.as_str()) == 1);
+    assert(str_eq(lf1.digests.data.as_str(), lf2.digests.data.as_str()) == 1);
+    // Identical manifest + reversed registry produces byte-for-byte identical lockfile!
+    let mut plan_same_m = sting_pkg::resolve_plan_new();
+    match sting_pkg::resolve_deps(&m, &reg_rev, &mut plan_same_m) { Ok(_) => {}, Err(_) => { assert(false); } };
+    let mut lock_same_m = String::new();
+    sting_pkg::generate_lock(&m, &plan_same_m, &mut lock_same_m);
+    assert(str_eq(lock1.as_str(), lock_same_m.as_str()) == 1);
+    match sting_pkg::verify_lock(lock1.as_str(), &m, &plan) { Ok(_) => {}, Err(_) => { assert(false); } };
+    passed += 3;
+
+    // 7. Tamper detection & SHA-256 mismatch & malformed lockfiles.
+    let mut tampered = String::new();
+    let ls = lock1.as_str();
+    let mut flipped = 0;
+    for i in 0..str_len(ls) {
+        let b = str_byte(ls, i);
+        if flipped == 0 && b == 49 && i > 80 { // flip a version/digest digit
+            tampered.push_byte(50);
+            flipped = 1;
+        } else {
+            tampered.push_byte(b);
+        }
+    }
+    assert(is_err_unit(sting_pkg::verify_lock(tampered.as_str(), &m, &plan), 11));
+    // Registry payload change triggers Err(11) against old lockfile.
+    let mut reg_mod = sting_pkg::registry_new();
+    let _cm2 = must_add(&mut reg_mod, "core", "1.4.0", "core-v1.4-TAMPERED");
+    let am2 = must_add(&mut reg_mod, "alpha", "1.5.0", "alpha-v1.5");
+    let zm2 = must_add(&mut reg_mod, "zeta", "1.2.0", "zeta-v1.2");
+    match sting_pkg::registry_add_dep(&mut reg_mod, am2, "core", ">=1.0.0, <3.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg_mod, zm2, "core", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    let mut plan_mod = sting_pkg::resolve_plan_new();
+    match sting_pkg::resolve_deps(&m, &reg_mod, &mut plan_mod) { Ok(_) => {}, Err(_) => { assert(false); } };
+    assert(is_err_unit(sting_pkg::verify_lock(lock1.as_str(), &m, &plan_mod), 11));
+
+    check_lock_err("", 10);
+    check_lock_err("lock_version = 2\nroot = \"a\"\nroot_digest = \"0000000000000000000000000000000000000000000000000000000000000000\"\nbuild_order = \"a\"\n", 10);
+    check_lock_err("lock_version = 1\nroot = \"a\"\nroot_digest = \"BADHEX\"\nbuild_order = \"a\"\n", 10);
+    check_lock_err("lock_version = 1\nroot = \"a\"\nroot_digest = \"0000000000000000000000000000000000000000000000000000000000000000\"\nbuild_order = \"a\"\n[pkg.x]\nversion = \"1.0.0\"\nsource = \"path:../evil\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ndeps = \"\"\n", 10);
+    passed += 6;
+
+    // 8. Missing dependency (Err(7)), diamond conflict (Err(8)), and cycle detection (Err(9)).
+    let mut m_miss = sting_pkg::manifest_new();
+    match sting_pkg::parse_manifest("[package]\nname=\"app\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\nnope=\"^1.0.0\"\n", &mut m_miss) { Ok(_) => {}, Err(_) => { assert(false); } };
+    assert(is_err_unit(sting_pkg::resolve_deps(&m_miss, &reg, &mut plan), 7));
+
+    let mut reg_cf = sting_pkg::registry_new();
+    let ca = must_add(&mut reg_cf, "a", "1.0.0", "a");
+    let cb = must_add(&mut reg_cf, "b", "1.0.0", "b");
+    let _cc1 = must_add(&mut reg_cf, "c", "1.2.0", "c1");
+    let _cc2 = must_add(&mut reg_cf, "c", "2.1.0", "c2");
+    match sting_pkg::registry_add_dep(&mut reg_cf, ca, "c", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg_cf, cb, "c", "^2.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    let mut m_cf = sting_pkg::manifest_new();
+    match sting_pkg::parse_manifest("[package]\nname=\"app\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\na=\"^1.0.0\"\nb=\"^1.0.0\"\n", &mut m_cf) { Ok(_) => {}, Err(_) => { assert(false); } };
+    assert(is_err_unit(sting_pkg::resolve_deps(&m_cf, &reg_cf, &mut plan), 8));
+
+    let mut reg_cy = sting_pkg::registry_new();
+    let cy_a = must_add(&mut reg_cy, "a", "1.0.0", "a");
+    let cy_b = must_add(&mut reg_cy, "b", "1.0.0", "b");
+    match sting_pkg::registry_add_dep(&mut reg_cy, cy_a, "b", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg_cy, cy_b, "a", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    let mut m_cy = sting_pkg::manifest_new();
+    match sting_pkg::parse_manifest("[package]\nname=\"app\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\na=\"^1.0.0\"\n", &mut m_cy) { Ok(_) => {}, Err(_) => { assert(false); } };
+    assert(is_err_unit(sting_pkg::resolve_deps(&m_cy, &reg_cy, &mut plan), 9));
+
+    let mut m_self = sting_pkg::manifest_new();
+    match sting_pkg::parse_manifest("[package]\nname=\"app\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\napp=\"^1.0.0\"\n", &mut m_self) { Ok(_) => {}, Err(_) => { assert(false); } };
+    assert(is_err_unit(sting_pkg::resolve_deps(&m_self, &reg, &mut plan), 9));
+
+    // 3-hop diamond downgrade: old_only (reachable via core 2.1.0 only) depends on
+    // ghost_missing (absent from registry). After mid downgrades core to 1.4.0,
+    // BFS reachability must drop old_only without ever resolving ghost_missing.
+    let mut reg_dg = sting_pkg::registry_new();
+    let dg_old = must_add(&mut reg_dg, "old_only", "1.0.0", "old");
+    let dg_c21 = must_add(&mut reg_dg, "core", "2.1.0", "c21");
+    let _dg_c14 = must_add(&mut reg_dg, "core", "1.4.0", "c14");
+    let dg_mid = must_add(&mut reg_dg, "mid", "1.0.0", "mid");
+    let dg_a = must_add(&mut reg_dg, "alpha", "1.0.0", "a");
+    let dg_b = must_add(&mut reg_dg, "beta", "1.0.0", "b");
+    match sting_pkg::registry_add_dep(&mut reg_dg, dg_old, "ghost_missing", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg_dg, dg_c21, "old_only", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg_dg, dg_a, "core", ">=1.0.0, <3.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg_dg, dg_b, "mid", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::registry_add_dep(&mut reg_dg, dg_mid, "core", "^1.0.0") { Ok(_) => {}, Err(_) => { assert(false); } };
+    let mut m_dg = sting_pkg::manifest_new();
+    match sting_pkg::parse_manifest("[package]\nname=\"app\"\nversion=\"1.0.0\"\nedition=2026\nentry=\"src/m.sting\"\n[dependencies]\nalpha=\"^1.0.0\"\nbeta=\"^1.0.0\"\n", &mut m_dg) { Ok(_) => {}, Err(_) => { assert(false); } };
+    match sting_pkg::resolve_deps(&m_dg, &reg_dg, &mut plan) { Ok(_) => {}, Err(_) => { assert(false); } };
+    assert(plan.count == 4);
+    assert(is_some_ver(sting_pkg::plan_get_version(&plan, "core"), 1, 4, 0));
+    let dg_old_v = sting_pkg::plan_get_version(&plan, "old_only");
+    assert(dg_old_v.is_none());
+    let dg_ghost_v = sting_pkg::plan_get_version(&plan, "ghost_missing");
+    assert(dg_ghost_v.is_none());
+    passed += 5;
+
+    // 9. 100-iteration auto-Drop stress loop.
+    for i in 0..100 {
+        run_stress_iter(i);
+    }
+    passed += 1;
+
+    print_str("STING_PKG_TEST PASS: ");
+    print_i32(passed);
+    println("");
+    0
+}

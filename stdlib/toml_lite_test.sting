@@ -1,0 +1,169 @@
+// stdlib/toml_lite_test.sting
+// Test harness for stdlib/toml_lite.sting (strict TOML-subset manifest parser).
+mod toml_lite;
+
+fn is_ok_i32(r: Result<i32, i32>, want: i32) -> bool {
+    match r {
+        Ok(v) => if v == want { true } else { false },
+        Err(_) => false,
+    }
+}
+
+fn is_err_i32(r: Result<i32, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_some_i64(o: Option<i64>, want: i64) -> bool {
+    match o {
+        Some(v) => if v == want { true } else { false },
+        None => false,
+    }
+}
+
+fn is_some_bool(o: Option<bool>, want: bool) -> bool {
+    match o {
+        Some(v) => if v == want { true } else { false },
+        None => false,
+    }
+}
+
+fn check_err_atomic(src: str, want_err: i32) {
+    let mut doc = toml_lite::TomlDoc::new();
+    assert(is_ok_i32(toml_lite::parse_toml("kept = 7\n", &mut doc), 1));
+    assert(is_err_i32(toml_lite::parse_toml(src, &mut doc), want_err));
+    assert(doc.len() == 1);
+    assert(is_some_i64(doc.get_i64("kept"), 7 as i64));
+}
+
+fn run_stress_iter(iter: i32) {
+    let mut src = String::from("[package]\nname = \"sting\"\nedition = 2026\n");
+    if iter % 2 == 0 {
+        src.push_str("release = true\n");
+    } else {
+        src.push_str("release = false\n");
+    }
+    let mut doc = toml_lite::TomlDoc::new();
+    assert(is_ok_i32(toml_lite::parse_toml(src.as_str(), &mut doc), 3));
+    let mut name = String::new();
+    assert(doc.get_str("package.name", &mut name));
+    assert(str_eq(name.as_str(), "sting") == 1);
+    assert(is_some_i64(doc.get_i64("package.edition"), 2026 as i64));
+    assert(is_some_bool(doc.get_bool("package.release"), if iter % 2 == 0 { true } else { false }));
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let max_i64: i64 = 9223372036854775807;
+    let min_i64: i64 = -9223372036854775808;
+
+    // 1. Empty / comment-only document.
+    let mut doc = toml_lite::TomlDoc::new();
+    assert(is_ok_i32(toml_lite::parse_toml("", &mut doc), 0));
+    assert(doc.len() == 0);
+    assert(is_ok_i32(toml_lite::parse_toml("# comment\n   \n\t# another\n", &mut doc), 0));
+    assert(doc.len() == 0);
+    passed += 2;
+
+    // 2. Full manifest parse: root keys, [section], [a.b], escapes, i64 bounds, bools, CRLF, comments.
+    let manifest = "title = \"sting # not comment\"\r\n"
+        ;
+    let mut full = String::from(manifest);
+    full.push_str("debug = false # inline comment\n");
+    full.push_str("[package]\r\n");
+    full.push_str("name = \"hello\\n\\\"world\\\"\\\\\\t!\"\r\n");
+    full.push_str("version-num = 0\n");
+    full.push_str("max_i64 = 9223372036854775807\n");
+    full.push_str("min_i64 = -9223372036854775808\n");
+    full.push_str("pos = +42\n");
+    full.push_str("neg_zero = -0\n");
+    full.push_str("opt_in = true\n");
+    full.push_str("[build.linux]\n");
+    full.push_str("cc = \"gcc\" # [ignored]\n");
+
+    assert(is_ok_i32(toml_lite::parse_toml(full.as_str(), &mut doc), 10));
+    assert(doc.len() == 10);
+    let mut out = String::new();
+    assert(doc.get_str("title", &mut out));
+    assert(str_eq(out.as_str(), "sting # not comment") == 1);
+    assert(is_some_bool(doc.get_bool("debug"), false));
+    assert(doc.get_str("package.name", &mut out));
+    assert(str_eq(out.as_str(), "hello\n\"world\"\\\t!") == 1);
+    assert(is_some_i64(doc.get_i64("package.version-num"), 0 as i64));
+    assert(is_some_i64(doc.get_i64("package.max_i64"), max_i64));
+    assert(is_some_i64(doc.get_i64("package.min_i64"), min_i64));
+    assert(is_some_i64(doc.get_i64("package.pos"), 42 as i64));
+    assert(is_some_i64(doc.get_i64("package.neg_zero"), 0 as i64));
+    assert(is_some_bool(doc.get_bool("package.opt_in"), true));
+    assert(doc.get_str("build.linux.cc", &mut out));
+    assert(str_eq(out.as_str(), "gcc") == 1);
+    assert(doc.has_key("package.name"));
+    assert(!doc.has_key("package.missing"));
+    assert(doc.get_i64("package.name").is_none());
+    assert(doc.get_bool("package.max_i64").is_none());
+    assert(!doc.get_str("debug", &mut out));
+    passed += 14;
+
+    // 3. Section errors (Err(2)) & trailing garbage after ']' (Err(7)).
+    check_err_atomic("[package", 2);
+    check_err_atomic("[]", 2);
+    check_err_atomic("[   ]", 2);
+    check_err_atomic("[a.]", 2);
+    check_err_atomic("[.a]", 2);
+    check_err_atomic("[a..b]", 2);
+    check_err_atomic("[a b]", 2);
+    check_err_atomic("[pkg] extra", 7);
+    passed += 8;
+
+    // 4. Key / '=' errors (Err(3), Err(4)) & duplicate key/section (Err(5)).
+    check_err_atomic("orphan_key", 3);
+    check_err_atomic("= 1", 4);
+    check_err_atomic("k = 1\nk = 2\n", 5);
+    check_err_atomic("[s]\nk = 1\nk = \"x\"\n", 5);
+    check_err_atomic("[s]\n[s]\n", 5);
+    passed += 5;
+
+    // 5. String errors (Err(6)): unterminated, invalid escape, raw CTL.
+    check_err_atomic("s = \"unterminated", 6);
+    check_err_atomic("s = \"bad\\x20\"", 6);
+    check_err_atomic("s = \"bad\\a\"", 6);
+    check_err_atomic("s = \"raw\ttab\"", 6);
+    let mut bad_ctl_s = String::from("s = \"");
+    bad_ctl_s.push_byte(1);
+    bad_ctl_s.push_str("\"");
+    check_err_atomic(bad_ctl_s.as_str(), 10);
+    passed += 5;
+
+    // 6. Integer, bool, value, trailing garbage, and bare CR/CTL errors.
+    check_err_atomic("n = 01", 8);
+    check_err_atomic("n = -01", 8);
+    check_err_atomic("n = 00", 8);
+    check_err_atomic("n = +", 8);
+    check_err_atomic("n = -", 8);
+    check_err_atomic("n = 9223372036854775808", 8);
+    check_err_atomic("n = -9223372036854775809", 8);
+    check_err_atomic("b = ", 9);
+    check_err_atomic("b = # comment", 9);
+    check_err_atomic("b = True", 9);
+    check_err_atomic("b = true1", 9);
+    check_err_atomic("s = \"ok\" trailing", 7);
+    check_err_atomic("n = 1 2", 7);
+    check_err_atomic("a = 1\rb = 2", 10);
+    let mut bad_del = String::from("a = 1");
+    bad_del.push_byte(127);
+    check_err_atomic(bad_del.as_str(), 10);
+    passed += 15;
+
+    // 7. 100-iteration auto-Drop stress loop (TomlDoc, Map, Vec, String auto-freed).
+    for i in 0..100 {
+        run_stress_iter(i);
+    }
+    passed += 1;
+
+    print_str("toml_lite_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

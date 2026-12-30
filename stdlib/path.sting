@@ -1,0 +1,198 @@
+// stdlib/path.sting
+// Pure-Sting safe POSIX-style path utilities with sandbox traversal rejection.
+// Zero dependencies. Pure M80/M81 baseline (no M83 builtins required).
+// Rejects NUL, control bytes (< 0x20), DEL (0x7F), backslash ('\\'), and any '..'
+// segment that would escape the root (or `base` in `join`). All functions are
+// atomic on error (`out` is untouched when returning `Err`).
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_EMPTY        (empty or NULL path)
+//   2 = ERR_INVALID_CHAR (CTL < 0x20, DEL 0x7F, or backslash '\\')
+//   3 = ERR_NUL_BYTE     (raw 0x00 byte)
+//   4 = ERR_TRAVERSAL    ('..' escapes root/base, or `join` given absolute `rel`)
+
+pub fn err_empty() -> i32 { 1 }
+pub fn err_invalid_char() -> i32 { 2 }
+pub fn err_nul_byte() -> i32 { 3 }
+pub fn err_traversal() -> i32 { 4 }
+
+// Returns true iff `p` is non-empty and begins with '/'.
+pub fn is_abs(p: str) -> bool {
+    if str_len(p) > 0 && str_byte(p, 0) == 47 { true } else { false }
+}
+
+fn validate_path(p: str) -> Result<i32, i32> {
+    let n = str_len(p);
+    if n <= 0 { return Err(1); }
+    for i in 0..n {
+        let b = str_byte(p, i);
+        if b < 0 { return Err(1); }
+        if b == 0 { return Err(3); }
+        if b < 32 || b == 127 || b == 92 { return Err(2); } // CTL, DEL, '\'
+    }
+    Ok(n)
+}
+
+fn is_dot(p: str, start: i32, len: i32) -> bool {
+    if len == 1 && str_byte(p, start) == 46 { true } else { false }
+}
+
+fn is_dotdot(p: str, start: i32, len: i32) -> bool {
+    if len == 2 && str_byte(p, start) == 46 && str_byte(p, start + 1) == 46 {
+        true
+    } else {
+        false
+    }
+}
+
+// Normalizes `p` into `out` (collapsing '//', '.', and safe 'a/..', stripping
+// trailing '/' except for root '/'). Rejects '..' escaping root with Err(4).
+pub fn normalize(p: str, out: &mut String) -> Result<(), i32> {
+    let n = validate_path(p)?;
+    let abs = is_abs(p);
+    let mut seg_starts = Vec::new::<i32>();
+    let mut seg_lens = Vec::new::<i32>();
+
+    let mut i = 0;
+    while i < n {
+        while i < n && str_byte(p, i) == 47 { i += 1; }
+        if i >= n { break; }
+        let start = i;
+        while i < n && str_byte(p, i) != 47 { i += 1; }
+        let len = i - start;
+        if is_dot(p, start, len) {
+            continue;
+        }
+        if is_dotdot(p, start, len) {
+            if seg_starts.len() == 0 { return Err(4); }
+            seg_starts.pop();
+            seg_lens.pop();
+        } else {
+            seg_starts.push(start);
+            seg_lens.push(len);
+        }
+    }
+
+    out.clear();
+    let count = seg_starts.len();
+    if abs {
+        out.push_byte(47);
+    } else if count == 0 {
+        out.push_byte(46); // '.'
+        return Ok(());
+    }
+    for k in 0..count {
+        if k > 0 { out.push_byte(47); }
+        let st = seg_starts[k];
+        let ln = seg_lens[k];
+        for j in 0..ln {
+            out.push_byte(str_byte(p, st + j));
+        }
+    }
+    Ok(())
+}
+
+// Sandboxed join: normalizes `base` and `rel` independently so `rel` can never
+// be absolute or escape `base` via '..'.
+pub fn join(base: str, rel: str, out: &mut String) -> Result<(), i32> {
+    validate_path(base)?;
+    validate_path(rel)?;
+    if is_abs(rel) { return Err(4); }
+    let mut bn = String::new();
+    normalize(base, &mut bn)?;
+    let mut rn = String::new();
+    normalize(rel, &mut rn)?;
+
+    out.clear();
+    let bs = bn.as_str();
+    let rs = rn.as_str();
+    if str_eq(rs, ".") == 1 {
+        out.push_str(bs);
+        return Ok(());
+    }
+    if str_eq(bs, ".") == 1 {
+        out.push_str(rs);
+        return Ok(());
+    }
+    out.push_str(bs);
+    if str_eq(bs, "/") == 0 {
+        out.push_byte(47);
+    }
+    out.push_str(rs);
+    Ok(())
+}
+
+// Writes the parent directory of normalized `p` to `out`.
+pub fn dirname(p: str, out: &mut String) -> Result<(), i32> {
+    let mut norm = String::new();
+    normalize(p, &mut norm)?;
+    let s = norm.as_str();
+    let n = str_len(s);
+    if n == 1 && str_byte(s, 0) == 47 {
+        out.clear();
+        out.push_byte(47);
+        return Ok(());
+    }
+    let mut last_slash = -1;
+    for i in 0..n {
+        if str_byte(s, i) == 47 { last_slash = i; }
+    }
+    out.clear();
+    if last_slash < 0 {
+        out.push_byte(46); // '.'
+    } else if last_slash == 0 {
+        out.push_byte(47); // '/'
+    } else {
+        for i in 0..last_slash {
+            out.push_byte(str_byte(s, i));
+        }
+    }
+    Ok(())
+}
+
+// Writes the final path component of normalized `p` to `out`.
+pub fn basename(p: str, out: &mut String) -> Result<(), i32> {
+    let mut norm = String::new();
+    normalize(p, &mut norm)?;
+    let s = norm.as_str();
+    let n = str_len(s);
+    if n == 1 && str_byte(s, 0) == 47 {
+        out.clear();
+        out.push_byte(47);
+        return Ok(());
+    }
+    let mut last_slash = -1;
+    for i in 0..n {
+        if str_byte(s, i) == 47 { last_slash = i; }
+    }
+    out.clear();
+    let start = if last_slash < 0 { 0 } else { last_slash + 1 };
+    for i in start..n {
+        out.push_byte(str_byte(s, i));
+    }
+    Ok(())
+}
+
+// Writes the file extension (without leading '.') of normalized `p` to `out`.
+// Leading dotfiles like ".bashrc" and trailing dots like "foo." yield "".
+pub fn extension(p: str, out: &mut String) -> Result<(), i32> {
+    let mut base = String::new();
+    basename(p, &mut base)?;
+    let s = base.as_str();
+    let n = str_len(s);
+    out.clear();
+    if str_eq(s, "/") == 1 || str_eq(s, ".") == 1 || str_eq(s, "..") == 1 {
+        return Ok(());
+    }
+    let mut last_dot = -1;
+    for i in 0..n {
+        if str_byte(s, i) == 46 { last_dot = i; }
+    }
+    if last_dot <= 0 || last_dot == n - 1 {
+        return Ok(());
+    }
+    for i in (last_dot + 1)..n {
+        out.push_byte(str_byte(s, i));
+    }
+    Ok(())
+}

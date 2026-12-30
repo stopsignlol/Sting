@@ -1,0 +1,280 @@
+// Standalone Sting source formatter written 100% in Sting.
+//
+// Usage:
+//   sting-fmt <input.sting> <output.sting>
+//   sting-fmt --check <input.sting>
+//
+// Formatting rules:
+//   - Normalizes line endings to LF (\n).
+//   - Normalizes indentation by brace depth using 4 spaces per level.
+//   - Strips trailing horizontal whitespace (spaces/tabs) on code lines.
+//   - Collapses runs of blank lines to a single blank line and drops leading
+//     and trailing blank lines, ending non-empty output with a single newline.
+//   - Preserves string literals (with escapes), // line comments, and nested
+//     /* ... */ block comments intact (lines starting inside a block comment
+//     keep their original contents verbatim).
+//
+// Exit codes:
+//   0  formatted successfully (or already canonical in --check mode)
+//   1  formatting changes needed (--check mode only)
+//   2  bad command-line arguments
+//   3  input or output file failure
+//   4  output buffer capacity exceeded
+
+extern "C" fn putchar(c: i32) -> i32;
+
+fn put_str(s: str) -> i32 {
+    let n: i32 = str_len(s);
+    let mut i: i32 = 0;
+    while i < n {
+        putchar(str_byte(s, i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn is_hspace(b: i32) -> i32 {
+    if b == 32 || b == 9 || b == 13 {
+        return 1;
+    }
+    return 0;
+}
+
+fn push_indent(out: Buf, depth: i32) -> i32 {
+    let mut i: i32 = 0;
+    while i < depth {
+        if buf_push(out, 32) != 0 { return -1; }
+        if buf_push(out, 32) != 0 { return -1; }
+        if buf_push(out, 32) != 0 { return -1; }
+        if buf_push(out, 32) != 0 { return -1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn push_range(out: Buf, src: Buf, start: i32, end: i32) -> i32 {
+    let mut i: i32 = start;
+    while i < end {
+        if buf_push(out, buf_get(src, i)) != 0 {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+struct ScanState {
+    brace_depth: i32,
+    block_depth: i32,
+}
+
+// Count contiguous leading `}` bytes at the start of a trimmed code line.
+fn count_leading_closes(src: Buf, start: i32, end: i32) -> i32 {
+    let mut count: i32 = 0;
+    let mut i: i32 = start;
+    while i < end {
+        if buf_get(src, i) == 125 {
+            count = count + 1;
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    return count;
+}
+
+// Scan one line to update brace nesting and nested block-comment nesting.
+// Ignores braces inside string literals, // line comments, and /* */ comments.
+fn scan_line(src: Buf, start: i32, end: i32, st: &mut ScanState) -> i32 {
+    let mut i: i32 = start;
+    while i < end {
+        let b: i32 = buf_get(src, i);
+        if st.block_depth > 0 {
+            if b == 47 && i + 1 < end && buf_get(src, i + 1) == 42 {
+                st.block_depth = st.block_depth + 1;
+                i = i + 2;
+            } else if b == 42 && i + 1 < end && buf_get(src, i + 1) == 47 {
+                st.block_depth = st.block_depth - 1;
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+        } else if b == 47 && i + 1 < end && buf_get(src, i + 1) == 47 {
+            // Line comment: ignore rest of line.
+            break;
+        } else if b == 47 && i + 1 < end && buf_get(src, i + 1) == 42 {
+            st.block_depth = 1;
+            i = i + 2;
+        } else if b == 34 {
+            // String literal: skip until unescaped closing quote or end of line.
+            i = i + 1;
+            while i < end {
+                let sb: i32 = buf_get(src, i);
+                if sb == 92 {
+                    i = i + 2;
+                } else if sb == 34 {
+                    i = i + 1;
+                    break;
+                } else {
+                    i = i + 1;
+                }
+            }
+        } else if b == 123 {
+            st.brace_depth = st.brace_depth + 1;
+            i = i + 1;
+        } else if b == 125 {
+            if st.brace_depth > 0 {
+                st.brace_depth = st.brace_depth - 1;
+            }
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+// Returns 0 on success, -1 on output buffer overflow.
+fn format_buf(src: Buf, out: Buf) -> i32 {
+    let n: i32 = buf_len(src);
+    let mut st: ScanState = ScanState { brace_depth: 0, block_depth: 0 };
+    let mut pos: i32 = 0;
+    let mut wrote_any: i32 = 0;
+    let mut pending_blank: i32 = 0;
+
+    while pos < n {
+        let line_start: i32 = pos;
+        let mut line_end: i32 = pos;
+        while line_end < n && buf_get(src, line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        // Advance past '\n' if present.
+        if line_end < n && buf_get(src, line_end) == 10 {
+            pos = line_end + 1;
+        } else {
+            pos = line_end;
+        }
+
+        // Strip trailing CR from CRLF line endings.
+        let mut raw_end: i32 = line_end;
+        if raw_end > line_start && buf_get(src, raw_end - 1) == 13 {
+            raw_end = raw_end - 1;
+        }
+
+        if st.block_depth > 0 {
+            // Inside a multi-line block comment: preserve line contents verbatim.
+            if pending_blank == 1 {
+                if buf_push(out, 10) != 0 { return -1; }
+                pending_blank = 0;
+            }
+            if push_range(out, src, line_start, raw_end) != 0 { return -1; }
+            if buf_push(out, 10) != 0 { return -1; }
+            wrote_any = 1;
+            scan_line(src, line_start, raw_end, &mut st);
+        } else {
+            let mut trim_end: i32 = raw_end;
+            while trim_end > line_start && is_hspace(buf_get(src, trim_end - 1)) == 1 {
+                trim_end = trim_end - 1;
+            }
+            let mut trim_start: i32 = line_start;
+            while trim_start < trim_end && is_hspace(buf_get(src, trim_start)) == 1 {
+                trim_start = trim_start + 1;
+            }
+
+            if trim_start >= trim_end {
+                // Blank line: defer emitting until another content line follows.
+                if wrote_any == 1 {
+                    pending_blank = 1;
+                }
+            } else {
+                if pending_blank == 1 {
+                    if buf_push(out, 10) != 0 { return -1; }
+                    pending_blank = 0;
+                }
+                let leading_closes: i32 = count_leading_closes(src, trim_start, trim_end);
+                let mut indent: i32 = st.brace_depth - leading_closes;
+                if indent < 0 {
+                    indent = 0;
+                }
+                if push_indent(out, indent) != 0 { return -1; }
+                if push_range(out, src, trim_start, trim_end) != 0 { return -1; }
+                if buf_push(out, 10) != 0 { return -1; }
+                wrote_any = 1;
+                scan_line(src, trim_start, trim_end, &mut st);
+            }
+        }
+    }
+    return 0;
+}
+
+fn bufs_equal(a: Buf, b: Buf) -> i32 {
+    let na: i32 = buf_len(a);
+    let nb: i32 = buf_len(b);
+    if na != nb {
+        return 0;
+    }
+    let mut i: i32 = 0;
+    while i < na {
+        if buf_get(a, i) != buf_get(b, i) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn main() -> i32 {
+    if arg_count() != 3 {
+        put_str("usage: sting-fmt <input.sting> <output.sting>\n");
+        put_str("       sting-fmt --check <input.sting>\n");
+        return 2;
+    }
+
+    let a1: str = arg_get(1);
+    let a2: str = arg_get(2);
+    let mut check_mode: i32 = 0;
+    let mut in_path: str = a1;
+    if str_eq(a1, "--check") == 1 {
+        check_mode = 1;
+        in_path = a2;
+    }
+
+    let limit: i32 = 4194304;
+    let src: Buf = buf_from_file(in_path, limit);
+    if buf_len(src) < 0 {
+        put_str("error: cannot read input file\n");
+        return 3;
+    }
+
+    let out: Buf = buf_new(limit);
+    if buf_len(out) < 0 {
+        buf_free(src);
+        put_str("error: cannot allocate output buffer\n");
+        return 4;
+    }
+
+    if format_buf(src, out) != 0 {
+        buf_free(out);
+        buf_free(src);
+        put_str("error: formatted output exceeds buffer limit\n");
+        return 4;
+    }
+
+    let mut code: i32 = 0;
+    if check_mode == 1 {
+        if bufs_equal(src, out) == 1 {
+            code = 0;
+        } else {
+            code = 1;
+        }
+    } else {
+        if buf_write_file(a2, out) != 0 {
+            put_str("error: cannot write output file\n");
+            code = 3;
+        }
+    }
+
+    buf_free(out);
+    buf_free(src);
+    return code;
+}

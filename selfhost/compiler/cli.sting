@@ -1,0 +1,37 @@
+// Standalone CLI driver for the self-hosted Sting compiler.
+//
+// Usage:
+//   sting-selfhost <src.sting> <out.c> [mod1.sting ...]   (in-memory lex + mod)
+//   sting-selfhost <src.sting> <toks> <out.c>             (pre-lexed root toks)
+//
+// Exit codes:
+//   0  C11 output written successfully
+//   1  token-stream error, syntax error, or semantic error
+//   2  invalid command-line arguments
+//   3  input/output file failure
+//   4  internal buffer or limit failure
+
+mod tok_reader;
+mod mini_lex;
+mod codegen;
+
+fn main() -> i32 {
+    let argc: i32 = arg_count();
+    if argc == 4 {
+        let a2: str = arg_get(2);
+        if codegen::ends_with_dot_c(a2) == 1 {
+            return codegen::compile_multi(arg_get(1), a2, 3, 4);
+        }
+        return codegen::compile_files(arg_get(1), a2, arg_get(3));
+    }
+    if argc >= 5 {
+        return codegen::compile_multi(arg_get(1), arg_get(2), 3, argc);
+    }
+    // 3-arg compatibility: <src> <out.c> is ambiguous with legacy
+    // <src> <toks> <out.c>; treat it as in-memory single-file output.
+    if argc == 3 {
+        return codegen::compile_multi(arg_get(1), arg_get(2), 3, 3);
+    }
+    codegen::diag_print("usage: sting-selfhost <src.sting> [toks] <out.c> [mod.sting ...]\n");
+    return 2;
+}

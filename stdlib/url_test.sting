@@ -1,0 +1,184 @@
+// stdlib/url_test.sting
+// Test harness for stdlib/url.sting (RFC 3986 percent-encode/decode + strict URL parser).
+mod url;
+
+fn is_ok_unit(r: Result<(), i32>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_err_code(r: Result<(), i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn check_encode(src: str, want: str) {
+    let mut enc = String::new();
+    assert(is_ok_unit(url::percent_encode(src, &mut enc)));
+    assert(str_eq(enc.as_str(), want) == 1);
+
+    let mut dec = String::new();
+    assert(is_ok_unit(url::percent_decode(enc.as_str(), &mut dec)));
+    assert(str_eq(dec.as_str(), src) == 1);
+}
+
+fn check_decode_err_atomic(src: str, want_err: i32) {
+    let mut out = String::from("keep:");
+    assert(is_err_code(url::percent_decode(src, &mut out), want_err));
+    assert(str_eq(out.as_str(), "keep:") == 1);
+}
+
+fn check_url_err_atomic(raw: str, want_err: i32) {
+    let mut parts = url::UrlParts::new();
+    parts.scheme.push_str("kept");
+    parts.host.push_str("kept.local");
+    parts.port = 1234;
+    assert(is_err_code(url::parse_url(raw, &mut parts), want_err));
+    assert(str_eq(parts.scheme.as_str(), "kept") == 1);
+    assert(str_eq(parts.host.as_str(), "kept.local") == 1);
+    assert(parts.port == 1234);
+}
+
+fn run_stress_iter(iter: i32) {
+    let mut raw = String::from("https://Example.COM:8443/v1/items?q=hello%20world#s");
+    if iter % 2 == 1 {
+        raw.push_str("1");
+    } else {
+        raw.push_str("0");
+    }
+    let mut parts = url::UrlParts::new();
+    assert(is_ok_unit(url::parse_url(raw.as_str(), &mut parts)));
+    assert(str_eq(parts.scheme.as_str(), "https") == 1);
+    assert(str_eq(parts.host.as_str(), "example.com") == 1);
+    assert(parts.port == 8443 && parts.effective_port() == 8443);
+    assert(str_eq(parts.path.as_str(), "/v1/items") == 1);
+    assert(str_eq(parts.query.as_str(), "q=hello%20world") == 1);
+    let mut dec_q = String::new();
+    assert(is_ok_unit(url::percent_decode(parts.query.as_str(), &mut dec_q)));
+    assert(str_eq(dec_q.as_str(), "q=hello world") == 1);
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+
+    // 1. RFC 3986 percent-encode & decode round-trips.
+    check_encode("", "");
+    check_encode("AZaz09-._~", "AZaz09-._~");
+    check_encode("hello world!", "hello%20world%21");
+    check_encode("a/b?c=d&e+f#g%h", "a%2Fb%3Fc%3Dd%26e%2Bf%23g%25h");
+    check_encode("100%", "100%25");
+    passed += 5;
+
+    // 2. Literal '+' preserved in percent_decode; lowercase hex accepted.
+    let mut plus = String::new();
+    assert(is_ok_unit(url::percent_decode("a+b%2fc%2F", &mut plus)));
+    assert(str_eq(plus.as_str(), "a+b/c/") == 1);
+    passed += 1;
+
+    // 3. Binary-safe percent_encode_buf (incl. 0x00 and 0xFF) & bad Buf handle.
+    let b = buf_new(4);
+    defer { b.free(); }
+    b.push(0); b.push(65); b.push(32); b.push(255);
+    let mut benc = String::new();
+    assert(is_ok_unit(url::percent_encode_buf(b, &mut benc)));
+    assert(str_eq(benc.as_str(), "%00A%20%FF") == 1);
+    let bad = buf_new(-5);
+    assert(is_err_code(url::percent_encode_buf(bad, &mut benc), 9));
+    passed += 2;
+
+    // 4. Strict percent_decode rejections (atomic).
+    check_decode_err_atomic("%", 3);
+    check_decode_err_atomic("abc%2", 3);
+    check_decode_err_atomic("%ZZ", 4);
+    check_decode_err_atomic("%2G", 4);
+    check_decode_err_atomic("%g1", 4);
+    check_decode_err_atomic("%00", 5);
+    check_decode_err_atomic("ok%00tail", 5);
+    let mut ctl = String::from("a");
+    ctl.push_byte(13);
+    check_decode_err_atomic(ctl.as_str(), 2);
+    passed += 8;
+
+    // 5. Valid URL parses & case normalization & effective_port.
+    let mut u = url::UrlParts::new();
+    assert(is_ok_unit(url::parse_url("HTTP://EXAMPLE.COM/api/v1?x=1&y=2#frag", &mut u)));
+    assert(str_eq(u.scheme.as_str(), "http") == 1);
+    assert(str_eq(u.host.as_str(), "example.com") == 1);
+    assert(u.port == -1 && u.effective_port() == 80);
+    assert(str_eq(u.path.as_str(), "/api/v1") == 1);
+    assert(str_eq(u.query.as_str(), "x=1&y=2") == 1);
+    assert(str_eq(u.fragment.as_str(), "frag") == 1);
+
+    assert(is_ok_unit(url::parse_url("https://api.test:443", &mut u)));
+    assert(str_eq(u.scheme.as_str(), "https") == 1);
+    assert(str_eq(u.host.as_str(), "api.test") == 1);
+    assert(u.port == 443 && u.effective_port() == 443);
+    assert(str_eq(u.path.as_str(), "") == 1);
+    assert(str_eq(u.query.as_str(), "") == 1);
+    assert(str_eq(u.fragment.as_str(), "") == 1);
+
+    assert(is_ok_unit(url::parse_url("https://127.0.0.1?k=v", &mut u)));
+    assert(str_eq(u.host.as_str(), "127.0.0.1") == 1);
+    assert(u.port == -1 && u.effective_port() == 443);
+    assert(str_eq(u.path.as_str(), "") == 1);
+    assert(str_eq(u.query.as_str(), "k=v") == 1);
+
+    assert(is_ok_unit(url::parse_url("custom+1.0://localhost:65535/p#a?b", &mut u)));
+    assert(str_eq(u.scheme.as_str(), "custom+1.0") == 1);
+    assert(u.port == 65535 && u.effective_port() == 65535);
+    assert(str_eq(u.path.as_str(), "/p") == 1);
+    assert(str_eq(u.query.as_str(), "") == 1);
+    assert(str_eq(u.fragment.as_str(), "a?b") == 1);
+
+    assert(is_ok_unit(url::parse_url("ftp://files.local:1/", &mut u)));
+    assert(u.port == 1);
+    assert(is_ok_unit(url::parse_url("ftp://files.local/", &mut u)));
+    assert(u.port == -1 && u.effective_port() == -1);
+    passed += 6;
+
+    // 6. Adversarial URL rejections (atomic): empty, CRLF/CTL, scheme, host, port, percent.
+    check_url_err_atomic("", 1);
+    check_url_err_atomic("http://example.com/\r\nX-Evil: 1", 2);
+    check_url_err_atomic("http://example.com/\nfoo", 2);
+    check_url_err_atomic("http://example.com/\tbar", 2);
+    check_url_err_atomic("http://example.com/a b", 2);
+    check_url_err_atomic("http://example.com/a\\b", 2);
+    check_url_err_atomic("http://user:pass@example.com/", 7);
+    check_url_err_atomic("http://user@example.com/", 2);
+    check_url_err_atomic("http://.example.com/", 2);
+    check_url_err_atomic("http://example.com./", 2);
+    check_url_err_atomic("http://a..b/", 2);
+    check_url_err_atomic("example.com/path", 6);
+    check_url_err_atomic("://example.com/", 6);
+    check_url_err_atomic("1http://example.com/", 6);
+    check_url_err_atomic("ht!tp://example.com/", 6);
+    check_url_err_atomic("http:///path", 8);
+    check_url_err_atomic("http://:80/path", 8);
+    check_url_err_atomic("http://?q=1", 8);
+    check_url_err_atomic("http://example.com:/", 7);
+    check_url_err_atomic("http://example.com:0/", 7);
+    check_url_err_atomic("http://example.com:080/", 7);
+    check_url_err_atomic("http://example.com:65536/", 7);
+    check_url_err_atomic("http://example.com:99999999999/", 7);
+    check_url_err_atomic("http://example.com:80a/", 7);
+    check_url_err_atomic("http://example.com:80:90/", 7);
+    check_url_err_atomic("http://example.com/bad%2", 3);
+    check_url_err_atomic("http://example.com/bad%ZZ", 4);
+    check_url_err_atomic("http://example.com/bad%00", 5);
+    passed += 28;
+
+    // 7. 100-iteration auto-Drop stress loop (UrlParts + Strings auto-freed).
+    for i in 0..100 {
+        run_stress_iter(i);
+    }
+    passed += 1;
+
+    print_str("url_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

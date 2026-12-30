@@ -1,0 +1,42 @@
+name: Sting CI
+on: [push, pull_request]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "1"
+  RUSTFLAGS: "-Dwarnings"
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    env:
+      STING_TEST_TLS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the dependency-free seed and optional backend
+        working-directory: compiler
+        run: |
+          cargo tree --locked
+          cargo test --locked --no-fail-fast -- --quiet
+          cargo test --locked --features cranelift --no-fail-fast -- --quiet
+          cargo build --locked --release
+      - name: Bootstrap and check controlled fixtures
+        run: |
+          bash compiler/tests/review_selfhost.sh --corpus
+          bash compiler/tests/v1-runtime.sh compiler/target/release/sting
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the seed and exercise MSVC
+        working-directory: compiler
+        run: |
+          cargo check --locked --features cranelift
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --lib --test m39_selfhost_lexer --test v1 --no-fail-fast -- --quiet
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release
+      - name: Compile and run native examples
+        run: |
+          compiler/target/release/sting.exe run examples/v1.sting
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          compiler/target/release/sting.exe run examples/ws_tcp_echo.sting

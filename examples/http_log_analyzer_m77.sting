@@ -1,0 +1,116 @@
+// M78 real-world showcase: zero-dep HTTP access log analyzer.
+// Exercises: `copy struct`, inherent `impl`, structural `==`, `String`, `Vec<i32>`,
+// `Map<str, i32>`, `for k in map`, `get_or`, `contains`, `sum`, `max`,
+// integer `match` + block/`return` arms, and recursive struct `Drop` (ZERO `.free()`!).
+
+copy struct StatusBucket {
+    ok_2xx: i32,
+    redir_3xx: i32,
+    client_4xx: i32,
+    server_5xx: i32,
+}
+
+impl StatusBucket {
+    fn new() -> Self {
+        Self { ok_2xx: 0, redir_3xx: 0, client_4xx: 0, server_5xx: 0 }
+    }
+
+    fn record(&mut self, code: i32) {
+        if code >= 200 && code < 300 { self.ok_2xx += 1; }
+        else if code >= 300 && code < 400 { self.redir_3xx += 1; }
+        else if code >= 400 && code < 500 { self.client_4xx += 1; }
+        else if code >= 500 && code < 600 { self.server_5xx += 1; }
+    }
+
+    fn error_total(&self) -> i32 { self.client_4xx + self.server_5xx }
+}
+
+struct LogReport {
+    service: String,
+    route_hits: Map<str, i32>,
+    latencies_ms: Vec<i32>,
+    seen_codes: Vec<i32>,
+    buckets: StatusBucket,
+}
+
+impl LogReport {
+    fn new(name: str) -> Self {
+        Self {
+            service: String::from(name),
+            route_hits: Map::new(),
+            latencies_ms: Vec::new(),
+            seen_codes: Vec::new(),
+            buckets: StatusBucket::new(),
+        }
+    }
+
+    fn ingest(&mut self, route: str, status: i32, latency_ms: i32) {
+        let prev = self.route_hits.get_or(route, 0);
+        self.route_hits.insert(route, prev + 1);
+        self.latencies_ms.push(latency_ms);
+        if !self.seen_codes.contains(status) { self.seen_codes.push(status); }
+        self.buckets.record(status);
+    }
+
+    fn max_latency(&self) -> i32 { self.latencies_ms.max().unwrap_or(0) }
+
+    fn sum_latency(&self) -> i32 { self.latencies_ms.sum() }
+    fn unique_routes(&self) -> i32 { self.route_hits.len() }
+
+    fn hottest_hits(&self) -> i32 {
+        let mut best = 0;
+        for route in self.route_hits {
+            let h = self.route_hits.get_or(route, 0);
+            if h > best { best = h; }
+        }
+        best
+    }
+}
+
+enum Severity { Ok, NotFound, ServerErr, Other }
+
+fn classify_code(code: i32) -> Severity {
+    match code {
+        200 => Severity::Ok,
+        404 => Severity::NotFound,
+        500 => Severity::ServerErr,
+        _ => Severity::Other,
+    }
+}
+
+fn severity_score(s: Severity) -> i32 {
+    match s {
+        Severity::Ok => 0,
+        Severity::NotFound => 1,
+        Severity::ServerErr => { let penalty = 2; penalty }
+        Severity::Other => return -1,
+    }
+}
+
+fn run_once() -> i32 {
+    let mut rep = LogReport::new("edge-gateway");
+    rep.ingest("/api/items", 200, 12);
+    rep.ingest("/api/items", 200, 18);
+    rep.ingest("/health", 200, 2);
+    rep.ingest("/api/login", 401, 45);
+    rep.ingest("/api/items", 500, 120);
+    rep.ingest("/old", 301, 5);
+    rep.ingest("/missing", 404, 8);
+    assert(rep.unique_routes() == 5);
+    assert(rep.hottest_hits() == 3);
+    assert(rep.max_latency() == 120);
+    assert(rep.sum_latency() == 210);
+    assert(rep.seen_codes.len() == 5);
+    assert(rep.buckets == StatusBucket { ok_2xx: 3, redir_3xx: 1, client_4xx: 2, server_5xx: 1 });
+    assert(rep.buckets.error_total() == 3);
+    assert(severity_score(classify_code(200)) == 0);
+    assert(severity_score(classify_code(500)) == 2);
+    assert(severity_score(classify_code(418)) == -1);
+    rep.service.len()
+}
+
+fn main() -> i32 {
+    for _ in 0..100 { assert(run_once() == 12); }
+    print_str("http_log_analyzer_m78 OK\n");
+    0
+}

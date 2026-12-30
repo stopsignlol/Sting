@@ -1,0 +1,106 @@
+fn rem(a: i32, b: i32) -> i32 {
+    return a - (a / b) * b;
+}
+
+fn is_prime(x: i32) -> i32 {
+    if x < 2 {
+        return 0;
+    }
+    let mut d: i32 = 2;
+    let mut ok: i32 = 1;
+    while d * d <= x {
+        if rem(x, d) == 0 {
+            ok = 0;
+            d = x;
+        } else {
+            d = d + 1;
+        }
+    }
+    return ok;
+}
+
+fn count_primes(n: i32) -> i32 {
+    let mut x: i32 = 2;
+    let mut count: i32 = 0;
+    while x <= n {
+        if is_prime(x) != 0 {
+            count = count + 1;
+        }
+        x = x + 1;
+    }
+    return count;
+}
+
+fn collatz_steps(start: i32) -> i32 {
+    let mut v: i32 = start;
+    let mut steps: i32 = 0;
+    while v > 1 {
+        if rem(v, 2) == 0 {
+            v = v / 2;
+        } else {
+            v = 3 * v + 1;
+        }
+        steps = steps + 1;
+    }
+    return steps;
+}
+
+fn collatz_sum(n: i32) -> i32 {
+    let mut k: i32 = 1;
+    let mut total: i32 = 0;
+    while k <= n {
+        total = total + collatz_steps(k);
+        k = k + 1;
+    }
+    return total;
+}
+
+fn gcd(a0: i32, b0: i32) -> i32 {
+    let mut a: i32 = a0;
+    let mut b: i32 = b0;
+    while b != 0 {
+        let t: i32 = rem(a, b);
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+fn gcd_sum(g: i32) -> i32 {
+    let mut i: i32 = 1;
+    let mut total: i32 = 0;
+    while i <= g {
+        let mut j: i32 = 1;
+        while j <= g {
+            total = rem(total + gcd(i, j), 1000000007);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn compute_checksum(n: i32) -> i32 {
+    let p: i32 = count_primes(n);
+    let c: i32 = collatz_sum(n);
+    let g: i32 = gcd_sum(n / 30);
+    let h1: i32 = rem(p * 31 + c, 1000000007);
+    let h2: i32 = rem(h1 + g, 1000000007);
+    return rem(h2, 251);
+}
+
+fn main() -> i32 {
+    let b: Buf = buf_from_file("input.bin", 16);
+    if buf_len(b) < 2 {
+        buf_free(b);
+        return 255;
+    }
+    let b0: i32 = buf_get(b, 0);
+    let b1: i32 = buf_get(b, 1);
+    buf_free(b);
+    let n: i32 = b0 + b1 * 256;
+    if n < 30 {
+        return 255;
+    }
+    return compute_checksum(n);
+}

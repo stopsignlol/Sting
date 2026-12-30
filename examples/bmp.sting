@@ -1,0 +1,117 @@
+//! Minimal 24-bit uncompressed BMP metadata decoder.
+//!
+//! Accepts only a 14-byte BITMAPFILEHEADER followed by a 40-byte
+//! BITMAPINFOHEADER, `planes == 1`, `bpp == 24`, `compression == 0`, positive
+//! width/height, and bottom-up row order. Pixel bytes are bounds-checked but
+//! not decoded or allocated.
+//!
+//! `BmpInfo.status`:
+//!   0 ok
+//!   1 bad signature (not "BM")
+//!   2 truncated: input shorter than the header or the validated pixel range
+//!   3 bad header: declared file size does not fit or is below 54
+//!   4 unsupported format/header or non-positive dimension
+//!   5 dimension overflow or above the 100,000,000 limit
+//!   6 underlying `Buf`/cursor error
+//!   7 pixel offset is below the 54-byte header or past the actual file
+//!   8 declared file size is smaller than the validated pixel range
+//!
+//! Internally `parse` returns `Result<i32, i32>` (error = status code) and
+//! propagates field errors with `?`; `decode` keeps the public `BmpInfo`
+//! status-code interface unchanged.
+
+mod binary;
+
+pub struct BmpInfo {
+    status: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    pixel_bytes: i32,
+    pixel_offset: i32,
+}
+
+fn fail(status: i32) -> BmpInfo {
+    return BmpInfo {
+        status: status,
+        width: 0,
+        height: 0,
+        stride: 0,
+        pixel_bytes: 0,
+        pixel_offset: 0,
+    };
+}
+
+/// Read a little-endian u32 that must fit in a non-negative `i32`.
+/// `overflow` maps values above `i32::MAX`; `other` maps cursor/buffer errors.
+fn read_u32_checked(c: &mut bmp::binary::Cursor, overflow: i32, other: i32) -> Result<i32, i32> {
+    let u: bmp::binary::U32 = bmp::binary::read_u32_le(c);
+    let v: i32 = bmp::binary::u32_as_i32(u);
+    if v == -3 {
+        return Err(overflow);
+    }
+    if v < 0 {
+        return Err(other);
+    }
+    return Ok(v);
+}
+
+fn parse(buf: Buf, file_len: i32, out: &mut BmpInfo) -> Result<i32, i32> {
+    let mut c: bmp::binary::Cursor = bmp::binary::cursor(buf, 0, file_len);
+    if bmp::binary::failed(&c) != 0 { return Err(6); }
+
+    let b0: i32 = bmp::binary::read_u8(&mut c);
+    let b1: i32 = bmp::binary::read_u8(&mut c);
+    if b0 != 66 || b1 != 77 { return Err(1); }
+
+    let declared: i32 = read_u32_checked(&mut c, 3, 6)?;
+    let reserved: bmp::binary::U32 = bmp::binary::read_u32_le(&mut c);
+    if reserved.lo < 0 { return Err(6); }
+    let pixel_offset: i32 = read_u32_checked(&mut c, 7, 6)?;
+    let dib: i32 = read_u32_checked(&mut c, 4, 4)?;
+    if dib != 40 { return Err(4); }
+    let width: i32 = read_u32_checked(&mut c, 4, 6)?;
+    if width <= 0 { return Err(4); }
+    let height: i32 = read_u32_checked(&mut c, 4, 6)?;
+    if height <= 0 { return Err(4); }
+    let planes: i32 = bmp::binary::read_u16_le(&mut c);
+    if planes != 1 { return Err(4); }
+    let bpp: i32 = bmp::binary::read_u16_le(&mut c);
+    if bpp != 24 { return Err(4); }
+    let compression: i32 = read_u32_checked(&mut c, 4, 4)?;
+    if compression != 0 { return Err(4); }
+
+    if pixel_offset < 54 || pixel_offset > file_len { return Err(7); }
+    if width > 100000000 || height > 100000000 { return Err(5); }
+    // 24-bit rows are padded up to a 4-byte boundary: round up via low-bit mask.
+    let stride: i32 = (width * 3 + 3) & -4;
+    if height > 2147483647 / stride { return Err(5); }
+    let pixel_bytes: i32 = stride * height;
+
+    if pixel_bytes > file_len - pixel_offset { return Err(2); }
+    if declared < 54 { return Err(3); }
+    if declared > file_len { return Err(2); }
+    if declared < pixel_bytes { return Err(8); }
+    if pixel_offset > declared - pixel_bytes { return Err(8); }
+
+    out.status = 0;
+    out.width = width;
+    out.height = height;
+    out.stride = stride;
+    out.pixel_bytes = pixel_bytes;
+    out.pixel_offset = pixel_offset;
+    return Ok(0);
+}
+
+pub fn decode(buf: Buf) -> BmpInfo {
+    let file_len: i32 = buf_len(buf);
+    if file_len < 0 { return fail(6); }
+    if file_len < 54 { return fail(2); }
+    let mut info: BmpInfo = fail(6);
+    let status: i32 = match parse(buf, file_len, &mut info) {
+        Result::Ok(_) => 0,
+        Result::Err(code) => code,
+    };
+    if status != 0 { return fail(status); }
+    return info;
+}

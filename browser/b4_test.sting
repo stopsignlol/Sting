@@ -1,0 +1,457 @@
+//! Browser Track B4 - Self-checking typography, alignment, flex & hit-test suite.
+//!
+//! Covers:
+//!   1. font-size parsing, clamping (8..48), inheritance & scale mapping (1/2/3)
+//!   2. font-size pixel-doubled 5x7 glyph rasterization (1x / 2x / 3x blocks)
+//!   3. text-align (left / center / right) inheritance & exact pixel placement
+//!   4. line-height (px) layout box height & vertical glyph centering
+//!   5. display: flex + flex-direction: row + gap (auto equal & mixed fixed/auto)
+//!   6. display: flex + flex-direction: column + gap
+//!   7. display: inline-block horizontal placement, shrink-to-fit & wrapping
+//!   8. layout_hit_test (nested, flex siblings, gap/miss, negative, clip-aware)
+//!   9. layout_link_at (direct <a>, nested descendant in <a>, no-href, miss)
+//!  10. End-to-end dashboard render determinism & style accessor invariants
+//!  11. Buf handle leak check (50 full cycles >> STING_BUF_MAX = 64)
+//!
+//! Exits 0 when every test passes; returns 1 on any failure.
+
+mod dom;
+mod html_parse;
+mod selector;
+mod layout;
+mod render;
+
+fn fail(code: i32, msg: str) -> i32 {
+    let _p: i32 = print_str("FAIL: ");
+    let _m: i32 = print_str(msg);
+    let _s: i32 = print_str(" (code ");
+    let _n: i32 = print_i32(code);
+    let _e: i32 = println(")");
+    return code;
+}
+
+fn pass_msg(name: str) -> i32 {
+    let _p: i32 = print_str("  PASS  ");
+    let _n: i32 = println(name);
+    return 0;
+}
+
+fn buf_eq_str(b: Buf, s: str) -> i32 {
+    return dom::buf_eq_str_exact(b, s);
+}
+
+// 1. font-size parsing, clamping (8..48), inheritance, and scale factor mapping.
+fn test_font_size_meta() -> i32 {
+    if layout::clamp_font_size(2) != 8 { return fail(101, "clamp low"); }
+    if layout::clamp_font_size(8) != 8 { return fail(102, "clamp 8"); }
+    if layout::clamp_font_size(18) != 18 { return fail(103, "clamp 18"); }
+    if layout::clamp_font_size(99) != 48 { return fail(104, "clamp high"); }
+    if layout::font_size_to_scale(8) != 1 { return fail(105, "scale 8"); }
+    if layout::font_size_to_scale(15) != 1 { return fail(106, "scale 15"); }
+    if layout::font_size_to_scale(16) != 2 { return fail(107, "scale 16"); }
+    if layout::font_size_to_scale(23) != 2 { return fail(108, "scale 23"); }
+    if layout::font_size_to_scale(24) != 3 { return fail(109, "scale 24"); }
+    if layout::font_size_to_scale(48) != 3 { return fail(110, "scale 48"); }
+
+    let html: str = "<html><body><div id=\"p\" style=\"font-size: 16px\"><span id=\"c\">hi</span></div><div style=\"font-size: 3px\">sm</div><div style=\"font-size: 80px\">lg</div><div style=\"font-size: 24px\">h</div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(4096);
+    let styles: Buf = buf_new(4096);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || layout::layout_compute_styled(&d, 400, 300, boxes, styles) != 0 {
+        let _f1: i32 = buf_free(styles);
+        let _f2: i32 = buf_free(boxes);
+        let _f3: i32 = dom::dom_free(&mut d);
+        return fail(111, "font-size setup");
+    }
+    // 0: body (12, 1x), 1: #p (16, 2x), 2: #c (inherited 16, 2x),
+    // 3: sm (clamped 8, 1x), 4: lg (clamped 48, 3x), 5: h (24, 3x)
+    let ok: i32 = (layout::layout_style_font_size(styles, 0) == 12) as i32
+        + (layout::layout_style_font_scale(styles, 0) == 1) as i32
+        + (layout::layout_style_font_size(styles, 1) == 16) as i32
+        + (layout::layout_style_font_scale(styles, 1) == 2) as i32
+        + (layout::layout_style_font_size(styles, 2) == 16) as i32
+        + (layout::layout_style_font_scale(styles, 2) == 2) as i32
+        + (layout::layout_style_font_size(styles, 3) == 8) as i32
+        + (layout::layout_style_font_scale(styles, 3) == 1) as i32
+        + (layout::layout_style_font_size(styles, 4) == 48) as i32
+        + (layout::layout_style_font_scale(styles, 4) == 3) as i32
+        + (layout::layout_style_font_size(styles, 5) == 24) as i32
+        + (layout::layout_style_font_scale(styles, 5) == 3) as i32;
+    let _f1: i32 = buf_free(styles);
+    let _f2: i32 = buf_free(boxes);
+    let _f3: i32 = dom::dom_free(&mut d);
+    if ok != 12 { return fail(112, "font-size style mismatch"); }
+    return pass_msg("font_size_meta_and_inherit");
+}
+
+// 2. Pixel-doubled 2x and 3x glyph rendering matches exact scaled bounding boxes.
+fn count_fg_pixels(canvas: Buf, w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: i32, fg: i32) -> i32 {
+    let mut n: i32 = 0;
+    let mut y: i32 = y0;
+    while y < y1 {
+        let mut x: i32 = x0;
+        while x < x1 {
+            if render::canvas_get_rgb(canvas, w, h, x, y) == fg { n = n + 1; }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return n;
+}
+
+fn test_font_size_pixels() -> i32 {
+    let html: str = "<html><body><div style=\"font-size: 12px; color: red\">A</div><div style=\"font-size: 16px; color: blue\">A</div><div style=\"font-size: 24px; color: green\">A</div></body></html>";
+    let w: i32 = 80;
+    let h: i32 = 120;
+    let mut d: dom::Dom = dom::dom_new();
+    let canvas: Buf = buf_new(w * h * 3);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || render::render_document(&d, w, h, canvas, 8, 16) != 0 {
+        let _fc: i32 = buf_free(canvas);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return fail(201, "scaled render failed");
+    }
+    // Box heights: 16 (1x), 32 (2x), 48 (3x).
+    let p1: i32 = count_fg_pixels(canvas, w, h, 0, 0, w, 16, 16711680);
+    let p2: i32 = count_fg_pixels(canvas, w, h, 0, 16, w, 48, 255);
+    let p3: i32 = count_fg_pixels(canvas, w, h, 0, 48, w, 96, 32768);
+    // Exact pixel scaling: 2x has 4x pixels of 1x; 3x has 9x pixels of 1x!
+    let mut ok: i32 = 0;
+    if p1 > 0 && p2 == p1 * 4 && p3 == p1 * 9 { ok = 1; }
+    // Verify a lit 2x2 block is crisp and solid (check glyph row 0 col 2 of 'A': bits for 'A' row 0 = 4 (00100))
+    // 1x: gy = (16-7)/2 = 4, gx = 0 -> (2, 4) red
+    // 2x: gy = 16 + (32-14)/2 = 25, gx = 0 -> col 2 covers x=4..5, y=25..26 blue
+    if render::canvas_get_rgb(canvas, w, h, 2, 4) != 16711680 { ok = 0; }
+    if render::canvas_get_rgb(canvas, w, h, 4, 25) != 255
+        || render::canvas_get_rgb(canvas, w, h, 5, 25) != 255
+        || render::canvas_get_rgb(canvas, w, h, 4, 26) != 255
+        || render::canvas_get_rgb(canvas, w, h, 5, 26) != 255 {
+        ok = 0;
+    }
+    let _fc: i32 = buf_free(canvas);
+    let _fd: i32 = dom::dom_free(&mut d);
+    if ok != 1 { return fail(202, "scaled glyph pixel ratio/block mismatch"); }
+    return pass_msg("font_size_scaled_pixels");
+}
+
+// 3. text-align left / center / right inheritance and horizontal pixel placement.
+fn min_fg_x(canvas: Buf, w: i32, h: i32, y0: i32, y1: i32, fg: i32) -> i32 {
+    let mut best: i32 = w;
+    let mut y: i32 = y0;
+    while y < y1 {
+        let mut x: i32 = 0;
+        while x < w {
+            if render::canvas_get_rgb(canvas, w, h, x, y) == fg {
+                if x < best { best = x; }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return best;
+}
+
+fn test_text_align() -> i32 {
+    let html: str = "<html><body><div style=\"text-align: center; color: red\"><div>AB</div></div><div style=\"text-align: right; color: blue\">AB</div><div style=\"text-align: left; color: green\">AB</div></body></html>";
+    let w: i32 = 160;
+    let h: i32 = 64;
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(2048);
+    let styles: Buf = buf_new(2048);
+    let canvas: Buf = buf_new(w * h * 3);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || layout::layout_compute_styled(&d, w, h, boxes, styles) != 0
+        || render::render_to_canvas(&d, boxes, styles, w, h, canvas, 8, 16) != 0 {
+        let _fc: i32 = buf_free(canvas);
+        let _fs: i32 = buf_free(styles);
+        let _fb: i32 = buf_free(boxes);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return fail(301, "text-align setup");
+    }
+    // Check inherited align on child div (box 2)
+    let align_ok: i32 = (layout::layout_style_text_align(styles, 1) == layout::ALIGN_CENTER()) as i32
+        + (layout::layout_style_text_align(styles, 2) == layout::ALIGN_CENTER()) as i32
+        + (layout::layout_style_text_align(styles, 3) == layout::ALIGN_RIGHT()) as i32
+        + (layout::layout_style_text_align(styles, 4) == layout::ALIGN_LEFT()) as i32;
+    // "AB" line_w = 16 inside cw = 160:
+    // center: line_ox = (160 - 16) / 2 = 72
+    // right:  line_ox = 160 - 16 = 144
+    // left:   line_ox = 0
+    // Glyph 'A' starts at col 0 (pixel x = line_ox + 0 for row 2..6).
+    let cx: i32 = min_fg_x(canvas, w, h, 0, 16, 16711680);
+    let rx: i32 = min_fg_x(canvas, w, h, 16, 32, 255);
+    let lx: i32 = min_fg_x(canvas, w, h, 32, 48, 32768);
+    let _fc: i32 = buf_free(canvas);
+    let _fs: i32 = buf_free(styles);
+    let _fb: i32 = buf_free(boxes);
+    let _fd: i32 = dom::dom_free(&mut d);
+    if align_ok != 4 { return fail(302, "text-align style/inherit mismatch"); }
+    if cx != 72 || rx != 144 || lx != 0 { return fail(303, "text-align pixel x mismatch"); }
+    return pass_msg("text_align_center_right_left");
+}
+
+// 4. line-height (px) controls line box height and vertical glyph offset.
+fn test_line_height() -> i32 {
+    let html: str = "<html><body><div style=\"line-height: 28px; color: red\">Hi</div><div style=\"line-height: 20px; font-size: 16px\">Hi</div></body></html>";
+    let w: i32 = 100;
+    let h: i32 = 80;
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(2048);
+    let styles: Buf = buf_new(2048);
+    let canvas: Buf = buf_new(w * h * 3);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || layout::layout_compute_styled(&d, w, h, boxes, styles) != 0
+        || render::render_to_canvas(&d, boxes, styles, w, h, canvas, 8, 16) != 0 {
+        let _fc: i32 = buf_free(canvas);
+        let _fs: i32 = buf_free(styles);
+        let _fb: i32 = buf_free(boxes);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return fail(401, "line-height setup");
+    }
+    let ok: i32 = (layout::layout_box_h(boxes, 1) == 28) as i32
+        + (layout::layout_style_line_h(styles, 1) == 28) as i32
+        + (layout::layout_box_y(boxes, 2) == 28) as i32
+        + (layout::layout_box_h(boxes, 2) == 20) as i32
+        + (layout::layout_style_line_h(styles, 2) == 20) as i32;
+    // 'H' is vertically centered in 28px: gy = (28 - 7) / 2 = 10 (y=10..16), y=0..9 blank
+    let mut top_blank: i32 = 1;
+    if count_fg_pixels(canvas, w, h, 0, 0, w, 10, 16711680) != 0 { top_blank = 0; }
+    let mut glyph_hit: i32 = 0;
+    if count_fg_pixels(canvas, w, h, 0, 10, w, 17, 16711680) > 0 { glyph_hit = 1; }
+    let _fc: i32 = buf_free(canvas);
+    let _fs: i32 = buf_free(styles);
+    let _fb: i32 = buf_free(boxes);
+    let _fd: i32 = dom::dom_free(&mut d);
+    if ok != 5 || top_blank != 1 || glyph_hit != 1 { return fail(402, "line-height mismatch"); }
+    return pass_msg("line_height_px");
+}
+
+// 5. display: flex + flex-direction: row + gap (auto equal & mixed fixed/auto).
+fn test_flex_row() -> i32 {
+    let html: str = "<html><body><div style=\"display: flex; flex-direction: row; gap: 10px\"><div style=\"height: 20px\"></div><div style=\"height: 40px\"></div><div style=\"height: 30px\"></div></div><div style=\"display: flex; flex-direction: row; gap: 8px\"><div style=\"width: 60px; height: 10px\"></div><div style=\"height: 15px\"></div><div style=\"height: 10px\"></div></div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(4096);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || layout::layout_compute(&d, 320, 200, boxes) != 0 {
+        let _fb: i32 = buf_free(boxes);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return fail(501, "flex row setup");
+    }
+    // Container 1 (box 1): cw=320, 3 auto items, gap=10 => total_gap=20, rem=300 => each 100px
+    // Item 1 (box 2): x=0, y=0, w=100, h=20
+    // Item 2 (box 3): x=110, y=0, w=100, h=40
+    // Item 3 (box 4): x=220, y=0, w=100, h=30
+    // Container 1 height = max(20,40,30) = 40
+    let ok1: i32 = (layout::layout_box_h(boxes, 1) == 40) as i32
+        + (layout::layout_box_x(boxes, 2) == 0 && layout::layout_box_w(boxes, 2) == 100) as i32
+        + (layout::layout_box_x(boxes, 3) == 110 && layout::layout_box_w(boxes, 3) == 100) as i32
+        + (layout::layout_box_x(boxes, 4) == 220 && layout::layout_box_w(boxes, 4) == 100) as i32;
+    // Container 2 (box 5): y=40, cw=320, fixed 60 + 2 auto, gap=8 => total_gap=16, rem=244 => each 122px
+    // Item 1 (box 6): x=0, y=40, w=60
+    // Item 2 (box 7): x=68, y=40, w=122
+    // Item 3 (box 8): x=198, y=40, w=122
+    let ok2: i32 = (layout::layout_box_y(boxes, 5) == 40 && layout::layout_box_h(boxes, 5) == 15) as i32
+        + (layout::layout_box_x(boxes, 6) == 0 && layout::layout_box_w(boxes, 6) == 60) as i32
+        + (layout::layout_box_x(boxes, 7) == 68 && layout::layout_box_w(boxes, 7) == 122) as i32
+        + (layout::layout_box_x(boxes, 8) == 198 && layout::layout_box_w(boxes, 8) == 122) as i32;
+    let _fb: i32 = buf_free(boxes);
+    let _fd: i32 = dom::dom_free(&mut d);
+    if ok1 != 4 || ok2 != 4 { return fail(502, "flex row geometry mismatch"); }
+    return pass_msg("flex_row_and_gap");
+}
+
+// 6. display: flex + flex-direction: column + gap.
+fn test_flex_col() -> i32 {
+    let html: str = "<html><body><div style=\"display: flex; flex-direction: column; gap: 6px\"><div style=\"height: 10px\"></div><div style=\"height: 12px\"></div><div style=\"height: 14px\"></div></div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(2048);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || layout::layout_compute(&d, 200, 200, boxes) != 0 {
+        let _fb: i32 = buf_free(boxes);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return fail(601, "flex col setup");
+    }
+    // y: 0, 16, 34; container h: 48
+    let ok: i32 = (layout::layout_box_h(boxes, 1) == 48) as i32
+        + (layout::layout_box_y(boxes, 2) == 0) as i32
+        + (layout::layout_box_y(boxes, 3) == 16) as i32
+        + (layout::layout_box_y(boxes, 4) == 34) as i32;
+    let _fb: i32 = buf_free(boxes);
+    let _fd: i32 = dom::dom_free(&mut d);
+    if ok != 4 { return fail(602, "flex col geometry mismatch"); }
+    return pass_msg("flex_col_and_gap");
+}
+
+// 7. display: inline-block shrink-to-fit width and horizontal wrapping.
+fn test_inline_block() -> i32 {
+    let html: str = "<html><body><span style=\"display: inline-block; width: 40px; height: 10px\"></span><span style=\"display: inline-block; width: 40px; height: 12px\"></span><span style=\"display: inline-block; width: 40px; height: 10px\"></span><span style=\"display: inline-block; padding: 2px\">AB</span></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(2048);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || layout::layout_compute(&d, 100, 200, boxes) != 0 {
+        let _fb: i32 = buf_free(boxes);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return fail(701, "inline-block setup");
+    }
+    // Box 1: x=0, y=0, w=40
+    // Box 2: x=40, y=0, w=40, h=12 (row_h becomes 12)
+    // Box 3: 80+40=120 > 100 -> wraps to x=0, y=12, w=40
+    // Box 4: "AB" = 16px + 2*2 pad = 20px, fits on row 2 at x=40, y=12, w=20
+    let ok: i32 = (layout::layout_box_x(boxes, 1) == 0 && layout::layout_box_y(boxes, 1) == 0) as i32
+        + (layout::layout_box_x(boxes, 2) == 40 && layout::layout_box_y(boxes, 2) == 0) as i32
+        + (layout::layout_box_x(boxes, 3) == 0 && layout::layout_box_y(boxes, 3) == 12) as i32
+        + (layout::layout_box_x(boxes, 4) == 40 && layout::layout_box_y(boxes, 4) == 12 && layout::layout_box_w(boxes, 4) == 20) as i32;
+    let _fb: i32 = buf_free(boxes);
+    let _fd: i32 = dom::dom_free(&mut d);
+    if ok != 4 { return fail(702, "inline-block geometry mismatch"); }
+    return pass_msg("inline_block_flow_and_wrap");
+}
+
+// 8. layout_hit_test (nested, flex siblings, gap/miss, negative, clip-aware).
+fn test_hit_test() -> i32 {
+    let html: str = "<html><body><div id=\"nav\" style=\"display: flex; flex-direction: row; gap: 20px; height: 30px\"><a id=\"l1\" href=\"a.html\" style=\"width: 100px; height: 30px\">A</a><a id=\"l2\" href=\"b.html\" style=\"width: 100px; height: 30px\">B</a></div><div id=\"outer\" style=\"width: 50px; height: 20px\"><div id=\"inner\" style=\"width: 120px; height: 20px\"></div></div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(4096);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || layout::layout_compute(&d, 300, 200, boxes) != 0 {
+        let _fb: i32 = buf_free(boxes);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return fail(801, "hit-test setup");
+    }
+    let body_n: i32 = selector::first_match_str(&d, "body");
+    let nav_n: i32 = selector::first_match_str(&d, "#nav");
+    let l1_n: i32 = selector::first_match_str(&d, "#l1");
+    let l2_n: i32 = selector::first_match_str(&d, "#l2");
+    let inner_n: i32 = selector::first_match_str(&d, "#inner");
+    let ok: i32 = (layout::layout_hit_test(&d, boxes, 50, 15) == l1_n) as i32
+        + (layout::layout_hit_test(&d, boxes, 105, 15) == nav_n) as i32   // inside gap -> parent nav
+        + (layout::layout_hit_test(&d, boxes, 150, 15) == l2_n) as i32
+        + (layout::layout_hit_test(&d, boxes, 25, 40) == inner_n) as i32  // inside clipped outer
+        + (layout::layout_hit_test(&d, boxes, 80, 40) == body_n) as i32   // clipped overflow -> body!
+        + (layout::layout_hit_test(&d, boxes, 250, 150) == -1) as i32     // empty space below body
+        + (layout::layout_hit_test(&d, boxes, -5, 10) == -1) as i32;      // negative coord
+    let _fb: i32 = buf_free(boxes);
+    let _fd: i32 = dom::dom_free(&mut d);
+    if ok != 7 { return fail(802, "hit-test result mismatch"); }
+    return pass_msg("hit_test_nested_flex_clip");
+}
+
+// 9. layout_link_at (direct <a>, nested descendant in <a>, no-href, miss).
+fn test_link_at() -> i32 {
+    let html: str = "<html><body><a href=\"https://sting.dev/docs\" style=\"display: block; width: 120px; height: 30px\"><span style=\"display: block; width: 100px; height: 20px\">Docs</span></a><a style=\"display: block; width: 120px; height: 20px\">NoHref</a><div style=\"width: 120px; height: 20px\">Plain</div></body></html>";
+    let mut d: dom::Dom = dom::dom_new();
+    let boxes: Buf = buf_new(4096);
+    let href: Buf = buf_new(256);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || layout::layout_compute(&d, 200, 200, boxes) != 0 {
+        let _fh: i32 = buf_free(href);
+        let _fb: i32 = buf_free(boxes);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return fail(901, "link-at setup");
+    }
+    let r_nested: i32 = layout::layout_link_at(&d, boxes, 20, 10, href);
+    let nested_ok: i32 = (r_nested >= 0 && buf_eq_str(href, "https://sting.dev/docs") == 1) as i32;
+    let r_direct: i32 = layout::layout_link_at(&d, boxes, 110, 25, href);
+    let direct_ok: i32 = (r_direct >= 0 && buf_eq_str(href, "https://sting.dev/docs") == 1) as i32;
+    let r_nohref: i32 = layout::layout_link_at(&d, boxes, 20, 40, href);
+    let r_plain: i32 = layout::layout_link_at(&d, boxes, 20, 60, href);
+    let r_miss: i32 = layout::layout_link_at(&d, boxes, 180, 180, href);
+    let _fh: i32 = buf_free(href);
+    let _fb: i32 = buf_free(boxes);
+    let _fd: i32 = dom::dom_free(&mut d);
+    if nested_ok != 1 || direct_ok != 1 || r_nohref != -1 || r_plain != -1 || r_miss != -1 {
+        return fail(902, "link-at mismatch");
+    }
+    return pass_msg("link_at_ancestor_walk");
+}
+
+// 10. End-to-end determinism with typography + flex + alignment + colors.
+fn test_determinism() -> i32 {
+    let html: str = "<html><head><style>header { background: navy; color: white; text-align: center; padding: 6px; } h1 { font-size: 24px; line-height: 40px; } nav { display: flex; flex-direction: row; gap: 6px; } nav a { background: teal; color: white; padding: 4px; text-align: right; }</style></head><body><header><h1>HI</h1></header><nav><a href=\"1\">A</a><a href=\"2\">B</a></nav></body></html>";
+    let w: i32 = 160;
+    let h: i32 = 96;
+    let mut d: dom::Dom = dom::dom_new();
+    let c1: Buf = buf_new(w * h * 3);
+    let c2: Buf = buf_new(w * h * 3);
+    if html_parse::parse_html_str(&mut d, html) != 0
+        || render::render_document(&d, w, h, c1, 8, 16) != 0
+        || render::render_document(&d, w, h, c2, 8, 16) != 0 {
+        let _f1: i32 = buf_free(c2);
+        let _f2: i32 = buf_free(c1);
+        let _fd: i32 = dom::dom_free(&mut d);
+        return fail(1001, "determinism render failed");
+    }
+    let n: i32 = w * h * 3;
+    let mut same: i32 = 1;
+    let mut i: i32 = 0;
+    while i < n {
+        if buf_get(c1, i) != buf_get(c2, i) { same = 0; break; }
+        i = i + 1;
+    }
+    let _f1: i32 = buf_free(c2);
+    let _f2: i32 = buf_free(c1);
+    let _fd: i32 = dom::dom_free(&mut d);
+    if same != 1 { return fail(1002, "non-deterministic render"); }
+    return pass_msg("b4_render_determinism");
+}
+
+// 11. 50-cycle Buf leak check (exceeds STING_BUF_MAX = 64 if anything leaks).
+fn test_buf_leak_check() -> i32 {
+    let html: str = "<html><head><style>nav { display: flex; flex-direction: row; gap: 4px; } h1 { font-size: 16px; text-align: center; }</style></head><body><h1>Hi</h1><nav><a href=\"x\">X</a><a href=\"y\">Y</a></nav></body></html>";
+    let mut k: i32 = 0;
+    while k < 50 {
+        let mut d: dom::Dom = dom::dom_new();
+        let boxes: Buf = buf_new(layout::MAX_BOXES() * layout::BOX_FIELDS() * 4 + 16);
+        let styles: Buf = buf_new(layout::MAX_BOXES() * layout::STYLE_FIELDS() * 4 + 16);
+        let canvas: Buf = buf_new(64 * 64 * 3);
+        let href: Buf = buf_new(128);
+        if html_parse::parse_html_str(&mut d, html) != 0
+            || layout::layout_compute_styled(&d, 64, 64, boxes, styles) != 0
+            || render::render_to_canvas(&d, boxes, styles, 64, 64, canvas, 8, 16) != 0 {
+            let _fh: i32 = buf_free(href);
+            let _fc: i32 = buf_free(canvas);
+            let _fs: i32 = buf_free(styles);
+            let _fb: i32 = buf_free(boxes);
+            let _fd: i32 = dom::dom_free(&mut d);
+            return fail(1101, "leak check cycle failed");
+        }
+        let _ht: i32 = layout::layout_hit_test(&d, boxes, 10, 40);
+        let _lk: i32 = layout::layout_link_at(&d, boxes, 10, 40, href);
+        let _fh: i32 = buf_free(href);
+        let _fc: i32 = buf_free(canvas);
+        let _fs: i32 = buf_free(styles);
+        let _fb: i32 = buf_free(boxes);
+        let _fd: i32 = dom::dom_free(&mut d);
+        k = k + 1;
+    }
+    return pass_msg("buf_leak_check_50_cycles");
+}
+
+fn main() -> i32 {
+    let _hdr: i32 = println("=== Sting Browser B4 Typography/Flex/HitTest Suite ===");
+    let r1: i32 = test_font_size_meta();
+    if r1 != 0 { return 1; }
+    let r2: i32 = test_font_size_pixels();
+    if r2 != 0 { return 1; }
+    let r3: i32 = test_text_align();
+    if r3 != 0 { return 1; }
+    let r4: i32 = test_line_height();
+    if r4 != 0 { return 1; }
+    let r5: i32 = test_flex_row();
+    if r5 != 0 { return 1; }
+    let r6: i32 = test_flex_col();
+    if r6 != 0 { return 1; }
+    let r7: i32 = test_inline_block();
+    if r7 != 0 { return 1; }
+    let r8: i32 = test_hit_test();
+    if r8 != 0 { return 1; }
+    let r9: i32 = test_link_at();
+    if r9 != 0 { return 1; }
+    let r10: i32 = test_determinism();
+    if r10 != 0 { return 1; }
+    let r11: i32 = test_buf_leak_check();
+    if r11 != 0 { return 1; }
+    let _ok: i32 = println("11 / 11 B4 tests passed.");
+    return 0;
+}

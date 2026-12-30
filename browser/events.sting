@@ -1,0 +1,126 @@
+//! Controlled fixtures only. The host binds one session to one document.
+//! No page code, networking, or external navigation.
+pub struct Session {
+    origin: i32, now: i32, focus: i32, target: i32, value: i32,
+    tasks: Buf, count: i32, storage: Buf,
+}
+
+pub fn open(origin: i32) -> Session {
+    let q: Buf = buf_new(384);
+    let storage: Buf = buf_new(32);
+    let mut i: i32 = 0;
+    while i < 96 {
+        if dom::buf_push_u32_le(q, 0) != 0 { break; }
+        if i < 8 && dom::buf_push_u32_le(storage, 0) != 0 { break; }
+        i = i + 1;
+    }
+    let mut id: i32 = origin;
+    if i != 96 || id <= 0 { id = 0; }
+    return Session { origin: id, now: 0, focus: -1, target: -1, value: 0,
+        tasks: q, count: 0, storage: storage };
+}
+
+pub fn close(s: &mut Session) -> i32 {
+    if s.origin < 0 { return -1; }
+    s.origin = -1;
+    s.count = 0;
+    s.focus = -1;
+    s.target = -1;
+    s.value = 0;
+    let a: i32 = buf_free(s.tasks);
+    let b: i32 = buf_free(s.storage);
+    if a != 0 || b != 0 { return -1; }
+    return 0;
+}
+
+pub fn write(s: &mut Session, origin: i32, key: i32, value: i32) -> i32 {
+    if origin <= 0 || origin != s.origin || key < 0 || key >= 8 { return -1; }
+    return dom::buf_set_u32_le(s.storage, key * 4, value);
+}
+
+pub fn read(s: &Session, origin: i32, key: i32) -> i32 {
+    if origin <= 0 || origin != s.origin || key < 0 || key >= 8 { return -1; }
+    return dom::buf_get_u32_le(s.storage, key * 4);
+}
+
+// Stable deadline order. Each entry contains deadline, kind and payload.
+fn enqueue(s: &mut Session, origin: i32, delay: i32, kind: i32, value: i32) -> i32 {
+    if origin <= 0 || origin != s.origin || value < 0 || value > 134217727
+        || delay < 0 || delay > 134217727 - s.now { return -1; }
+    if s.count >= 32 { return -2; }
+    let deadline: i32 = s.now + delay;
+    let q: Buf = s.tasks;
+    let mut i: i32 = s.count * 12;
+    while i > 0 && dom::buf_get_u32_le(q, i - 12) > deadline {
+        let mut j: i32 = 0;
+        while j < 12 {
+            dom::buf_set_u32_le(q, i + j, dom::buf_get_u32_le(q, i - 12 + j));
+            j = j + 4;
+        }
+        i = i - 12;
+    }
+    dom::buf_set_u32_le(q, i, deadline);
+    dom::buf_set_u32_le(q, i + 4, kind);
+    dom::buf_set_u32_le(q, i + 8, value);
+    s.count = s.count + 1;
+    return 0;
+}
+
+pub fn timer(s: &mut Session, origin: i32, delay: i32, token: i32) -> i32 {
+    return enqueue(s, origin, delay, 3, token);
+}
+
+pub fn click(s: &mut Session, origin: i32, d: &dom::Dom, boxes: Buf, x: i32, y: i32) -> i32 {
+    if origin <= 0 || origin != s.origin { return -1; }
+    let mut node: i32 = layout::layout_hit_test(d, boxes, x, y);
+    while node >= 0 {
+        if dom::node_tag_eq(d, node, "input") == 1 || dom::node_tag_eq(d, node, "button") == 1 {
+            return enqueue(s, origin, 0, 1, node);
+        }
+        if dom::node_tag_eq(d, node, "a") == 1 {
+            let href: Buf = buf_new(256);
+            let link: i32 = layout::layout_link_at(d, boxes, x, y, href);
+            let local: i32 = (link == node && buf_len(href) > 1 && buf_get(href, 0) == 35) as i32;
+            buf_free(href);
+            if local == 0 { return -1; }
+            return enqueue(s, origin, 0, 4, node);
+        }
+        node = dom::node_parent(d, node);
+    }
+    return -1;
+}
+
+pub fn keypress(s: &mut Session, origin: i32, ch: i32) -> i32 {
+    if ch < 32 || ch > 126 { return -1; }
+    return enqueue(s, origin, 0, 2, ch);
+}
+
+// Dispatch one event. 0 idle, 1 click, 2 keypress, 3 timer, 4 fragment link.
+// Negative results indicate denial, invalid arguments or an exhausted queue.
+pub fn poll(s: &mut Session, origin: i32, now: i32) -> i32 {
+    if origin <= 0 || s.origin != origin || now < s.now || now > 134217727 { return -1; }
+    s.now = now;
+    let q: Buf = s.tasks;
+    if s.count == 0 || dom::buf_get_u32_le(q, 0) > now { return 0; }
+    let kind: i32 = dom::buf_get_u32_le(q, 4);
+    let value: i32 = dom::buf_get_u32_le(q, 8);
+    s.count = s.count - 1;
+    let mut i: i32 = 0;
+    while i < s.count * 12 {
+        dom::buf_set_u32_le(q, i, dom::buf_get_u32_le(q, i + 12));
+        i = i + 4;
+    }
+    s.value = 0;
+    s.target = -1;
+    if kind == 1 || kind == 4 {
+        s.target = value;
+        s.focus = value;
+    } else if kind == 2 {
+        if s.focus < 0 { return -1; }
+        s.target = s.focus;
+        s.value = value;
+    } else {
+        s.value = value;
+    }
+    return kind;
+}

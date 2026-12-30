@@ -1,0 +1,194 @@
+// stdlib/stats.sting
+// Pure-Sting checked `i64` arithmetic/reductions and `f64` descriptive statistics.
+// Zero dependencies. Pure M80/M81 baseline (no M83 builtins required).
+// Handles `i64::MIN` / `i64::MAX` overflow safely via `Result` without trapping.
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_EMPTY        (empty slice/vector, or n < 2 for sample_variance_f64)
+//   2 = ERR_OVERFLOW     (i64 overflow/underflow, |INT64_MIN| in gcd/lcm, sum overflow)
+//   3 = ERR_LEN_MISMATCH (dot_f64 vectors have different lengths)
+//   4 = ERR_BAD_RANGE    (negative start/len, out-of-bounds range, or clamp lo > hi)
+
+pub fn err_empty() -> i32 { 1 }
+pub fn err_overflow() -> i32 { 2 }
+pub fn err_len_mismatch() -> i32 { 3 }
+pub fn err_bad_range() -> i32 { 4 }
+
+// Checked signed 64-bit addition: never traps on overflow/underflow.
+pub fn checked_add_i64(a: i64, b: i64) -> Result<i64, i32> {
+    let max_i64: i64 = 9223372036854775807;
+    let min_i64: i64 = -9223372036854775808;
+    let zero: i64 = 0;
+    if b > zero && a > max_i64 - b { return Err(2); }
+    if b < zero && a < min_i64 - b { return Err(2); }
+    Ok(a + b)
+}
+
+// Checked signed 64-bit multiplication: airtight across all i64::MIN / i64::MAX corners.
+pub fn checked_mul_i64(a: i64, b: i64) -> Result<i64, i32> {
+    let max_i64: i64 = 9223372036854775807;
+    let min_i64: i64 = -9223372036854775808;
+    let zero: i64 = 0;
+    if a == zero || b == zero { return Ok(zero); }
+    if a > zero {
+        if b > zero {
+            if a > max_i64 / b { return Err(2); }
+        } else {
+            if b < min_i64 / a { return Err(2); }
+        }
+    } else {
+        if b > zero {
+            if a < min_i64 / b { return Err(2); }
+        } else {
+            if a < max_i64 / b { return Err(2); }
+        }
+    }
+    Ok(a * b)
+}
+
+// Checked GCD over signed `i64` (accumulates in <= 0 domain to avoid negating i64::MIN).
+// Returns Err(2) when the mathematical GCD equals |i64::MIN| (does not fit in i64).
+pub fn gcd_i64(a: i64, b: i64) -> Result<i64, i32> {
+    let min_i64: i64 = -9223372036854775808;
+    let zero: i64 = 0;
+    let neg_one: i64 = -1;
+    let mut x: i64 = if a > zero { zero - a } else { a };
+    let mut y: i64 = if b > zero { zero - b } else { b };
+    while y != zero {
+        if y == neg_one { return Ok(1 as i64); } // avoids C11 INT64_MIN % -1 UB
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    if x == min_i64 { return Err(2); }
+    Ok(zero - x)
+}
+
+// Checked non-negative LCM over signed `i64`. Returns 0 if either input is 0.
+pub fn lcm_i64(a: i64, b: i64) -> Result<i64, i32> {
+    let min_i64: i64 = -9223372036854775808;
+    let zero: i64 = 0;
+    if a == zero || b == zero { return Ok(zero); }
+    let g = gcd_i64(a, b)?;
+    let q = a / g; // safe because g >= 1
+    if q == min_i64 || b == min_i64 { return Err(2); }
+    let aq: i64 = if q < zero { zero - q } else { q };
+    let ab: i64 = if b < zero { zero - b } else { b };
+    checked_mul_i64(aq, ab)
+}
+
+// Checked sum over slice `xs[start .. start + len]`.
+pub fn checked_sum_i64_range(xs: &Vec<i64>, start: i32, len: i32) -> Result<i64, i32> {
+    let n = xs.len();
+    if start < 0 || len < 0 || start > n || len > n - start { return Err(4); }
+    if len == 0 { return Err(1); }
+    let mut acc: i64 = 0;
+    let end = start + len;
+    for i in start..end {
+        acc = checked_add_i64(acc, xs[i])?;
+    }
+    Ok(acc)
+}
+
+// Checked sum over all elements of `xs` (empty -> Err(1)).
+pub fn checked_sum_i64(xs: &Vec<i64>) -> Result<i64, i32> {
+    checked_sum_i64_range(xs, 0, xs.len())
+}
+
+// Minimum element of `xs` (empty -> Err(1); handles i64::MIN with no sentinel).
+pub fn min_i64(xs: &Vec<i64>) -> Result<i64, i32> {
+    let n = xs.len();
+    if n == 0 { return Err(1); }
+    let mut best = xs[0];
+    for i in 1..n {
+        if xs[i] < best { best = xs[i]; }
+    }
+    Ok(best)
+}
+
+// Maximum element of `xs` (empty -> Err(1); handles i64::MIN with no sentinel).
+pub fn max_i64(xs: &Vec<i64>) -> Result<i64, i32> {
+    let n = xs.len();
+    if n == 0 { return Err(1); }
+    let mut best = xs[0];
+    for i in 1..n {
+        if xs[i] > best { best = xs[i]; }
+    }
+    Ok(best)
+}
+
+// Arithmetic mean over slice `xs[start .. start + len]`.
+pub fn mean_f64_range(xs: &Vec<f64>, start: i32, len: i32) -> Result<f64, i32> {
+    let n = xs.len();
+    if start < 0 || len < 0 || start > n || len > n - start { return Err(4); }
+    if len == 0 { return Err(1); }
+    let mut sum: f64 = 0.0;
+    let end = start + len;
+    for i in start..end {
+        sum = sum + xs[i];
+    }
+    Ok(sum / (len as f64))
+}
+
+// Arithmetic mean over `xs` (empty -> Err(1)).
+pub fn mean_f64(xs: &Vec<f64>) -> Result<f64, i32> {
+    mean_f64_range(xs, 0, xs.len())
+}
+
+// Population variance: sum((x_i - mean)^2) / n (empty -> Err(1)).
+pub fn variance_f64(xs: &Vec<f64>) -> Result<f64, i32> {
+    let n = xs.len();
+    if n == 0 { return Err(1); }
+    let m = mean_f64(xs)?;
+    let mut acc: f64 = 0.0;
+    for i in 0..n {
+        let d = xs[i] - m;
+        acc = acc + d * d;
+    }
+    Ok(acc / (n as f64))
+}
+
+// Sample variance: sum((x_i - mean)^2) / (n - 1) (n < 2 -> Err(1)).
+pub fn sample_variance_f64(xs: &Vec<f64>) -> Result<f64, i32> {
+    let n = xs.len();
+    if n < 2 { return Err(1); }
+    let m = mean_f64(xs)?;
+    let mut acc: f64 = 0.0;
+    for i in 0..n {
+        let d = xs[i] - m;
+        acc = acc + d * d;
+    }
+    Ok(acc / ((n - 1) as f64))
+}
+
+// Population standard deviation: sqrt(variance_f64(xs)) (empty -> Err(1)).
+pub fn stddev_f64(xs: &Vec<f64>) -> Result<f64, i32> {
+    let v = variance_f64(xs)?;
+    Ok(f64_sqrt(v))
+}
+
+// Dot product of two equal-length non-empty `f64` vectors.
+pub fn dot_f64(a: &Vec<f64>, b: &Vec<f64>) -> Result<f64, i32> {
+    let na = a.len();
+    if na != b.len() { return Err(3); }
+    if na == 0 { return Err(1); }
+    let mut acc: f64 = 0.0;
+    for i in 0..na {
+        acc = acc + a[i] * b[i];
+    }
+    Ok(acc)
+}
+
+// Clamps `x` to `[lo, hi]`, returning Err(4) if `lo > hi`.
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> Result<f64, i32> {
+    if lo > hi { return Err(4); }
+    if x < lo { return Ok(lo); }
+    if x > hi { return Ok(hi); }
+    Ok(x)
+}
+
+// Epsilon comparison helper using `f64_abs` (false when `eps < 0.0`).
+pub fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    if eps < 0.0 { return false; }
+    if f64_abs(a - b) <= eps { true } else { false }
+}

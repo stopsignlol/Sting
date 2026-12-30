@@ -1,0 +1,202 @@
+// stdlib/ws_test.sting
+// Comprehensive RFC 6455 WebSocket conformance test suite.
+
+mod ws;
+
+fn push_str(b: Buf, s: str) {
+    let mut i: i32 = 0;
+    while i < str_len(s) {
+        assert(buf_push(b, str_byte(s, i)) == 0);
+        i = i + 1;
+    }
+}
+
+fn buf_eq_str(b: Buf, s: str) -> i32 {
+    if buf_len(b) != str_len(s) { return 0; }
+    let mut i: i32 = 0;
+    while i < str_len(s) {
+        if buf_get(b, i) != str_byte(s, i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn assert_frame_err(r: Result<ws::WsFrame, i32>, want: i32) {
+    match r {
+        Ok(_) => { assert(0 == 1); }
+        Err(e) => { assert(e == want); }
+    }
+}
+
+fn assert_i32_err(r: Result<i32, i32>, want: i32) {
+    match r {
+        Ok(_) => { assert(0 == 1); }
+        Err(e) => { assert(e == want); }
+    }
+}
+
+fn assert_i32_ok(r: Result<i32, i32>, want: i32) {
+    match r {
+        Ok(v) => { assert(v == want); }
+        Err(_) => { assert(0 == 1); }
+    }
+}
+
+fn test_handshake() {
+    // RFC 6455 Section 1.3 official test vector
+    let res: Result<String, i32> = ws::ws_validate_handshake(
+        "GET", "WebSocket", "keep-alive, Upgrade", "13", "dGhlIHNhbXBsZSBub25jZQ=="
+    );
+    match res {
+        Ok(acc) => {
+            assert(str_eq(acc.as_str(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 1);
+            let mut acc_m: String = acc;
+            acc_m.free();
+        }
+        Err(_) => { assert(0 == 1); }
+    }
+    // Reject bad method / version / upgrade / connection / key
+    assert(ws::ws_validate_handshake("POST", "websocket", "Upgrade", "13", "dGhlIHNhbXBsZSBub25jZQ==").is_err());
+    assert(ws::ws_validate_handshake("GET", "http", "Upgrade", "13", "dGhlIHNhbXBsZSBub25jZQ==").is_err());
+    assert(ws::ws_validate_handshake("GET", "websocket", "keep-alive", "13", "dGhlIHNhbXBsZSBub25jZQ==").is_err());
+    assert(ws::ws_validate_handshake("GET", "websocket", "Upgrade", "12", "dGhlIHNhbXBsZSBub25jZQ==").is_err());
+    assert(ws::ws_validate_handshake("GET", "websocket", "Upgrade", "13", "not-a-valid-key").is_err());
+    assert(ws::ws_validate_handshake("GET", "websocket", "Upgrade", "13", "dGhlIHNhbXBsZSBub25jZR==").is_err());
+}
+
+fn test_frame_codec() {
+    let p_in: Buf = buf_new(131072);
+    let wire: Buf = buf_new(131072);
+    let p_out: Buf = buf_new(131072);
+
+    // 1. Short masked text frame (7-bit length)
+    push_str(p_in, "Hello, WS!");
+    let mk: u32 = 0x37FA213D as u32;
+    assert(ws::ws_encode_frame(1, ws::WS_OP_TEXT, mk, 1, p_in, wire).is_ok());
+    match ws::ws_decode_frame(wire, 0, 1024, p_out) {
+        Ok(f) => {
+            assert(f.fin == 1 && f.opcode == ws::WS_OP_TEXT && f.masked == 1);
+            assert(f.payload_len == 10 && f.frame_len == 16);
+            assert(buf_eq_str(p_out, "Hello, WS!") == 1);
+        }
+        Err(_) => { assert(0 == 1); }
+    }
+
+    // 2. 16-bit extended length (200 bytes, unmasked)
+    buf_clear(p_in); buf_clear(wire); buf_clear(p_out);
+    let mut i: i32 = 0;
+    while i < 200 { assert(buf_push(p_in, i % 256) == 0); i = i + 1; }
+    let z: u32 = 0;
+    assert(ws::ws_encode_frame(1, ws::WS_OP_BIN, z, 0, p_in, wire).is_ok());
+    assert(buf_get(wire, 1) == 126);
+    match ws::ws_decode_frame(wire, 0, 1024, p_out) {
+        Ok(f) => {
+            assert(f.payload_len == 200 && f.frame_len == 204 && buf_len(p_out) == 200);
+            assert(buf_get(p_out, 0) == 0 && buf_get(p_out, 199) == 199);
+        }
+        Err(_) => { assert(0 == 1); }
+    }
+
+    // 3. 64-bit extended length (70000 bytes, masked)
+    buf_clear(p_in); buf_clear(wire); buf_clear(p_out);
+    i = 0;
+    while i < 70000 { assert(buf_push(p_in, (i * 7) % 256) == 0); i = i + 1; }
+    assert(ws::ws_encode_frame(1, ws::WS_OP_BIN, mk, 1, p_in, wire).is_ok());
+    assert(buf_get(wire, 1) == 255); // masked | 127
+    match ws::ws_decode_frame(wire, 0, 100000, p_out) {
+        Ok(f) => {
+            assert(f.payload_len == 70000 && f.frame_len == 70014);
+            assert(buf_get(p_out, 0) == 0 && buf_get(p_out, 69999) == (69999 * 7) % 256);
+        }
+        Err(_) => { assert(0 == 1); }
+    }
+    // Max-payload cap rejection
+    buf_clear(p_out);
+    assert_frame_err(ws::ws_decode_frame(wire, 0, 65535, p_out), ws::WS_ERR_TOO_LARGE);
+
+    // 4. Reject RSV1 set, invalid opcode, fragmented control, oversize control
+    buf_clear(wire); buf_clear(p_out);
+    assert(buf_push(wire, 0xC1) == 0); assert(buf_push(wire, 0) == 0); // RSV1
+    assert_frame_err(ws::ws_decode_frame(wire, 0, 1024, p_out), ws::WS_ERR_BAD_FRAME);
+
+    buf_clear(wire);
+    assert(buf_push(wire, 0x83) == 0); assert(buf_push(wire, 0) == 0); // reserved op 3
+    assert_frame_err(ws::ws_decode_frame(wire, 0, 1024, p_out), ws::WS_ERR_BAD_FRAME);
+
+    buf_clear(wire);
+    assert(buf_push(wire, 0x09) == 0); assert(buf_push(wire, 0) == 0); // fragmented ping
+    assert_frame_err(ws::ws_decode_frame(wire, 0, 1024, p_out), ws::WS_ERR_BAD_CONTROL);
+
+    buf_clear(wire);
+    assert(buf_push(wire, 0x89) == 0); assert(buf_push(wire, 126) == 0); assert(buf_push(wire, 0) == 0); assert(buf_push(wire, 126) == 0);
+    assert_frame_err(ws::ws_decode_frame(wire, 0, 1024, p_out), ws::WS_ERR_BAD_CONTROL);
+
+    // 5. Reject non-minimal 16-bit & 64-bit length encodings and MSB=1
+    buf_clear(wire);
+    assert(buf_push(wire, 0x82) == 0); assert(buf_push(wire, 126) == 0); assert(buf_push(wire, 0) == 0); assert(buf_push(wire, 10) == 0);
+    assert_frame_err(ws::ws_decode_frame(wire, 0, 1024, p_out), ws::WS_ERR_BAD_LENGTH);
+
+    buf_clear(wire);
+    assert(buf_push(wire, 0x82) == 0); assert(buf_push(wire, 127) == 0);
+    assert(buf_push(wire, 0x80) == 0);
+    i = 0; while i < 7 { assert(buf_push(wire, 0) == 0); i = i + 1; }
+    assert_frame_err(ws::ws_decode_frame(wire, 0, 1024, p_out), ws::WS_ERR_BAD_LENGTH);
+
+    // 6. Close status codes: valid 1000/1011/3000; invalid 1004/1005/1006/1015/1-byte (atomic!)
+    assert(ws::ws_valid_close_code(1000) == 1 && ws::ws_valid_close_code(1011) == 1 && ws::ws_valid_close_code(3000) == 1);
+    assert(ws::ws_valid_close_code(1004) == 0 && ws::ws_valid_close_code(1005) == 0 && ws::ws_valid_close_code(1006) == 0 && ws::ws_valid_close_code(1015) == 0);
+    buf_clear(p_in); buf_clear(wire); buf_clear(p_out);
+    assert(buf_push(p_in, 0x03) == 0); assert(buf_push(p_in, 0xE8) == 0); // 1000
+    assert(ws::ws_encode_frame(1, ws::WS_OP_CLOSE, z, 0, p_in, wire).is_ok());
+    assert(ws::ws_decode_frame(wire, 0, 1024, p_out).is_ok());
+    buf_clear(wire); buf_clear(p_out);
+    assert(buf_push(wire, 0x88) == 0); assert(buf_push(wire, 1) == 0); assert(buf_push(wire, 0) == 0);
+    assert_frame_err(ws::ws_decode_frame(wire, 0, 1024, p_out), ws::WS_ERR_BAD_CLOSE);
+    assert(buf_len(p_out) == 0);
+    buf_clear(wire); buf_clear(p_out);
+    assert(buf_push(wire, 0x88) == 0); assert(buf_push(wire, 2) == 0); assert(buf_push(wire, 0x03) == 0); assert(buf_push(wire, 0xEE) == 0); // 1006
+    assert_frame_err(ws::ws_decode_frame(wire, 0, 1024, p_out), ws::WS_ERR_BAD_CLOSE);
+    assert(buf_len(p_out) == 0);
+
+    buf_free(p_out); buf_free(wire); buf_free(p_in);
+}
+
+fn test_fragmentation() {
+    let mut a: ws::WsAssembler = ws::assembler_new(64);
+    let p: Buf = buf_new(64);
+
+    // Unexpected continuation fails
+    let cont0: ws::WsFrame = ws::WsFrame { fin: 1, opcode: ws::WS_OP_CONT, masked: 0, payload_len: 0, frame_len: 2 };
+    assert_i32_err(ws::assembler_push(&mut a, cont0, p), ws::WS_ERR_BAD_FRAG);
+
+    // Fragment 1: "Hel"
+    push_str(p, "Hel");
+    let f1: ws::WsFrame = ws::WsFrame { fin: 0, opcode: ws::WS_OP_TEXT, masked: 0, payload_len: 3, frame_len: 5 };
+    assert_i32_ok(ws::assembler_push(&mut a, f1, p), 0);
+
+    // Interleaved PING control frame allowed
+    buf_clear(p); push_str(p, "!");
+    let ping: ws::WsFrame = ws::WsFrame { fin: 1, opcode: ws::WS_OP_PING, masked: 0, payload_len: 1, frame_len: 3 };
+    assert_i32_ok(ws::assembler_push(&mut a, ping, p), 2);
+
+    // New non-continuation data frame during fragment fails
+    let bad: ws::WsFrame = ws::WsFrame { fin: 1, opcode: ws::WS_OP_TEXT, masked: 0, payload_len: 1, frame_len: 3 };
+    assert_i32_err(ws::assembler_push(&mut a, bad, p), ws::WS_ERR_BAD_FRAG);
+
+    // Final fragment: "lo"
+    buf_clear(p); push_str(p, "lo");
+    let f2: ws::WsFrame = ws::WsFrame { fin: 1, opcode: ws::WS_OP_CONT, masked: 0, payload_len: 2, frame_len: 4 };
+    assert_i32_ok(ws::assembler_push(&mut a, f2, p), 1);
+    assert(buf_eq_str(a.buf, "Hello") == 1);
+
+    buf_free(p);
+    assert(ws::assembler_free(&mut a) == 0);
+}
+
+fn main() -> i32 {
+    test_handshake();
+    test_frame_codec();
+    test_fragmentation();
+    println("WS_TEST PASS (rfc6455 handshake, sha1, b64, 7/16/64-bit frames, masks, close codes, fragmentation)");
+    return 0;
+}

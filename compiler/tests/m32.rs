@@ -1,3 +1,4 @@
+#![cfg(feature = "cranelift")]
 //! Cranelift `http_post` / `http_post_byte`. C remains the default. 127.0.0.1 only.
 
 use std::io::{Read, Write};
@@ -294,16 +295,16 @@ fn cranelift_rejects_traits_no_exe() {
 }
 
 #[test]
-fn cranelift_rejects_http_header_no_exe() {
+fn cranelift_rejects_spawn_no_exe() {
     let src = write_src(
-        "hdr",
-        "fn main() -> i32 { return http_get_header(\"127.0.0.1\", 1, \"/\", \"X-Sting\", \"yes\"); }\n",
+        "spawn",
+        "fn work() -> i32 { return 1; }\nfn main() -> i32 { return spawn work(); }\n",
     );
-    let out = tmp_name("exe", "hdr").with_extension("exe");
+    let out = tmp_name("exe", "spawn").with_extension("exe");
     let output = compile_backend(&src, &out, "cranelift");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let _ = std::fs::remove_file(&src);
-    assert!(!output.status.success(), "HTTP header must fail: {stderr}");
+    assert!(!output.status.success(), "spawn must fail: {stderr}");
     assert!(
         stderr.contains("cranelift backend does not yet support"),
         "{stderr}"

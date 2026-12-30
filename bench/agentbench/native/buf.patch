@@ -1,0 +1,105 @@
+--- a/compiler/src/check.rs
++++ b/compiler/src/check.rs
+@@ -371,7 +371,7 @@
+ 
+ fn register_builtins(tables: &mut Tables) {
+     let span = Span::point(0);
+-    let buf_builtins: [(&str, Vec<Ty>, Vec<String>, Ty); 11] = [
++    let buf_builtins: [(&str, Vec<Ty>, Vec<String>, Ty); 15] = [
+         (
+             "buf_new",
+             vec![Ty::I32],
+@@ -406,6 +406,30 @@
+             "buf_set",
+             vec![Ty::Buf, Ty::I32, Ty::I32],
+             vec!["buf".into(), "index".into(), "byte".into()],
++            Ty::I32,
++        ),
++        (
++            "buf_u16_le",
++            vec![Ty::Buf, Ty::I32],
++            vec!["buf".into(), "index".into()],
++            Ty::I64,
++        ),
++        (
++            "buf_put_u16_le",
++            vec![Ty::Buf, Ty::I32, Ty::U32],
++            vec!["buf".into(), "index".into(), "value".into()],
++            Ty::I32,
++        ),
++        (
++            "buf_u32_le",
++            vec![Ty::Buf, Ty::I32],
++            vec!["buf".into(), "index".into()],
++            Ty::I64,
++        ),
++        (
++            "buf_put_u32_le",
++            vec![Ty::Buf, Ty::I32, Ty::U32],
++            vec!["buf".into(), "index".into(), "value".into()],
+             Ty::I32,
+         ),
+         (
+--- a/compiler/src/codegen.rs
++++ b/compiler/src/codegen.rs
+@@ -1412,6 +1412,10 @@
+                 "buf_get",
+                 "buf_push",
+                 "buf_set",
++                "buf_u16_le",
++                "buf_put_u16_le",
++                "buf_u32_le",
++                "buf_put_u32_le",
+                 "buf_clear",
+                 "buf_write_file",
+                 "buf_free",
+@@ -2491,6 +2495,49 @@
+         return -1;
+     }
+     b->data[index] = (unsigned char)byte;
++    return 0;
++}
++
++static int64_t buf_u16_le(int32_t handle, int32_t index) {
++    if (handle < 0) return handle;
++    StingBuf *b = sting_buf_slot(handle);
++    if (!b) return -1;
++    if (index < 0 || index > b->len - 2) return -3;
++    uint32_t value = 0;
++    for (int i = 0; i < 2; ++i)
++        value |= (uint32_t)b->data[index + i] << (8 * i);
++    return (int64_t)value;
++}
++
++static int32_t buf_put_u16_le(int32_t handle, int32_t index, uint32_t value) {
++    if (handle < 0) return handle;
++    StingBuf *b = sting_buf_slot(handle);
++    if (!b) return -1;
++    if (index < 0 || index > b->len - 2) return -3;
++    if (value > 65535u) return -1;
++    for (int i = 0; i < 2; ++i)
++        b->data[index + i] = (unsigned char)(value >> (8 * i));
++    return 0;
++}
++
++static int64_t buf_u32_le(int32_t handle, int32_t index) {
++    if (handle < 0) return handle;
++    StingBuf *b = sting_buf_slot(handle);
++    if (!b) return -1;
++    if (index < 0 || index > b->len - 4) return -3;
++    uint32_t value = 0;
++    for (int i = 0; i < 4; ++i)
++        value |= (uint32_t)b->data[index + i] << (8 * i);
++    return (int64_t)value;
++}
++
++static int32_t buf_put_u32_le(int32_t handle, int32_t index, uint32_t value) {
++    if (handle < 0) return handle;
++    StingBuf *b = sting_buf_slot(handle);
++    if (!b) return -1;
++    if (index < 0 || index > b->len - 4) return -3;
++    for (int i = 0; i < 4; ++i)
++        b->data[index + i] = (unsigned char)(value >> (8 * i));
+     return 0;
+ }
+ 

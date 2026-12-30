@@ -1,0 +1,9 @@
+# Budget fixture: a true polynomial identity whose normal form has
+# C(8 + 6 - 1, 6) = 1716 monomials, above the default polynomial term limit of
+# 1024. The checker must report Unknown (budget), not hang and not Proved.
+# Expected outcome: unknown
+proposition: (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) = (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h)
+types: a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int
+certificate: 4b712df909e779b973d059a3799272a99b5fd4cbf63b00e7f547c14ae938c2c5
+steps:
+  s1: (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) = (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) * (a + b + c + d + e + f + g + h) by normalize

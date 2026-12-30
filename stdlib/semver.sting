@@ -1,0 +1,126 @@
+// stdlib/semver.sting
+// Pure-Sting strict core SemVer (`MAJOR.MINOR.PATCH`) type, parser, formatter,
+// total ordering, and caret compatibility checks.
+// Zero dependencies. Pure M80/M81 baseline (no M83 builtins required).
+// Does not accept 'v' prefix, whitespace, signs, pre-release, or build metadata.
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_EMPTY        (empty/NULL input or empty numeric component)
+//   2 = ERR_INVALID_CHAR (non-ASCII-digit byte, sign, space, suffix, or negative field)
+//   3 = ERR_LEADING_ZERO (multi-digit component starting with '0', e.g. "01.2.3")
+//   4 = ERR_DOT_COUNT    (must contain exactly two '.' separators)
+//   5 = ERR_OVERFLOW     (component exceeds i32::MAX = 2147483647)
+
+pub fn err_empty() -> i32 { 1 }
+pub fn err_invalid_char() -> i32 { 2 }
+pub fn err_leading_zero() -> i32 { 3 }
+pub fn err_dot_count() -> i32 { 4 }
+pub fn err_overflow() -> i32 { 5 }
+
+pub copy struct SemVer {
+    major: i32,
+    minor: i32,
+    patch: i32,
+}
+
+impl SemVer {
+    pub fn new(major: i32, minor: i32, patch: i32) -> SemVer {
+        SemVer { major, minor, patch }
+    }
+
+    // Total order over (major, minor, patch): returns -1, 0, or 1.
+    pub fn cmp_ver(&self, other: &SemVer) -> i32 {
+        if self.major < other.major { return -1; }
+        if self.major > other.major { return 1; }
+        if self.minor < other.minor { return -1; }
+        if self.minor > other.minor { return 1; }
+        if self.patch < other.patch { return -1; }
+        if self.patch > other.patch { return 1; }
+        0
+    }
+
+    // Cargo/SemVer caret compatibility: true if `self` satisfies `^req`.
+    // Rejects negative components by returning false.
+    pub fn is_compatible(&self, req: &SemVer) -> bool {
+        if self.major < 0 || self.minor < 0 || self.patch < 0 { return false; }
+        if req.major < 0 || req.minor < 0 || req.patch < 0 { return false; }
+        if req.major > 0 {
+            if self.major != req.major { return false; }
+            return if self.cmp_ver(req) >= 0 { true } else { false };
+        }
+        if req.minor > 0 {
+            if self.major != 0 || self.minor != req.minor { return false; }
+            return if self.patch >= req.patch { true } else { false };
+        }
+        if self.major == 0 && self.minor == 0 && self.patch == req.patch { true } else { false }
+    }
+}
+
+// Parses one non-negative decimal component in half-open slice `s[start..end]`.
+// Error precedence: empty (1) -> non-digit (2) -> leading zero (3) -> overflow (5).
+fn parse_component(s: str, start: i32, end: i32) -> Result<i32, i32> {
+    if start >= end { return Err(1); }
+    for i in start..end {
+        let b = str_byte(s, i);
+        if b < 48 || b > 57 { return Err(2); }
+    }
+    if end - start > 1 && str_byte(s, start) == 48 { return Err(3); }
+    let max_i32 = 2147483647;
+    let mut val = 0;
+    for i in start..end {
+        let d = str_byte(s, i) - 48;
+        if val > (max_i32 - d) / 10 { return Err(5); }
+        val = val * 10 + d;
+    }
+    Ok(val)
+}
+
+// Strictly parses `MAJOR.MINOR.PATCH` into a `SemVer`.
+pub fn parse_semver(s: str) -> Result<SemVer, i32> {
+    let n = str_len(s);
+    if n <= 0 { return Err(1); }
+    let mut dots = 0;
+    let mut d0 = -1;
+    let mut d1 = -1;
+    for i in 0..n {
+        if str_byte(s, i) == 46 { // '.'
+            if dots == 0 { d0 = i; }
+            else if dots == 1 { d1 = i; }
+            dots += 1;
+        }
+    }
+    if dots != 2 { return Err(4); }
+    let major = parse_component(s, 0, d0)?;
+    let minor = parse_component(s, d0 + 1, d1)?;
+    let patch = parse_component(s, d1 + 1, n)?;
+    Ok(SemVer { major, minor, patch })
+}
+
+fn push_nonneg_i32(v: i32, out: &mut String) {
+    if v == 0 {
+        out.push_byte(48);
+        return ();
+    }
+    let mut x = v;
+    let mut digits = Vec::new::<i32>();
+    while x > 0 {
+        digits.push(48 + (x % 10));
+        x = x / 10;
+    }
+    let mut i = digits.len() - 1;
+    while i >= 0 {
+        out.push_byte(digits[i]);
+        i -= 1;
+    }
+}
+
+// Formats `v` as `MAJOR.MINOR.PATCH`, appending to `out` (rejects negative fields).
+pub fn format_semver(v: SemVer, out: &mut String) -> Result<(), i32> {
+    if v.major < 0 || v.minor < 0 || v.patch < 0 { return Err(2); }
+    push_nonneg_i32(v.major, out);
+    out.push_byte(46);
+    push_nonneg_i32(v.minor, out);
+    out.push_byte(46);
+    push_nonneg_i32(v.patch, out);
+    Ok(())
+}

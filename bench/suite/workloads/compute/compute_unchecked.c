@@ -1,0 +1,111 @@
+#include <stdint.h>
+#include <stdio.h>
+
+static int32_t rem_fn(int32_t a, int32_t b) {
+    return a - (a / b) * b;
+}
+
+static int32_t is_prime(int32_t x) {
+    if (x < 2) {
+        return 0;
+    }
+    int32_t d = 2;
+    int32_t ok = 1;
+    while (d * d <= x) {
+        if (rem_fn(x, d) == 0) {
+            ok = 0;
+            d = x;
+        } else {
+            d = d + 1;
+        }
+    }
+    return ok;
+}
+
+static int32_t count_primes(int32_t n) {
+    int32_t x = 2;
+    int32_t count = 0;
+    while (x <= n) {
+        if (is_prime(x) != 0) {
+            count = count + 1;
+        }
+        x = x + 1;
+    }
+    return count;
+}
+
+static int32_t collatz_steps(int32_t start) {
+    int32_t v = start;
+    int32_t steps = 0;
+    while (v > 1) {
+        if (rem_fn(v, 2) == 0) {
+            v = v / 2;
+        } else {
+            v = 3 * v + 1;
+        }
+        steps = steps + 1;
+    }
+    return steps;
+}
+
+static int32_t collatz_sum(int32_t n) {
+    int32_t k = 1;
+    int32_t total = 0;
+    while (k <= n) {
+        total = total + collatz_steps(k);
+        k = k + 1;
+    }
+    return total;
+}
+
+static int32_t gcd_fn(int32_t a0, int32_t b0) {
+    int32_t a = a0;
+    int32_t b = b0;
+    while (b != 0) {
+        int32_t t = rem_fn(a, b);
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+static int32_t gcd_sum(int32_t g) {
+    int32_t i = 1;
+    int32_t total = 0;
+    while (i <= g) {
+        int32_t j = 1;
+        while (j <= g) {
+            total = rem_fn(total + gcd_fn(i, j), 1000000007);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+static int32_t compute_checksum(int32_t n) {
+    int32_t p = count_primes(n);
+    int32_t c = collatz_sum(n);
+    int32_t g = gcd_sum(n / 30);
+    int32_t h1 = rem_fn(p * 31 + c, 1000000007);
+    int32_t h2 = rem_fn(h1 + g, 1000000007);
+    return rem_fn(h2, 251);
+}
+
+int main(void) {
+    FILE *f = fopen("input.bin", "rb");
+    if (!f) {
+        return 255;
+    }
+    int b0 = fgetc(f);
+    int b1 = fgetc(f);
+    fclose(f);
+    if (b0 < 0 || b1 < 0) {
+        return 255;
+    }
+    int32_t n = b0 + b1 * 256;
+    if (n < 30) {
+        return 255;
+    }
+    return compute_checksum(n);
+}

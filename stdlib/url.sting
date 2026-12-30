@@ -1,0 +1,318 @@
+// stdlib/url.sting
+// Pure-Sting strict offline RFC 3986 percent-encoder/decoder and URL parser.
+// Zero dependencies. Pure M80/M81 baseline (no M83 builtins required).
+// Complements `stdlib/http_util.sting` (which validates request paths/Content-Length
+// and decodes percent escapes): this module adds RFC 3986 percent-encoding, strict
+// percent-decoding, and full URL decomposition (`scheme`, `host`, `port`, `path`,
+// `query`, `fragment`).
+//
+// Security rules:
+//   - Rejects raw NUL, CR, LF, all CTL bytes (< 0x20), DEL (0x7F), SP (0x20), '\\'.
+//   - Rejects truncated '%' / '%2', non-hex '%ZZ', and encoded NUL '%00'.
+//   - Rejects missing '://', invalid scheme, empty host, userinfo '@', bad host dots,
+//     duplicate ':', empty/non-digit/leading-zero/0/>65535 ports.
+//   - Normalizes ASCII uppercase in `scheme` and `host` to lowercase.
+//
+// Error codes (`Result<_, i32>`):
+//   1 = ERR_EMPTY             (empty/NULL input)
+//   2 = ERR_INVALID_CHAR      (CTL, CRLF, SP, DEL, '\\', invalid host/userinfo char)
+//   3 = ERR_TRUNCATED_PERCENT ('%' with fewer than 2 following bytes)
+//   4 = ERR_INVALID_HEX       ('%XX' where X is not in 0-9A-Fa-f)
+//   5 = ERR_NUL_BYTE          (raw 0x00 or encoded '%00')
+//   6 = ERR_INVALID_SCHEME    (missing '://' or non-RFC-3986 scheme)
+//   7 = ERR_INVALID_PORT      (empty, non-digit, leading zero, duplicate ':', 0, or >65535)
+//   8 = ERR_MISSING_HOST      (empty host segment before ':', '/', '?', '#', or end)
+//   9 = ERR_BUF_FAILED        (invalid/stale Buf handle or negative read)
+
+pub fn err_empty() -> i32 { 1 }
+pub fn err_invalid_char() -> i32 { 2 }
+pub fn err_truncated_percent() -> i32 { 3 }
+pub fn err_invalid_hex() -> i32 { 4 }
+pub fn err_nul_byte() -> i32 { 5 }
+pub fn err_invalid_scheme() -> i32 { 6 }
+pub fn err_invalid_port() -> i32 { 7 }
+pub fn err_missing_host() -> i32 { 8 }
+pub fn err_buf_failed() -> i32 { 9 }
+
+pub struct UrlParts {
+    scheme: String,
+    host: String,
+    port: i32, // -1 when omitted; 1..=65535 when explicitly specified
+    path: String,
+    query: String,
+    fragment: String,
+}
+
+impl UrlParts {
+    pub fn new() -> UrlParts {
+        UrlParts {
+            scheme: String::new(),
+            host: String::new(),
+            port: -1,
+            path: String::new(),
+            query: String::new(),
+            fragment: String::new(),
+        }
+    }
+
+    // Returns explicit port when present, else 80 (http), 443 (https), or -1.
+    pub fn effective_port(&self) -> i32 {
+        if self.port > 0 { return self.port; }
+        if str_eq(self.scheme.as_str(), "http") == 1 { return 80; }
+        if str_eq(self.scheme.as_str(), "https") == 1 { return 443; }
+        -1
+    }
+}
+
+fn hex_upper_char(n: i32) -> i32 {
+    if n < 10 { return 48 + n; } // '0'..'9'
+    65 + (n - 10)                // 'A'..'F'
+}
+
+fn hex_val_any(b: i32) -> i32 {
+    if b >= 48 && b <= 57 { return b - 48; }         // '0'..'9'
+    if b >= 65 && b <= 70 { return 10 + (b - 65); }  // 'A'..'F'
+    if b >= 97 && b <= 102 { return 10 + (b - 97); } // 'a'..'f'
+    -1
+}
+
+fn is_alpha(b: i32) -> bool {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { true } else { false }
+}
+
+fn is_digit(b: i32) -> bool {
+    if b >= 48 && b <= 57 { true } else { false }
+}
+
+fn to_lower_ascii(b: i32) -> i32 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// RFC 3986 section 2.3 unreserved bytes: ALPHA / DIGIT / "-" / "." / "_" / "~".
+pub fn is_unreserved(b: i32) -> bool {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+        return true;
+    }
+    if b == 45 || b == 46 || b == 95 || b == 126 { true } else { false }
+}
+
+fn is_scheme_char(b: i32) -> bool {
+    if is_alpha(b) || is_digit(b) { return true; }
+    if b == 43 || b == 45 || b == 46 { true } else { false }
+}
+
+fn is_host_char(b: i32) -> bool {
+    if is_alpha(b) || is_digit(b) { return true; }
+    if b == 45 || b == 46 || b == 95 { true } else { false }
+}
+
+// RFC 3986 percent-encodes `src` using uppercase hex `%XX`, appending to `out`.
+pub fn percent_encode(src: str, out: &mut String) -> Result<(), i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(1); }
+    for i in 0..n {
+        let b = str_byte(src, i);
+        if b < 0 { return Err(1); }
+        if is_unreserved(b) {
+            out.push_byte(b);
+        } else {
+            out.push_byte(37); // '%'
+            out.push_byte(hex_upper_char((b >> 4) & 15));
+            out.push_byte(hex_upper_char(b & 15));
+        }
+    }
+    Ok(())
+}
+
+// Binary-safe RFC 3986 percent-encoder over `Buf`, appending to `out`.
+pub fn percent_encode_buf(src: Buf, out: &mut String) -> Result<(), i32> {
+    let n = src.len();
+    if n < 0 { return Err(9); }
+    for i in 0..n {
+        let b = src.get(i);
+        if b < 0 { return Err(9); }
+        if is_unreserved(b) {
+            out.push_byte(b);
+        } else {
+            out.push_byte(37); // '%'
+            out.push_byte(hex_upper_char((b >> 4) & 15));
+            out.push_byte(hex_upper_char(b & 15));
+        }
+    }
+    Ok(())
+}
+
+fn validate_percent_range(src: str, start: i32, end: i32) -> Result<(), i32> {
+    let mut i = start;
+    while i < end {
+        let b = str_byte(src, i);
+        if b < 0 { return Err(1); }
+        if b == 37 { // '%'
+            if i + 2 >= end { return Err(3); }
+            let hi = hex_val_any(str_byte(src, i + 1));
+            let lo = hex_val_any(str_byte(src, i + 2));
+            if hi < 0 || lo < 0 { return Err(4); }
+            if ((hi << 4) | lo) == 0 { return Err(5); }
+            i += 3;
+        } else {
+            if b == 0 { return Err(5); }
+            if b < 32 || b == 127 { return Err(2); }
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+// Strict atomic RFC 3986 percent-decoder appending decoded bytes to `out`.
+// Preserves '+' literally; rejects NULL, raw CTL/NUL, truncated '%', bad hex, '%00'.
+pub fn percent_decode(src: str, out: &mut String) -> Result<(), i32> {
+    let n = str_len(src);
+    if n < 0 { return Err(1); }
+    validate_percent_range(src, 0, n)?;
+    let mut i = 0;
+    while i < n {
+        let b = str_byte(src, i);
+        if b == 37 {
+            let hi = hex_val_any(str_byte(src, i + 1));
+            let lo = hex_val_any(str_byte(src, i + 2));
+            out.push_byte((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push_byte(b);
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+fn parse_port_range(s: str, start: i32, end: i32) -> Result<i32, i32> {
+    if start >= end { return Err(7); }
+    if str_byte(s, start) == 48 { return Err(7); } // rejects port 0 and leading zeros
+    let mut val = 0;
+    for i in start..end {
+        let b = str_byte(s, i);
+        if !is_digit(b) { return Err(7); }
+        let d = b - 48;
+        if val > (65535 - d) / 10 { return Err(7); }
+        val = val * 10 + d;
+    }
+    if val <= 0 { return Err(7); }
+    Ok(val)
+}
+
+// Strict offline URL parser populating `out` atomically (`out` untouched on error).
+pub fn parse_url(raw: str, out: &mut UrlParts) -> Result<(), i32> {
+    let n = str_len(raw);
+    if n <= 0 { return Err(1); }
+
+    // Pass 1: reject NUL, CRLF, CTL, SP, DEL, backslash anywhere in raw URL.
+    for i in 0..n {
+        let b = str_byte(raw, i);
+        if b < 0 { return Err(1); }
+        if b == 0 { return Err(5); }
+        if b <= 32 || b == 127 || b == 92 { return Err(2); }
+    }
+
+    // Locate "://".
+    let mut scheme_end = -1;
+    let mut i = 0;
+    while i + 2 < n {
+        if str_byte(raw, i) == 58 && str_byte(raw, i + 1) == 47 && str_byte(raw, i + 2) == 47 {
+            scheme_end = i;
+            break;
+        }
+        i += 1;
+    }
+    if scheme_end <= 0 { return Err(6); }
+    if !is_alpha(str_byte(raw, 0)) { return Err(6); }
+    for j in 1..scheme_end {
+        if !is_scheme_char(str_byte(raw, j)) { return Err(6); }
+    }
+
+    // Authority spans [auth_start, auth_end).
+    let auth_start = scheme_end + 3;
+    let mut auth_end = n;
+    for j in auth_start..n {
+        let b = str_byte(raw, j);
+        if b == 47 || b == 63 || b == 35 { // '/', '?', '#'
+            auth_end = j;
+            break;
+        }
+    }
+    if auth_start >= auth_end { return Err(8); }
+
+    // Split optional ':port' within authority.
+    let mut colon = -1;
+    for j in auth_start..auth_end {
+        if str_byte(raw, j) == 58 { // ':'
+            if colon >= 0 { return Err(7); }
+            colon = j;
+        }
+    }
+    let host_end = if colon >= 0 { colon } else { auth_end };
+    if host_end <= auth_start { return Err(8); }
+    if str_byte(raw, auth_start) == 46 || str_byte(raw, host_end - 1) == 46 { return Err(2); }
+    let mut prev = 0;
+    for j in auth_start..host_end {
+        let b = str_byte(raw, j);
+        if !is_host_char(b) { return Err(2); }
+        if prev == 46 && b == 46 { return Err(2); } // reject ".."
+        prev = b;
+    }
+    let port = if colon >= 0 {
+        parse_port_range(raw, colon + 1, auth_end)?
+    } else {
+        -1
+    };
+
+    // Split remainder into path, optional query, optional fragment.
+    let mut path_end = n;
+    let mut query_start = -1;
+    let mut query_end = n;
+    let mut frag_start = -1;
+    for j in auth_end..n {
+        let b = str_byte(raw, j);
+        if query_start < 0 && frag_start < 0 && b == 63 { // '?'
+            path_end = j;
+            query_start = j + 1;
+        } else if frag_start < 0 && b == 35 { // '#'
+            if query_start < 0 {
+                path_end = j;
+            } else {
+                query_end = j;
+            }
+            frag_start = j + 1;
+            break;
+        }
+    }
+
+    // Validate percent escapes across path/query/fragment before mutating `out`.
+    validate_percent_range(raw, auth_end, n)?;
+
+    out.scheme.clear();
+    for j in 0..scheme_end {
+        out.scheme.push_byte(to_lower_ascii(str_byte(raw, j)));
+    }
+    out.host.clear();
+    for j in auth_start..host_end {
+        out.host.push_byte(to_lower_ascii(str_byte(raw, j)));
+    }
+    out.port = port;
+    out.path.clear();
+    for j in auth_end..path_end {
+        out.path.push_byte(str_byte(raw, j));
+    }
+    out.query.clear();
+    if query_start >= 0 {
+        for j in query_start..query_end {
+            out.query.push_byte(str_byte(raw, j));
+        }
+    }
+    out.fragment.clear();
+    if frag_start >= 0 {
+        for j in frag_start..n {
+            out.fragment.push_byte(str_byte(raw, j));
+        }
+    }
+    Ok(())
+}

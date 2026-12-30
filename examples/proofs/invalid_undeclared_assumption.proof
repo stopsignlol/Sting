@@ -1,0 +1,9 @@
+# M4 proof fixture: certificate binding is correct, but step s1 cites
+# assumption h9, which was never declared. Only h1 is declared.
+# Expected outcome: invalid-certificate (undeclared assumption)
+proposition: x <= y
+types: x: int, y: int
+assumption h1: x <= y
+certificate: 58e5122294543b2ffd81a7aea7afeb9021e20c9f8842587e9a53c644d99f6735
+steps:
+  s1: x <= y by given h9

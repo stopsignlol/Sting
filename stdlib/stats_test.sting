@@ -1,0 +1,168 @@
+// stdlib/stats_test.sting
+// Test harness for stdlib/stats.sting (checked i64 reductions & f64 descriptive stats).
+mod stats;
+
+fn is_ok_i64(r: Result<i64, i32>, want: i64) -> bool {
+    match r {
+        Ok(v) => if v == want { true } else { false },
+        Err(_) => false,
+    }
+}
+
+fn is_err_i64(r: Result<i64, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_ok_f64(r: Result<f64, i32>, want: f64, eps: f64) -> bool {
+    match r {
+        Ok(v) => stats::approx_eq(v, want, eps),
+        Err(_) => false,
+    }
+}
+
+fn is_err_f64(r: Result<f64, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn run_stress_iter(iter: i32) {
+    let mut xs = Vec::new::<i64>();
+    let base = iter as i64;
+    xs.push(base);
+    xs.push(base + (2 as i64));
+    xs.push(base + (4 as i64));
+    assert(is_ok_i64(stats::checked_sum_i64(&xs), base * (3 as i64) + (6 as i64)));
+    assert(is_ok_i64(stats::min_i64(&xs), base));
+    assert(is_ok_i64(stats::max_i64(&xs), base + (4 as i64)));
+
+    let mut fx = Vec::new::<f64>();
+    fx.push((iter as f64) + 1.0);
+    fx.push((iter as f64) + 3.0);
+    fx.push((iter as f64) + 5.0);
+    assert(is_ok_f64(stats::mean_f64(&fx), (iter as f64) + 3.0, 0.000000001));
+    assert(is_ok_f64(stats::variance_f64(&fx), 8.0 / 3.0, 0.000000001));
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let max_i64: i64 = 9223372036854775807;
+    let min_i64: i64 = -9223372036854775808;
+    let eps: f64 = 0.000000001;
+
+    // 1. checked_add_i64 & checked_mul_i64 boundary corners.
+    assert(is_ok_i64(stats::checked_add_i64(max_i64, 0 as i64), max_i64));
+    assert(is_err_i64(stats::checked_add_i64(max_i64, 1 as i64), 2));
+    assert(is_err_i64(stats::checked_add_i64(min_i64, -1 as i64), 2));
+    assert(is_ok_i64(stats::checked_add_i64(min_i64, max_i64), -1 as i64));
+
+    assert(is_ok_i64(stats::checked_mul_i64(0 as i64, min_i64), 0 as i64));
+    assert(is_ok_i64(stats::checked_mul_i64(min_i64, 1 as i64), min_i64));
+    assert(is_ok_i64(stats::checked_mul_i64(max_i64, -1 as i64), -9223372036854775807 as i64));
+    assert(is_ok_i64(stats::checked_mul_i64(4611686018427387904 as i64, -2 as i64), min_i64));
+    assert(is_err_i64(stats::checked_mul_i64(min_i64, -1 as i64), 2));
+    assert(is_err_i64(stats::checked_mul_i64(-1 as i64, min_i64), 2));
+    assert(is_err_i64(stats::checked_mul_i64(min_i64, 2 as i64), 2));
+    assert(is_err_i64(stats::checked_mul_i64(4611686018427387905 as i64, -2 as i64), 2));
+    assert(is_err_i64(stats::checked_mul_i64(-4611686018427387904 as i64, -2 as i64), 2));
+    assert(is_ok_i64(stats::checked_mul_i64(-4611686018427387903 as i64, -2 as i64), 9223372036854775806 as i64));
+    passed += 14;
+
+    // 2. gcd_i64 & lcm_i64 incl. i64::MIN corners without UB/traps.
+    assert(is_ok_i64(stats::gcd_i64(0 as i64, 0 as i64), 0 as i64));
+    assert(is_ok_i64(stats::gcd_i64(-12 as i64, 18 as i64), 6 as i64));
+    assert(is_ok_i64(stats::gcd_i64(min_i64, 1 as i64), 1 as i64));
+    assert(is_ok_i64(stats::gcd_i64(min_i64, 2 as i64), 2 as i64));
+    assert(is_ok_i64(stats::gcd_i64(min_i64, 3 as i64), 1 as i64));
+    assert(is_err_i64(stats::gcd_i64(min_i64, 0 as i64), 2));
+    assert(is_err_i64(stats::gcd_i64(0 as i64, min_i64), 2));
+    assert(is_err_i64(stats::gcd_i64(min_i64, min_i64), 2));
+
+    assert(is_ok_i64(stats::lcm_i64(0 as i64, 5 as i64), 0 as i64));
+    assert(is_ok_i64(stats::lcm_i64(-12 as i64, 18 as i64), 36 as i64));
+    assert(is_err_i64(stats::lcm_i64(min_i64, 2 as i64), 2));
+    assert(is_err_i64(stats::lcm_i64(max_i64, 2 as i64), 2));
+    assert(is_err_i64(stats::lcm_i64(min_i64, 1 as i64), 2));
+    passed += 13;
+
+    // 3. checked_sum_i64, min_i64, max_i64, range errors.
+    let empty_i = Vec::new::<i64>();
+    assert(is_err_i64(stats::checked_sum_i64(&empty_i), 1));
+    assert(is_err_i64(stats::min_i64(&empty_i), 1));
+    assert(is_err_i64(stats::max_i64(&empty_i), 1));
+
+    let mut xs = Vec::new::<i64>();
+    xs.push(min_i64);
+    xs.push(max_i64);
+    xs.push(42 as i64);
+    assert(is_ok_i64(stats::checked_sum_i64(&xs), 41 as i64));
+    assert(is_ok_i64(stats::min_i64(&xs), min_i64));
+    assert(is_ok_i64(stats::max_i64(&xs), max_i64));
+    assert(is_ok_i64(stats::checked_sum_i64_range(&xs, 1, 1), max_i64));
+    assert(is_err_i64(stats::checked_sum_i64_range(&xs, 1, 2), 2)); // max + 42 overflows
+    assert(is_err_i64(stats::checked_sum_i64_range(&xs, -1, 1), 4));
+    assert(is_err_i64(stats::checked_sum_i64_range(&xs, 0, -1), 4));
+    assert(is_err_i64(stats::checked_sum_i64_range(&xs, 2, 2), 4));
+    assert(is_err_i64(stats::checked_sum_i64_range(&xs, 1, 0), 1));
+    passed += 12;
+
+    // 4. f64 descriptive stats: mean, pop variance, sample variance, stddev.
+    let empty_f = Vec::new::<f64>();
+    assert(is_err_f64(stats::mean_f64(&empty_f), 1));
+    assert(is_err_f64(stats::variance_f64(&empty_f), 1));
+    assert(is_err_f64(stats::sample_variance_f64(&empty_f), 1));
+    assert(is_err_f64(stats::stddev_f64(&empty_f), 1));
+
+    let mut one_f = Vec::new::<f64>();
+    one_f.push(7.5);
+    assert(is_ok_f64(stats::mean_f64(&one_f), 7.5, eps));
+    assert(is_ok_f64(stats::variance_f64(&one_f), 0.0, eps));
+    assert(is_ok_f64(stats::stddev_f64(&one_f), 0.0, eps));
+    assert(is_err_f64(stats::sample_variance_f64(&one_f), 1));
+
+    // Classic dataset: [2, 4, 4, 4, 5, 5, 7, 9] -> mean=5, var_pop=4, stddev=2, var_samp=32/7.
+    let mut ds = Vec::new::<f64>();
+    ds.push(2.0); ds.push(4.0); ds.push(4.0); ds.push(4.0);
+    ds.push(5.0); ds.push(5.0); ds.push(7.0); ds.push(9.0);
+    assert(is_ok_f64(stats::mean_f64(&ds), 5.0, eps));
+    assert(is_ok_f64(stats::variance_f64(&ds), 4.0, eps));
+    assert(is_ok_f64(stats::sample_variance_f64(&ds), 32.0 / 7.0, eps));
+    assert(is_ok_f64(stats::stddev_f64(&ds), 2.0, eps));
+    assert(is_ok_f64(stats::mean_f64_range(&ds, 1, 3), 4.0, eps));
+    assert(is_err_f64(stats::mean_f64_range(&ds, -1, 2), 4));
+    assert(is_err_f64(stats::mean_f64_range(&ds, 0, -2), 4));
+    assert(is_err_f64(stats::mean_f64_range(&ds, 6, 4), 4));
+    assert(is_err_f64(stats::mean_f64_range(&ds, 0, 0), 1));
+    passed += 17;
+
+    // 5. dot_f64, clamp_f64, approx_eq.
+    let mut a = Vec::new::<f64>();
+    a.push(1.0); a.push(2.0); a.push(3.0);
+    let mut b = Vec::new::<f64>();
+    b.push(4.0); b.push(-5.0); b.push(6.0);
+    assert(is_ok_f64(stats::dot_f64(&a, &b), 12.0, eps));
+    assert(is_err_f64(stats::dot_f64(&a, &one_f), 3));
+    assert(is_err_f64(stats::dot_f64(&empty_f, &empty_f), 1));
+
+    assert(is_ok_f64(stats::clamp_f64(-2.5, 0.0, 1.0), 0.0, eps));
+    assert(is_ok_f64(stats::clamp_f64(0.4, 0.0, 1.0), 0.4, eps));
+    assert(is_ok_f64(stats::clamp_f64(9.0, 0.0, 1.0), 1.0, eps));
+    assert(is_err_f64(stats::clamp_f64(0.5, 2.0, 1.0), 4));
+    assert(!stats::approx_eq(1.0, 1.0, -0.1));
+    passed += 8;
+
+    // 6. 100-iteration auto-Drop stress loop (Vec<i64> & Vec<f64> auto-freed).
+    for i in 0..100 {
+        run_stress_iter(i);
+    }
+    passed += 1;
+
+    print_str("stats_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

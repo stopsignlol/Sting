@@ -23,6 +23,7 @@ fn tmp_name(kind: &str, name: &str) -> PathBuf {
     ))
 }
 
+#[cfg(feature = "cranelift")]
 fn compile_backend(src: &Path, out: &Path, backend: &str) -> std::process::Output {
     Command::new(sting_bin())
         .arg(format!("--backend={backend}"))
@@ -33,6 +34,7 @@ fn compile_backend(src: &Path, out: &Path, backend: &str) -> std::process::Outpu
         .expect("failed to run sting")
 }
 
+#[cfg(feature = "cranelift")]
 fn write_src(name: &str, src: &str) -> PathBuf {
     let p = tmp_name("src", name).with_extension("sting");
     std::fs::write(&p, src).unwrap();
@@ -43,6 +45,7 @@ fn run_exe(exe: &Path) -> i32 {
     Command::new(exe).status().unwrap().code().unwrap()
 }
 
+#[cfg(feature = "cranelift")]
 fn compile_and_capture(src: &Path) -> (i32, String) {
     let out = tmp_name("exe", "cap").with_extension("exe");
     let compiled = compile_backend(src, &out, "cranelift");
@@ -58,6 +61,7 @@ fn compile_and_capture(src: &Path) -> (i32, String) {
     (code, stderr)
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_let_7_times_7_exits_49() {
     let src = write_src(
@@ -76,6 +80,7 @@ fn cranelift_let_7_times_7_exits_49() {
     let _ = std::fs::remove_file(&src);
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_let_mut_assign_exits_14() {
     let src = repo_root().join("examples/vars.sting");
@@ -90,6 +95,7 @@ fn cranelift_let_mut_assign_exits_14() {
     let _ = std::fs::remove_file(&out);
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_runtime_overflow_aborts() {
     let src = repo_root().join("examples/overflow_add.sting");
@@ -105,6 +111,7 @@ fn cranelift_runtime_overflow_aborts() {
     );
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_runtime_div_zero_aborts() {
     let src = repo_root().join("examples/div_zero.sting");
@@ -116,6 +123,7 @@ fn cranelift_runtime_div_zero_aborts() {
     );
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_return_42_still_exits_42() {
     let src = repo_root().join("examples/return_42.sting");

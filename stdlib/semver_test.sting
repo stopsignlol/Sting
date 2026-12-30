@@ -1,0 +1,212 @@
+// stdlib/semver_test.sting
+// Test harness for stdlib/semver.sting (SemVer parse, format, ==, cmp_ver, is_compatible).
+mod semver;
+
+fn is_ok_ver(r: Result<semver::SemVer, i32>, want: semver::SemVer) -> bool {
+    match r {
+        Ok(got) => if got == want { true } else { false },
+        Err(_) => false,
+    }
+}
+
+fn is_err_code_ver(r: Result<semver::SemVer, i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn is_err_code_unit(r: Result<(), i32>, want: i32) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => if e == want { true } else { false },
+    }
+}
+
+fn check_valid(s: str, major: i32, minor: i32, patch: i32) {
+    let want = semver::SemVer::new(major, minor, patch);
+    assert(is_ok_ver(semver::parse_semver(s), want));
+    let mut out = String::new();
+    match semver::format_semver(want, &mut out) {
+        Ok(_) => {
+            assert(str_eq(out.as_str(), s) == 1);
+            assert(is_ok_ver(semver::parse_semver(out.as_str()), want));
+        },
+        Err(_) => { assert(false); },
+    }
+}
+
+fn ordered_ver(i: i32) -> semver::SemVer {
+    match i {
+        0 => semver::SemVer::new(0, 0, 0),
+        1 => semver::SemVer::new(0, 0, 1),
+        2 => semver::SemVer::new(0, 1, 0),
+        3 => semver::SemVer::new(0, 1, 9),
+        4 => semver::SemVer::new(0, 2, 0),
+        5 => semver::SemVer::new(1, 0, 0),
+        6 => semver::SemVer::new(1, 0, 1),
+        7 => semver::SemVer::new(1, 2, 0),
+        8 => semver::SemVer::new(2, 0, 0),
+        _ => semver::SemVer::new(2147483647, 2147483647, 2147483647),
+    }
+}
+
+fn run_stress_iter(iter: i32) {
+    let base = semver::SemVer::new(1, iter % 10, iter);
+    let mut s = String::new();
+    match semver::format_semver(base, &mut s) {
+        Ok(_) => {},
+        Err(_) => { assert(false); },
+    };
+    let parsed = semver::parse_semver(s.as_str()).unwrap_or(semver::SemVer::new(-1, -1, -1));
+    assert(parsed == base);
+    assert(parsed.cmp_ver(&base) == 0);
+    assert(parsed.is_compatible(&base));
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+
+    // 1. Valid core SemVer vectors + format/parse round-trip.
+    check_valid("0.0.0", 0, 0, 0);
+    check_valid("0.0.1", 0, 0, 1);
+    check_valid("0.1.0", 0, 1, 0);
+    check_valid("1.0.0", 1, 0, 0);
+    check_valid("1.2.3", 1, 2, 3);
+    check_valid("10.20.30", 10, 20, 30);
+    check_valid("2147483647.2147483647.2147483647", 2147483647, 2147483647, 2147483647);
+    passed += 7;
+
+    // 2. Structural equality & inequality.
+    let v123 = semver::SemVer::new(1, 2, 3);
+    let v123_b = semver::SemVer::new(1, 2, 3);
+    let v124 = semver::SemVer::new(1, 2, 4);
+    assert(v123 == v123_b);
+    assert(v123 != v124);
+    passed += 1;
+
+    // 3. Empty / missing component rejections (Err(1)).
+    assert(is_err_code_ver(semver::parse_semver(""), 1));
+    assert(is_err_code_ver(semver::parse_semver(".1.2"), 1));
+    assert(is_err_code_ver(semver::parse_semver("1..2"), 1));
+    assert(is_err_code_ver(semver::parse_semver("1.2."), 1));
+    assert(is_err_code_ver(semver::parse_semver(".."), 1));
+    passed += 5;
+
+    // 4. Invalid char / sign / prefix / whitespace / suffix rejections (Err(2)).
+    assert(is_err_code_ver(semver::parse_semver("-1.2.3"), 2));
+    assert(is_err_code_ver(semver::parse_semver("1.-2.3"), 2));
+    assert(is_err_code_ver(semver::parse_semver("1.2.-3"), 2));
+    assert(is_err_code_ver(semver::parse_semver("+1.2.3"), 2));
+    assert(is_err_code_ver(semver::parse_semver("v1.2.3"), 2));
+    assert(is_err_code_ver(semver::parse_semver("1.2.3 "), 2));
+    assert(is_err_code_ver(semver::parse_semver(" 1.2.3"), 2));
+    assert(is_err_code_ver(semver::parse_semver("1.2.3\n"), 2));
+    assert(is_err_code_ver(semver::parse_semver("1.a.3"), 2));
+    assert(is_err_code_ver(semver::parse_semver("1.2.3-alpha"), 2));
+    assert(is_err_code_ver(semver::parse_semver("1.2.3+build"), 2));
+    assert(is_err_code_ver(semver::parse_semver("0a.0.0"), 2));
+    passed += 12;
+
+    // 5. Leading-zero rejections (Err(3)).
+    assert(is_err_code_ver(semver::parse_semver("01.2.3"), 3));
+    assert(is_err_code_ver(semver::parse_semver("1.02.3"), 3));
+    assert(is_err_code_ver(semver::parse_semver("1.2.03"), 3));
+    assert(is_err_code_ver(semver::parse_semver("00.0.0"), 3));
+    assert(is_err_code_ver(semver::parse_semver("1.0.00"), 3));
+    passed += 5;
+
+    // 6. Dot-count rejections (Err(4)).
+    assert(is_err_code_ver(semver::parse_semver("1"), 4));
+    assert(is_err_code_ver(semver::parse_semver("1.2"), 4));
+    assert(is_err_code_ver(semver::parse_semver("1.2.3.4"), 4));
+    assert(is_err_code_ver(semver::parse_semver("1.2.3-alpha.1"), 4));
+    assert(is_err_code_ver(semver::parse_semver("1."), 4));
+    assert(is_err_code_ver(semver::parse_semver("..."), 4));
+    passed += 6;
+
+    // 7. i32 overflow rejections (Err(5)).
+    assert(is_err_code_ver(semver::parse_semver("2147483648.0.0"), 5));
+    assert(is_err_code_ver(semver::parse_semver("0.2147483648.0"), 5));
+    assert(is_err_code_ver(semver::parse_semver("0.0.2147483648"), 5));
+    assert(is_err_code_ver(semver::parse_semver("99999999999.0.0"), 5));
+    passed += 4;
+
+    // 8. Total order axioms across 10 strictly ordered SemVer values.
+    for i in 0..10 {
+        let a = ordered_ver(i);
+        assert(a.cmp_ver(&a) == 0);
+        for j in 0..10 {
+            let b = ordered_ver(j);
+            let ab = a.cmp_ver(&b);
+            let ba = b.cmp_ver(&a);
+            assert(ab == -ba);
+            if i < j { assert(ab == -1); }
+            else if i > j { assert(ab == 1); }
+            else { assert(ab == 0); }
+            for k in 0..10 {
+                let c = ordered_ver(k);
+                if ab < 0 && b.cmp_ver(&c) < 0 {
+                    assert(a.cmp_ver(&c) < 0);
+                }
+            }
+        }
+    }
+    passed += 1;
+
+    // 9. Caret compatibility rules (`^req`) for 1.x, 0.x, 0.0.x, and negative fields.
+    let req_123 = semver::SemVer::new(1, 2, 3);
+    let c_122 = semver::SemVer::new(1, 2, 2);
+    let c_119 = semver::SemVer::new(1, 1, 9);
+    let c_190 = semver::SemVer::new(1, 9, 0);
+    let c_200 = semver::SemVer::new(2, 0, 0);
+    let c_099 = semver::SemVer::new(0, 9, 9);
+    assert(v123.is_compatible(&req_123));
+    assert(v124.is_compatible(&req_123));
+    assert(c_190.is_compatible(&req_123));
+    assert(!c_122.is_compatible(&req_123));
+    assert(!c_119.is_compatible(&req_123));
+    assert(!c_200.is_compatible(&req_123));
+    assert(!c_099.is_compatible(&req_123));
+
+    let req_023 = semver::SemVer::new(0, 2, 3);
+    let c_023 = semver::SemVer::new(0, 2, 3);
+    let c_029 = semver::SemVer::new(0, 2, 9);
+    let c_022 = semver::SemVer::new(0, 2, 2);
+    let c_030 = semver::SemVer::new(0, 3, 0);
+    let c_100 = semver::SemVer::new(1, 0, 0);
+    assert(c_023.is_compatible(&req_023));
+    assert(c_029.is_compatible(&req_023));
+    assert(!c_022.is_compatible(&req_023));
+    assert(!c_030.is_compatible(&req_023));
+    assert(!c_100.is_compatible(&req_023));
+
+    let req_003 = semver::SemVer::new(0, 0, 3);
+    let c_003 = semver::SemVer::new(0, 0, 3);
+    let c_004 = semver::SemVer::new(0, 0, 4);
+    let c_002 = semver::SemVer::new(0, 0, 2);
+    let c_010 = semver::SemVer::new(0, 1, 0);
+    assert(c_003.is_compatible(&req_003));
+    assert(!c_004.is_compatible(&req_003));
+    assert(!c_002.is_compatible(&req_003));
+    assert(!c_010.is_compatible(&req_003));
+
+    let neg = semver::SemVer::new(-1, 0, 0);
+    assert(!neg.is_compatible(&c_100));
+    assert(!c_100.is_compatible(&neg));
+    let mut bad_out = String::new();
+    assert(is_err_code_unit(semver::format_semver(neg, &mut bad_out), 2));
+    assert(bad_out.len() == 0);
+    passed += 4;
+
+    // 10. 100-iteration auto-Drop stress loop (String & Vec inside format_semver).
+    for i in 0..100 {
+        run_stress_iter(i);
+    }
+    passed += 1;
+
+    print_str("semver_test passed: ");
+    print_i32(passed);
+    println("");
+    0
+}

@@ -1,0 +1,616 @@
+// examples/ws_tcp_echo.sting
+// End-to-end live RFC 6455 WebSocket-over-TCP echo server + client over
+// loopback 127.0.0.1:0 using Sting M107 bounded TCP sockets, spawn/join,
+// Channel<i32>, capability annotations (needs(net, concurrency, io)),
+// pure-Sting FIPS 180-4 SHA-1 + RFC 4648 Base64 Sec-WebSocket-Accept,
+// masked client text frame -> unmasked server echo, PING -> PONG, and
+// Close(1000) clean shutdown.
+
+const WS_OP_TEXT: i32 = 1;
+const WS_OP_CLOSE: i32 = 8;
+const WS_OP_PING: i32 = 9;
+const WS_OP_PONG: i32 = 10;
+
+copy struct WsFrame {
+    fin: i32,
+    opcode: i32,
+    masked: i32,
+    payload_len: i32,
+    frame_len: i32,
+}
+
+copy struct Sha1State {
+    h: [u32; 5],
+    blk: [i32; 64],
+    blen: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Pure FIPS 180-4 SHA-1 & RFC 4648 Base64 (RFC 6455 Sec-WebSocket-Accept)
+// ---------------------------------------------------------------------------
+
+fn sha1_compress(st: &mut Sha1State) needs() {
+    let mut w: [u32; 80] = [0; 80];
+    let s1: u32 = 1;
+    let s5: u32 = 5;
+    let s8: u32 = 8;
+    let s16: u32 = 16;
+    let s24: u32 = 24;
+    let s30: u32 = 30;
+    let mask_all: u32 = 0xFFFFFFFF;
+    let mut i: i32 = 0;
+    while i < 16 {
+        let j: i32 = i * 4;
+        let b0: u32 = (st.blk[j] as u32) << s24;
+        let b1: u32 = (st.blk[j + 1] as u32) << s16;
+        let b2: u32 = (st.blk[j + 2] as u32) << s8;
+        let b3: u32 = st.blk[j + 3] as u32;
+        w[i] = b0 | b1 | b2 | b3;
+        i = i + 1;
+    }
+    while i < 80 {
+        let x: u32 = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+        w[i] = u32_rotl(x, s1);
+        i = i + 1;
+    }
+    let mut a: u32 = st.h[0];
+    let mut b: u32 = st.h[1];
+    let mut c: u32 = st.h[2];
+    let mut d: u32 = st.h[3];
+    let mut e: u32 = st.h[4];
+    i = 0;
+    while i < 80 {
+        let mut f: u32 = 0;
+        let mut k: u32 = 0;
+        if i < 20 {
+            f = (b & c) | ((b ^ mask_all) & d);
+            k = 0x5A827999 as u32;
+        } else if i < 40 {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1 as u32;
+        } else if i < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDC as u32;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6 as u32;
+        }
+        let t1: u32 = u32_wrapping_add(u32_rotl(a, s5), f);
+        let t2: u32 = u32_wrapping_add(e, k);
+        let temp: u32 = u32_wrapping_add(u32_wrapping_add(t1, t2), w[i]);
+        e = d;
+        d = c;
+        c = u32_rotl(b, s30);
+        b = a;
+        a = temp;
+        i = i + 1;
+    }
+    st.h[0] = u32_wrapping_add(st.h[0], a);
+    st.h[1] = u32_wrapping_add(st.h[1], b);
+    st.h[2] = u32_wrapping_add(st.h[2], c);
+    st.h[3] = u32_wrapping_add(st.h[3], d);
+    st.h[4] = u32_wrapping_add(st.h[4], e);
+}
+
+fn sha1_digest(data: str, out: Buf) -> i32 needs() {
+    let mut st: Sha1State = Sha1State { h: [0; 5], blk: [0; 64], blen: 0 };
+    st.h[0] = 0x67452301 as u32;
+    st.h[1] = 0xEFCDAB89 as u32;
+    st.h[2] = 0x98BADCFE as u32;
+    st.h[3] = 0x10325476 as u32;
+    st.h[4] = 0xC3D2E1F0 as u32;
+    let n: i32 = str_len(data);
+    let mut i: i32 = 0;
+    while i < n {
+        st.blk[st.blen] = str_byte(data, i);
+        st.blen = st.blen + 1;
+        if st.blen == 64 {
+            sha1_compress(&mut st);
+            st.blen = 0;
+        }
+        i = i + 1;
+    }
+    st.blk[st.blen] = 128;
+    st.blen = st.blen + 1;
+    if st.blen > 56 {
+        while st.blen < 64 { st.blk[st.blen] = 0; st.blen = st.blen + 1; }
+        sha1_compress(&mut st);
+        st.blen = 0;
+    }
+    while st.blen < 56 { st.blk[st.blen] = 0; st.blen = st.blen + 1; }
+    let bits: u64 = (n as u64) * 8;
+    let mut k: i32 = 0;
+    while k < 8 {
+        let sh: u64 = ((7 - k) * 8) as u64;
+        st.blk[56 + k] = ((bits >> sh) & 255) as i32;
+        k = k + 1;
+    }
+    sha1_compress(&mut st);
+    let mask8: u32 = 255;
+    let s24: u32 = 24;
+    let s16: u32 = 16;
+    let s8: u32 = 8;
+    let mut hi: i32 = 0;
+    while hi < 5 {
+        let v: u32 = st.h[hi];
+        if buf_push(out, ((v >> s24) & mask8) as i32) != 0 { return 1; }
+        if buf_push(out, ((v >> s16) & mask8) as i32) != 0 { return 1; }
+        if buf_push(out, ((v >> s8) & mask8) as i32) != 0 { return 1; }
+        if buf_push(out, (v & mask8) as i32) != 0 { return 1; }
+        hi = hi + 1;
+    }
+    return 0;
+}
+
+fn b64_char(v: i32) -> i32 needs() {
+    if v < 26 { return 65 + v; }
+    if v < 52 { return 97 + v - 26; }
+    if v < 62 { return 48 + v - 52; }
+    if v == 62 { return 43; }
+    return 47;
+}
+
+fn base64_encode_buf(src: Buf, out: Buf) -> i32 needs() {
+    let n: i32 = buf_len(src);
+    let mut i: i32 = 0;
+    while i < n {
+        let b0: i32 = buf_get(src, i);
+        let rem: i32 = n - i;
+        let mut b1: i32 = 0;
+        let mut b2: i32 = 0;
+        if rem >= 2 { b1 = buf_get(src, i + 1); }
+        if rem >= 3 { b2 = buf_get(src, i + 2); }
+        let c0: i32 = b0 / 4;
+        let c1: i32 = (b0 - c0 * 4) * 16 + b1 / 16;
+        let c2: i32 = (b1 - (b1 / 16) * 16) * 4 + b2 / 64;
+        let c3: i32 = b2 - (b2 / 64) * 64;
+        if buf_push(out, b64_char(c0)) != 0 { return 1; }
+        if buf_push(out, b64_char(c1)) != 0 { return 1; }
+        if rem >= 2 {
+            if buf_push(out, b64_char(c2)) != 0 { return 1; }
+        } else {
+            if buf_push(out, 61) != 0 { return 1; }
+        }
+        if rem >= 3 {
+            if buf_push(out, b64_char(c3)) != 0 { return 1; }
+        } else {
+            if buf_push(out, 61) != 0 { return 1; }
+        }
+        i = i + 3;
+    }
+    return 0;
+}
+
+fn push_str_bytes(b: Buf, s: str) -> i32 needs() {
+    let n: i32 = str_len(s);
+    let mut i: i32 = 0;
+    while i < n {
+        if buf_push(b, str_byte(s, i)) != 0 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ws_accept_key(client_key: str) -> Result<String, i32> needs() {
+    if str_len(client_key) != 24 { return Err(1); }
+    let concat: Buf = buf_new(128);
+    if push_str_bytes(concat, client_key) != 0 { buf_free(concat); return Err(2); }
+    if push_str_bytes(concat, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11") != 0 { buf_free(concat); return Err(2); }
+    let combined: String = buf_to_str(concat, 0, buf_len(concat));
+    buf_free(concat);
+    let digest: Buf = buf_new(32);
+    if sha1_digest(combined.as_str(), digest) != 0 { buf_free(digest); return Err(3); }
+    let enc: Buf = buf_new(64);
+    let br: i32 = base64_encode_buf(digest, enc);
+    buf_free(digest);
+    if br != 0 { buf_free(enc); return Err(3); }
+    let out: String = buf_to_str(enc, 0, buf_len(enc));
+    buf_free(enc);
+    return Ok(out);
+}
+
+// ---------------------------------------------------------------------------
+// Pure RFC 6455 Frame Codec (small frames <= 125 bytes for echo/control)
+// ---------------------------------------------------------------------------
+
+fn ws_encode_frame(opcode: i32, mask_key: u32, use_mask: i32, payload: Buf, out: Buf) -> i32 needs() {
+    let plen: i32 = buf_len(payload);
+    if plen < 0 || plen > 125 { return 1; }
+    if buf_push(out, 128 + opcode) != 0 { return 2; }
+    let mut mbit: i32 = 0;
+    if use_mask != 0 { mbit = 128; }
+    if buf_push(out, mbit + plen) != 0 { return 2; }
+    let mask8: u32 = 255;
+    let s24: u32 = 24;
+    let s16: u32 = 16;
+    let s8: u32 = 8;
+    let m0: u32 = (mask_key >> s24) & mask8;
+    let m1: u32 = (mask_key >> s16) & mask8;
+    let m2: u32 = (mask_key >> s8) & mask8;
+    let m3: u32 = mask_key & mask8;
+    if use_mask != 0 {
+        if buf_push(out, m0 as i32) != 0 { return 2; }
+        if buf_push(out, m1 as i32) != 0 { return 2; }
+        if buf_push(out, m2 as i32) != 0 { return 2; }
+        if buf_push(out, m3 as i32) != 0 { return 2; }
+    }
+    let mut i: i32 = 0;
+    while i < plen {
+        let raw: u32 = buf_get(payload, i) as u32;
+        let mut mv: u32 = 0;
+        if use_mask != 0 {
+            let slot: i32 = i % 4;
+            if slot == 0 { mv = m0; }
+            else if slot == 1 { mv = m1; }
+            else if slot == 2 { mv = m2; }
+            else { mv = m3; }
+        }
+        if buf_push(out, (raw ^ mv) as i32) != 0 { return 2; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ws_decode_frame(buf: Buf, off: i32, out_payload: Buf) -> Result<WsFrame, i32> needs() {
+    let total: i32 = buf_len(buf);
+    if total - off < 2 { return Err(1); }
+    let b0: i32 = buf_get(buf, off);
+    let b1: i32 = buf_get(buf, off + 1);
+    if (b0 / 16) % 8 != 0 { return Err(2); }
+    let fin: i32 = b0 / 128;
+    let opcode: i32 = b0 % 16;
+    let masked: i32 = b1 / 128;
+    let plen: i32 = b1 % 128;
+    if plen > 125 { return Err(3); }
+    let mut pos: i32 = off + 2;
+    let mut m0: i32 = 0;
+    let mut m1: i32 = 0;
+    let mut m2: i32 = 0;
+    let mut m3: i32 = 0;
+    if masked == 1 {
+        if total - pos < 4 { return Err(1); }
+        m0 = buf_get(buf, pos);
+        m1 = buf_get(buf, pos + 1);
+        m2 = buf_get(buf, pos + 2);
+        m3 = buf_get(buf, pos + 3);
+        pos = pos + 4;
+    }
+    if total - pos < plen { return Err(1); }
+    let mut i: i32 = 0;
+    while i < plen {
+        let raw: u32 = buf_get(buf, pos + i) as u32;
+        let mut mv: u32 = 0;
+        if masked == 1 {
+            let slot: i32 = i % 4;
+            if slot == 0 { mv = m0 as u32; }
+            else if slot == 1 { mv = m1 as u32; }
+            else if slot == 2 { mv = m2 as u32; }
+            else { mv = m3 as u32; }
+        }
+        if buf_push(out_payload, (raw ^ mv) as i32) != 0 { return Err(4); }
+        i = i + 1;
+    }
+    return Ok(WsFrame {
+        fin: fin,
+        opcode: opcode,
+        masked: masked,
+        payload_len: plen,
+        frame_len: (pos + plen) - off,
+    });
+}
+
+fn find_header_end(buf: Buf) -> i32 needs() {
+    let n: i32 = buf_len(buf);
+    let mut i: i32 = 0;
+    while i + 3 < n {
+        if buf_get(buf, i) == 13 && buf_get(buf, i + 1) == 10
+            && buf_get(buf, i + 2) == 13 && buf_get(buf, i + 3) == 10 {
+            return i + 4;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ascii_lower(c: i32) -> i32 needs() {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+
+fn extract_header_value(hdr: Buf, hdr_end: i32, name: str) -> Result<String, i32> needs() {
+    let nlen: i32 = str_len(name);
+    let mut i: i32 = 0;
+    while i < hdr_end {
+        // Find end of line (\r\n)
+        let mut eol: i32 = i;
+        while eol + 1 < hdr_end && !(buf_get(hdr, eol) == 13 && buf_get(hdr, eol + 1) == 10) {
+            eol = eol + 1;
+        }
+        if eol - i > nlen + 1 {
+            let mut matched: i32 = 1;
+            let mut j: i32 = 0;
+            while j < nlen {
+                if ascii_lower(buf_get(hdr, i + j)) != ascii_lower(str_byte(name, j)) {
+                    matched = 0;
+                    break;
+                }
+                j = j + 1;
+            }
+            if matched == 1 && buf_get(hdr, i + nlen) == 58 {
+                let mut vs: i32 = i + nlen + 1;
+                while vs < eol && buf_get(hdr, vs) == 32 {
+                    vs = vs + 1;
+                }
+                return Ok(buf_to_str(hdr, vs, eol - vs));
+            }
+        }
+        i = eol + 2;
+    }
+    return Err(1);
+}
+
+fn buf_eq_str(b: Buf, s: str) -> i32 needs() {
+    let nb: i32 = buf_len(b);
+    let ns: i32 = str_len(s);
+    if nb != ns { return 0; }
+    let mut i: i32 = 0;
+    while i < nb {
+        if buf_get(b, i) != str_byte(s, i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn has_prefix(s: str, prefix: str) -> i32 needs() {
+    let ns: i32 = str_len(s);
+    let np: i32 = str_len(prefix);
+    if np > ns { return 0; }
+    let mut i: i32 = 0;
+    while i < np {
+        if str_byte(s, i) != str_byte(prefix, i) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded TCP Stream Helpers
+// ---------------------------------------------------------------------------
+
+fn write_all(sock: i32, src: Buf) -> Result<(), i32> needs(net) {
+    let total: i32 = buf_len(src);
+    let mut off: i32 = 0;
+    while off < total {
+        let w: i32 = tcp_write(sock, src, off, total - off)?;
+        if w <= 0 { return Err(99); }
+        off = off + w;
+    }
+    return Ok(());
+}
+
+fn read_until_http_end(sock: i32, rx: Buf) -> Result<i32, i32> needs(net) {
+    while buf_len(rx) < 4096 {
+        let end: i32 = find_header_end(rx);
+        if end >= 0 { return Ok(end); }
+        let n: i32 = tcp_read(sock, rx, 512)?;
+        if n == 0 { return Err(98); }
+    }
+    return Err(97);
+}
+
+fn read_next_ws_frame(sock: i32, rx: Buf, cur_off: i32, out_payload: Buf) -> Result<WsFrame, i32> needs(net) {
+    let mut spins: i32 = 0;
+    while spins < 64 {
+        let r: Result<WsFrame, i32> = ws_decode_frame(rx, cur_off, out_payload);
+        match r {
+            Ok(f) => return Ok(f),
+            Err(code) => {
+                if code != 1 { return Err(code); }
+                let n: i32 = tcp_read(sock, rx, 512)?;
+                if n == 0 { return Err(98); }
+            }
+        }
+        spins = spins + 1;
+    }
+    return Err(96);
+}
+
+// ---------------------------------------------------------------------------
+// Live RFC 6455 Server Worker (runs on spawned thread)
+// ---------------------------------------------------------------------------
+
+fn server_worker(listener: i32, port: i32, ready_ch: Channel<i32>) -> i32 needs(net, concurrency) {
+    if !ready_ch.send(port) { return 10; }
+    let conn_r: Result<i32, i32> = tcp_accept(listener);
+    if !conn_r.is_ok() { return 11; }
+    let conn: i32 = conn_r.unwrap();
+    if !tcp_set_timeout_ms(conn, 5000).is_ok() {
+        tcp_close(conn);
+        return 12;
+    }
+
+    let rx: Buf = buf_new(4096);
+    let tx: Buf = buf_new(1024);
+    let payload: Buf = buf_new(256);
+
+    // 1. Read HTTP/1.1 Upgrade request and reply with 101 Switching Protocols.
+    let hdr_end_r: Result<i32, i32> = read_until_http_end(conn, rx);
+    if !hdr_end_r.is_ok() {
+        buf_free(rx); buf_free(tx); buf_free(payload); tcp_close(conn);
+        return 13;
+    }
+    let hdr_end: i32 = hdr_end_r.unwrap();
+    let key_r: Result<String, i32> = extract_header_value(rx, hdr_end, "Sec-WebSocket-Key");
+    if !key_r.is_ok() {
+        buf_free(rx); buf_free(tx); buf_free(payload); tcp_close(conn);
+        return 14;
+    }
+    let key: String = key_r.unwrap();
+    let accept_r: Result<String, i32> = ws_accept_key(key.as_str());
+    if !accept_r.is_ok() {
+        buf_free(rx); buf_free(tx); buf_free(payload); tcp_close(conn);
+        return 15;
+    }
+    let accept: String = accept_r.unwrap();
+
+    if push_str_bytes(tx, "HTTP/1.1 101 Switching Protocols\r\n") != 0
+        || push_str_bytes(tx, "Upgrade: websocket\r\n") != 0
+        || push_str_bytes(tx, "Connection: Upgrade\r\n") != 0
+        || push_str_bytes(tx, "Sec-WebSocket-Accept: ") != 0
+        || push_str_bytes(tx, accept.as_str()) != 0
+        || push_str_bytes(tx, "\r\n\r\n") != 0 {
+        buf_free(rx); buf_free(tx); buf_free(payload); tcp_close(conn);
+        return 16;
+    }
+    if !write_all(conn, tx).is_ok() {
+        buf_free(rx); buf_free(tx); buf_free(payload); tcp_close(conn);
+        return 17;
+    }
+
+    // 2. Serve WebSocket frames: echo TEXT, answer PING->PONG, ack CLOSE(1000).
+    let mut off: i32 = hdr_end;
+    let mut rc: i32 = 0;
+    let mut running: i32 = 1;
+    while running == 1 {
+        buf_clear(payload);
+        let fr: Result<WsFrame, i32> = read_next_ws_frame(conn, rx, off, payload);
+        if !fr.is_ok() {
+            rc = 18;
+            break;
+        }
+        let f: WsFrame = fr.unwrap();
+        off = off + f.frame_len;
+        if f.masked != 1 {
+            rc = 19;
+            break;
+        }
+        buf_clear(tx);
+        if f.opcode == WS_OP_TEXT {
+            if ws_encode_frame(WS_OP_TEXT, 0, 0, payload, tx) != 0 { rc = 20; break; }
+            if !write_all(conn, tx).is_ok() { rc = 21; break; }
+        } else if f.opcode == WS_OP_PING {
+            if ws_encode_frame(WS_OP_PONG, 0, 0, payload, tx) != 0 { rc = 22; break; }
+            if !write_all(conn, tx).is_ok() { rc = 23; break; }
+        } else if f.opcode == WS_OP_CLOSE {
+            if f.payload_len != 2 { rc = 24; break; }
+            let code: i32 = buf_get(payload, 0) * 256 + buf_get(payload, 1);
+            if code != 1000 { rc = 25; break; }
+            if ws_encode_frame(WS_OP_CLOSE, 0, 0, payload, tx) != 0 { rc = 26; break; }
+            if !write_all(conn, tx).is_ok() { rc = 27; break; }
+            running = 0;
+        } else {
+            rc = 28;
+            break;
+        }
+    }
+
+    tcp_close(conn);
+    buf_free(rx);
+    buf_free(tx);
+    buf_free(payload);
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// Live RFC 6455 Client Driver
+// ---------------------------------------------------------------------------
+
+fn main() -> i32 needs(net, concurrency, io) {
+    let listener: i32 = tcp_listen(0).unwrap();
+    let port: i32 = tcp_local_port(listener);
+    if port <= 0 || port > 65535 {
+        tcp_close(listener);
+        return 1;
+    }
+
+    let ready_ch: Channel<i32> = Channel::new(1);
+    let srv = spawn server_worker(listener, port, ready_ch);
+
+    let ready_opt: Option<i32> = ready_ch.recv();
+    if !ready_opt.is_some() {
+        tcp_close(listener);
+        ready_ch.free();
+        return 2;
+    }
+
+    let client: i32 = tcp_connect("127.0.0.1", port).unwrap();
+    if !tcp_set_timeout_ms(client, 5000).is_ok() {
+        tcp_close(client);
+        tcp_close(listener);
+        ready_ch.free();
+        return 3;
+    }
+
+    let tx: Buf = buf_new(1024);
+    let rx: Buf = buf_new(4096);
+    let payload: Buf = buf_new(256);
+
+    // 1. Send HTTP/1.1 WebSocket Upgrade handshake (RFC 6455 Section 1.3 key).
+    if push_str_bytes(tx, "GET /chat HTTP/1.1\r\n") != 0
+        || push_str_bytes(tx, "Host: 127.0.0.1\r\n") != 0
+        || push_str_bytes(tx, "Upgrade: websocket\r\n") != 0
+        || push_str_bytes(tx, "Connection: Upgrade\r\n") != 0
+        || push_str_bytes(tx, "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n") != 0
+        || push_str_bytes(tx, "Sec-WebSocket-Version: 13\r\n\r\n") != 0 {
+        return 4;
+    }
+    if !write_all(client, tx).is_ok() { return 5; }
+
+    let resp_end: i32 = read_until_http_end(client, rx).unwrap();
+    let resp_hdr: String = buf_to_str(rx, 0, resp_end);
+    if has_prefix(resp_hdr.as_str(), "HTTP/1.1 101 Switching Protocols") == 0 { return 6; }
+    let accept_hdr: String = extract_header_value(rx, resp_end, "Sec-WebSocket-Accept").unwrap();
+    if str_eq(accept_hdr.as_str(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0 { return 7; }
+    let mut off: i32 = resp_end;
+
+    // 2. Masked TEXT frame ("hello sting ws!") -> unmasked echo.
+    let mask_key: u32 = 0x37FA213D as u32;
+    buf_clear(tx);
+    buf_clear(payload);
+    if push_str_bytes(payload, "hello sting ws!") != 0 { return 8; }
+    if ws_encode_frame(WS_OP_TEXT, mask_key, 1, payload, tx) != 0 { return 9; }
+    if !write_all(client, tx).is_ok() { return 10; }
+
+    buf_clear(payload);
+    let f_echo: WsFrame = read_next_ws_frame(client, rx, off, payload).unwrap();
+    off = off + f_echo.frame_len;
+    if f_echo.opcode != WS_OP_TEXT || f_echo.masked != 0 { return 11; }
+    if buf_eq_str(payload, "hello sting ws!") == 0 { return 12; }
+
+    // 3. Masked PING ("ping!") -> unmasked PONG ("ping!").
+    buf_clear(tx);
+    buf_clear(payload);
+    if push_str_bytes(payload, "ping!") != 0 { return 13; }
+    if ws_encode_frame(WS_OP_PING, 0x11223344 as u32, 1, payload, tx) != 0 { return 14; }
+    if !write_all(client, tx).is_ok() { return 15; }
+
+    buf_clear(payload);
+    let f_pong: WsFrame = read_next_ws_frame(client, rx, off, payload).unwrap();
+    off = off + f_pong.frame_len;
+    if f_pong.opcode != WS_OP_PONG || f_pong.masked != 0 { return 16; }
+    if buf_eq_str(payload, "ping!") == 0 { return 17; }
+
+    // 4. Masked Close(1000) -> Close(1000) ack.
+    buf_clear(tx);
+    buf_clear(payload);
+    if buf_push(payload, 3) != 0 || buf_push(payload, 232) != 0 { return 18; }
+    if ws_encode_frame(WS_OP_CLOSE, 0xAABBCCDD as u32, 1, payload, tx) != 0 { return 19; }
+    if !write_all(client, tx).is_ok() { return 20; }
+
+    buf_clear(payload);
+    let f_close: WsFrame = read_next_ws_frame(client, rx, off, payload).unwrap();
+    if f_close.opcode != WS_OP_CLOSE || f_close.masked != 0 || f_close.payload_len != 2 { return 21; }
+    if buf_get(payload, 0) * 256 + buf_get(payload, 1) != 1000 { return 22; }
+
+    tcp_close(client);
+    let srv_rc: i32 = join(srv);
+    tcp_close(listener);
+    ready_ch.free();
+    buf_free(tx);
+    buf_free(rx);
+    buf_free(payload);
+
+    if srv_rc != 0 { return 100 + srv_rc; }
+    print_str("WS_TCP_ECHO_OK\n");
+    return 0;
+}

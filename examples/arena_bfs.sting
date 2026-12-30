@@ -1,0 +1,222 @@
+// examples/arena_bfs.sting
+// Flat index-based arena node pool & BFS shortest path (zero pointers, zero GC).
+// Exercises: SoA `Vec<i32>` columns + intrusive LIFO free list + parallel CSR-like
+// edge arrays (`edge_to`/`edge_next`), inherent `impl`, non-Copy struct returned by
+// value, `&NodePool`/`&mut self` borrows, `Map<i32, i32>` visited set, `for` ranges,
+// and 100-iter auto-`Drop` churn stress.
+// Pre-graduation snapshot (`app-arena-pool`, autodev_arena_bfs.sting, attempt 1):
+//   check=4.66ms, build=285.3ms, run_med=2.461ms, stripped=26,760B, loc=225, nbnc=191.
+
+struct NodePool {
+    first: Vec<i32>,
+    free_next: Vec<i32>,
+    edge_next: Vec<i32>,
+    edge_to: Vec<i32>,
+    free_head: i32,
+    live: i32,
+    cap: i32,
+}
+
+impl NodePool {
+    fn new(n: i32) -> Self {
+        let mut first: Vec<i32> = Vec::new::<i32>();
+        let mut fnext: Vec<i32> = Vec::new::<i32>();
+        let mut i = 0;
+        while i < n {
+            first.push(-1);
+            fnext.push(i + 1);
+            i += 1;
+        }
+        if n > 0 { fnext[n - 1] = -1; }
+        Self {
+            first: first,
+            free_next: fnext,
+            edge_next: Vec::new::<i32>(),
+            edge_to: Vec::new::<i32>(),
+            free_head: 0,
+            live: 0,
+            cap: n,
+        }
+    }
+
+    fn alloc(&mut self) -> i32 {
+        let h = self.free_head;
+        if h < 0 { return -1; }
+        self.free_head = self.free_next[h];
+        self.first[h] = -1;
+        self.live += 1;
+        h
+    }
+
+    fn release(&mut self, id: i32) {
+        if id >= 0 && id < self.cap {
+            self.free_next[id] = self.free_head;
+            self.free_head = id;
+            self.first[id] = -1;
+            self.live -= 1;
+        }
+    }
+
+    fn link(&mut self, u: i32, v: i32) {
+        let e = self.edge_to.len();
+        let nx = self.first[u];
+        self.edge_to.push(v);
+        self.edge_next.push(nx);
+        self.first[u] = e;
+    }
+
+    fn bidir(&mut self, u: i32, v: i32) {
+        self.link(u, v);
+        self.link(v, u);
+    }
+}
+
+// Index-only BFS: no references into the arena; Map<i32, i32> guards cycles/self-loops.
+fn bfs(a: &NodePool, src: i32, dst: i32) -> i32 {
+    let mut dist = Map::new::<i32, i32>();
+    let mut q: Vec<i32> = Vec::new::<i32>();
+    dist.insert(src, 0);
+    q.push(src);
+    let mut qi = 0;
+    while qi < q.len() {
+        let u = q[qi];
+        qi += 1;
+        if u == dst { return dist.get_or(u, -1); }
+        let du = dist.get_or(u, 0);
+        let mut e = a.first[u];
+        while e >= 0 {
+            let v = a.edge_to[e];
+            if !dist.contains(v) {
+                dist.insert(v, du + 1);
+                q.push(v);
+            }
+            e = a.edge_next[e];
+        }
+    }
+    -1
+}
+
+// 20 nodes: path 0-1-...-19, chords 0-5, 2-9, 4-13, 6-16, 8-12,
+// plus head-of-list self-loop 3->3 and duplicate edge 0->1.
+fn build() -> NodePool {
+    let mut a = NodePool::new(20);
+    for p in 0..20 { assert(a.alloc() == p); }
+    assert(a.alloc() == -1);
+    for p in 1..20 { a.bidir(p - 1, p); }
+    a.bidir(0, 5);
+    a.bidir(2, 9);
+    a.bidir(4, 13);
+    a.bidir(6, 16);
+    a.bidir(8, 12);
+    a.link(3, 3);
+    a.link(0, 1);
+    a
+}
+
+// Free-list LIFO order, exhaustion, bounds guard, and reclaim.
+fn churn() -> i32 {
+    let mut t = NodePool::new(4);
+    assert(t.live == 0);
+    assert(t.alloc() == 0);
+    assert(t.alloc() == 1);
+    assert(t.alloc() == 2);
+    assert(t.alloc() == 3);
+    assert(t.live == 4);
+    assert(t.alloc() == -1);
+    t.release(-1);
+    t.release(4);
+    assert(t.live == 4);
+    t.release(1);
+    t.release(3);
+    assert(t.live == 2);
+    assert(t.alloc() == 3);
+    assert(t.alloc() == 1);
+    assert(t.alloc() == -1);
+    t.release(0);
+    assert(t.live == 3);
+    assert(t.first[0] == -1);
+    assert(t.alloc() == 0);
+    assert(t.live == 4);
+    0
+}
+
+fn main() -> i32 {
+    let a = build();
+    assert(a.cap == 20);
+    assert(a.live == 20);
+    assert(a.edge_to.len() == 50);
+    assert(a.edge_next.len() == 50);
+
+    // Exact BFS distances from node 0 (path + chords + dup edge 0->1).
+    assert(bfs(&a, 0, 0) == 0);
+    assert(bfs(&a, 0, 1) == 1);
+    assert(bfs(&a, 0, 2) == 2);
+    assert(bfs(&a, 0, 3) == 3);
+    assert(bfs(&a, 0, 4) == 2);
+    assert(bfs(&a, 0, 5) == 1);
+    assert(bfs(&a, 0, 6) == 2);
+    assert(bfs(&a, 0, 7) == 3);
+    assert(bfs(&a, 0, 8) == 4);
+    assert(bfs(&a, 0, 9) == 3);
+    assert(bfs(&a, 0, 10) == 4);
+    assert(bfs(&a, 0, 11) == 5);
+    assert(bfs(&a, 0, 12) == 4);
+    assert(bfs(&a, 0, 13) == 3);
+    assert(bfs(&a, 0, 14) == 4);
+    assert(bfs(&a, 0, 15) == 4);
+    assert(bfs(&a, 0, 16) == 3);
+    assert(bfs(&a, 0, 17) == 4);
+    assert(bfs(&a, 0, 18) == 5);
+    assert(bfs(&a, 0, 19) == 6);
+
+    // Reverse, cross-graph, and real self-loop traversal (3->3 sits at head of first[3]).
+    assert(bfs(&a, 19, 0) == 6);
+    assert(bfs(&a, 12, 4) == 2);
+    assert(bfs(&a, 12, 19) == 7);
+    assert(bfs(&a, 16, 9) == 4);
+    assert(bfs(&a, 3, 3) == 0);
+    assert(bfs(&a, 3, 4) == 1);
+    assert(bfs(&a, 3, 2) == 1);
+    assert(bfs(&a, 3, 13) == 2);
+
+    // Unreachable component, including an isolated node with a self-loop.
+    let mut g = NodePool::new(3);
+    for _ in 0..3 { g.alloc(); }
+    g.bidir(0, 1);
+    g.link(2, 2);
+    assert(bfs(&g, 0, 2) == -1);
+    assert(bfs(&g, 2, 0) == -1);
+    assert(bfs(&g, 0, 1) == 1);
+
+    // 100-iter stress: build -> BFS -> churn -> release/re-alloc -> auto-Drop.
+    for _ in 0..100 {
+        let mut b = build();
+        assert(bfs(&b, 0, 19) == 6);
+        assert(bfs(&b, 3, 4) == 1);
+        assert(bfs(&b, 19, 12) == 7);
+        assert(bfs(&b, 5, 16) == 2);
+        assert(churn() == 0);
+        assert(b.live == 20);
+        assert(b.edge_to.len() == 50);
+        assert(b.alloc() == -1);
+        b.release(19);
+        assert(b.live == 19);
+        assert(b.alloc() == 19);
+        assert(b.live == 20);
+        b.release(19);
+        assert(b.live == 19);
+    }
+
+    // Post-stress sanity check.
+    let mut z = NodePool::new(2);
+    assert(z.alloc() == 0);
+    assert(z.alloc() == 1);
+    assert(z.alloc() == -1);
+    z.release(0);
+    assert(z.live == 1);
+    assert(z.alloc() == 0);
+    assert(z.live == 2);
+
+    print_str("ARENA_BFS PASS\n");
+    0
+}

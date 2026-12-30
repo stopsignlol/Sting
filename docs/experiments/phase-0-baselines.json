@@ -1,0 +1,167 @@
+{
+  "date": "2026-12-21",
+  "official": true,
+  "shell_in_timed_path": false,
+  "timer": "std::time::Instant",
+  "timer_note": "On rustc 1.98.1 Windows, Instant::now reads QueryPerformanceCounter through the standard library. This binary does not call the counter itself and does not copy that source.",
+  "runs": 21,
+  "warmup_excluded": 1,
+  "median_definition": "middle value of the sorted sample; the run count is odd, so the median is an observed sample",
+  "variance_definition": "sample variance with Bessel correction, sum((x-mean)^2)/(n-1), unit nanoseconds squared",
+  "host": {
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "toolchains": {
+    "rustc": {
+      "timed_path": "C:\\Users\\Crusher\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\bin\\rustc.exe",
+      "path_proxy": "C:\\Users\\Crusher\\.cargo\\bin\\rustc.exe",
+      "version_text": "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\ncommit-hash: 48a229ceaefd4985c50990b14116b6d856af0985\ncommit-date: 2026-09-01\nhost: x86_64-pc-windows-msvc\nrelease: 1.98.1\nLLVM version: 22.1.8"
+    },
+    "go": {
+      "path": "C:\\Program Files\\Go\\bin\\go.exe",
+      "version": "go version go1.27.1 windows/amd64",
+      "env_before_explicit_flags": {
+        "CGO_ENABLED": "0",
+        "GOCACHE": "C:\\Users\\Crusher\\AppData\\Local\\go-build",
+        "GOFLAGS": "",
+        "GOTOOLCHAIN": "auto",
+        "GO111MODULE": ""
+      },
+      "explicit_child_env": {"CGO_ENABLED": "0", "GOTOOLCHAIN": "local"}
+    },
+    "c": {
+      "status": "measured",
+      "kind": "cl",
+      "path": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\bin\\Hostx64\\x64\\cl.exe",
+      "version": "Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35228 for x64",
+      "environment": "replaced with the environment printed by vcvars64.bat; capture used cmd.exe and is not a sample",
+      "lookups": [
+        "cl on PATH: not found",
+        "clang on PATH: not found",
+        "gcc on PATH: not found",
+        "zig on PATH: not found",
+        "vswhere: C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe",
+        "cl via vswhere: C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\bin\\Hostx64\\x64\\cl.exe"
+      ]
+    }
+  },
+  "workloads": [
+    {
+      "name": "hello_compile_rust",
+      "class": "compile",
+      "baseline": "rustc",
+      "command": ["C:\\Users\\Crusher\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\bin\\rustc.exe", "-Cincremental=off", "-Copt-level=0", "-o", "hello-rs-{n}.exe", "hello.rs"],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\rust-compile",
+      "notes": "Direct rustc, not the rustup proxy. opt-level 0 and incremental off are explicit. Other rustc flags stay at compiler defaults. Each sample is one rustc process and writes hello-rs-{n}.exe, where n is 0 for the warmup and 1..=runs for the samples. A distinct output file avoids a Windows lock on the previous exe. Stdout and stderr are piped so a failed compile keeps its diagnostic. The warmup binary is run once, untimed, to check that it prints hello.",
+      "n": 21,
+      "warmup_ns": [439250600],
+      "median_ns": 602525000,
+      "mean_ns": 691281309.5238096,
+      "sample_variance_ns2": 57951568966103896,
+      "sample_stddev_ns": 240731321.11568677,
+      "min_ns": 441749300,
+      "max_ns": 1238902600,
+      "samples_ns": [456004700, 819918400, 868676200, 931299900, 521343000, 502191100, 1025338300, 806499900, 1238902600, 497075300, 441749300, 699906000, 546647900, 602525000, 607933600, 510233400, 500208300, 453850700, 598900100, 1179520900, 708182900]
+    },
+    {
+      "name": "hello_compile_go",
+      "class": "compile",
+      "baseline": "go",
+      "command": ["C:\\Program Files\\Go\\bin\\go.exe", "build", "-o", "hello-go-{n}.exe", "."],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\go-compile",
+      "notes": "go build of the hello fixture. Each sample rewrites hello.go with a unique // nonce comment before the timer starts, so the main package misses the build cache. The standard library stays in the existing GOCACHE. Each sample writes hello-go-{n}.exe. Child env sets CGO_ENABLED=0 and GOTOOLCHAIN=local. Stdout and stderr are piped. The warmup binary is run once, untimed, to check that it prints hello.",
+      "n": 21,
+      "warmup_ns": [1083926400],
+      "median_ns": 1271478900,
+      "mean_ns": 1295483438.0952382,
+      "sample_variance_ns2": 10288485501862478,
+      "sample_stddev_ns": 101432171.92716755,
+      "min_ns": 1194816800,
+      "max_ns": 1602044600,
+      "samples_ns": [1249022100, 1304628800, 1274371400, 1537465800, 1224429400, 1242059100, 1304336400, 1263919600, 1194816800, 1370579700, 1602044600, 1253166900, 1232309400, 1323334900, 1284534800, 1271478900, 1316203500, 1293348900, 1209270400, 1201690200, 1252140600]
+    },
+    {
+      "name": "hello_compile_c",
+      "class": "compile",
+      "baseline": "c",
+      "command": ["C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\bin\\Hostx64\\x64\\cl.exe", "/nologo", "/Od", "/MT", "/TC", "/Fd:hello-c-{n}.pdb", "/Fo:hello-c-{n}.obj", "/Fe:hello-c-{n}.exe", "hello.c"],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\c-compile",
+      "notes": "cl compile of hello.c. Flags are fixed before the run. Each sample writes hello-c-{n}.exe. cl uses the environment captured from vcvars64.bat; that capture is not timed. Stdout and stderr are piped. The warmup binary is run once, untimed, to check that it prints hello.",
+      "n": 21,
+      "warmup_ns": [315372100],
+      "median_ns": 327195800,
+      "mean_ns": 351769666.6666667,
+      "sample_variance_ns2": 3918260621718333.5,
+      "sample_stddev_ns": 62596011.22849868,
+      "min_ns": 274068400,
+      "max_ns": 504428100,
+      "samples_ns": [277843100, 357115000, 448277400, 316659500, 293747800, 504428100, 459061700, 324008800, 359496500, 389725800, 343482500, 385195100, 322046000, 379830600, 304167300, 305390300, 309207900, 327195800, 297695800, 274068400, 408519600]
+    },
+    {
+      "name": "process_startup_rust",
+      "class": "serial",
+      "baseline": "rust-static",
+      "command": ["C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\rust-startup\\empty-rs.exe"],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\rust-startup",
+      "notes": "Wall time of the already-built empty Rust program, from Instant before CreateProcess until the child is reaped. Build command, not a sample: C:\\Users\\Crusher\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\bin\\rustc.exe -Cincremental=off -Copt-level=0 -Ctarget-feature=+crt-static -o empty-rs.exe empty.rs. One untimed functional spawn checks exit status, then one warmup spawn is excluded, then the measured spawns run. Standard I/O is null, so there are no pipes in the sample. This is process lifetime of an empty main, not kernel process-creation latency alone.",
+      "n": 21,
+      "warmup_ns": [10089300],
+      "median_ns": 10390000,
+      "mean_ns": 10643185.714285715,
+      "sample_variance_ns2": 978994761285.7145,
+      "sample_stddev_ns": 989441.6411722898,
+      "min_ns": 9813000,
+      "max_ns": 13472200,
+      "samples_ns": [10027000, 10396000, 10713800, 13472200, 13458800, 10666800, 10106400, 9973200, 10417100, 10440300, 10297200, 10547900, 10390000, 10125800, 9886800, 10270500, 9813000, 11070900, 10378500, 10186300, 10868400]
+    },
+    {
+      "name": "process_startup_go",
+      "class": "serial",
+      "baseline": "go",
+      "command": ["C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\go-startup\\empty-go.exe"],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\go-startup",
+      "notes": "Wall time of the already-built empty Go program. Built once with CGO_ENABLED=0 and GOTOOLCHAIN=local. The build is not a sample. One untimed functional spawn, one excluded warmup, then measured spawns. Standard I/O is null. With cgo disabled the Go runtime is statically linked and still imports Windows system DLLs.",
+      "n": 21,
+      "warmup_ns": [14417000],
+      "median_ns": 13774500,
+      "mean_ns": 13939719.047619049,
+      "sample_variance_ns2": 620486210619.0476,
+      "sample_stddev_ns": 787709.4709466477,
+      "min_ns": 13024000,
+      "max_ns": 16698600,
+      "samples_ns": [14200500, 13741900, 14423000, 13856100, 14523900, 13781400, 13774500, 14305400, 13701500, 13291600, 13052000, 13660300, 14095100, 16698600, 13024000, 13722800, 13391100, 13430500, 14722000, 13249600, 14088300]
+    },
+    {
+      "name": "process_startup_c",
+      "class": "serial",
+      "baseline": "c-static-crt",
+      "command": ["C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\c-startup\\empty-c.exe"],
+      "cwd": "C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\c-startup",
+      "notes": "Wall time of the already-built empty C program. Build command, not a sample: C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207\\bin\\Hostx64\\x64\\cl.exe /nologo /Od /MT /TC /Fd:empty-c.pdb /Fo:empty-c.obj /Fe:empty-c.exe empty.c. For cl, /Od /MT selects the static CRT. One untimed functional spawn, one excluded warmup, then measured spawns. Standard I/O is null. The process still imports Windows system DLLs such as kernel32.",
+      "n": 21,
+      "warmup_ns": [10282200],
+      "median_ns": 10215600,
+      "mean_ns": 10235695.238095239,
+      "sample_variance_ns2": 91198882476.19048,
+      "sample_stddev_ns": 301991.52715960506,
+      "min_ns": 9712700,
+      "max_ns": 10964400,
+      "samples_ns": [10869500, 10264400, 10457800, 10328700, 10340300, 10107000, 10010500, 10074700, 9712700, 10215600, 10515900, 10180900, 10258300, 10159400, 10174100, 10049400, 10284800, 9719000, 10964400, 9995500, 10266700]
+    }
+  ],
+  "startup_binary_dependents": [
+    {
+      "name": "empty-rs.exe",
+      "dumpbin": "\r\nDump of file C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\rust-startup\\empty-rs.exe\r\n\r\nFile Type: EXECUTABLE IMAGE\r\n\r\n  Image has the following dependencies:\r\n\r\n    api-ms-win-core-synch-l1-2-0.dll\r\n    KERNEL32.dll\r\n    ntdll.dll\r\n\r\n  Summary\r\n\r\n        2000 .data\r\n        1000 .fptable\r\n        2000 .pdata\r\n       12000 .rdata\r\n        1000 .reloc\r\n       23000 .text"
+    },
+    {
+      "name": "empty-go.exe",
+      "dumpbin": "\r\nDump of file C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\go-startup\\empty-go.exe\r\n\r\nFile Type: EXECUTABLE IMAGE\r\n\r\n  Image has the following dependencies:\r\n\r\n    kernel32.dll\r\n\r\n  Summary\r\n\r\n       51000 .data\r\n        1000 .debug_gdb_scripts\r\n        1000 .idata\r\n        4000 .pdata\r\n       A1000 .rdata\r\n        3000 .reloc\r\n       16000 .symtab\r\n       7C000 .text\r\n        1000 .xdata\r\n        1000 .zdebug_abbrev\r\n        1000 .zdebug_addr\r\n        6000 .zdebug_frame\r\n       3A000 .zdebug_info\r\n       20000 .zdebug_line\r\n       17000 .zdebug_loclists\r\n        F000 .zdebug_rnglists"
+    },
+    {
+      "name": "empty-c.exe",
+      "dumpbin": "\r\nDump of file C:\\Users\\Crusher\\AppData\\Local\\Temp\\sting-phase0-harness\\c-startup\\empty-c.exe\r\n\r\nFile Type: EXECUTABLE IMAGE\r\n\r\n  Image has the following dependencies:\r\n\r\n    KERNEL32.dll\r\n\r\n  Summary\r\n\r\n        2000 .data\r\n        1000 .fptable\r\n        1000 .pdata\r\n        A000 .rdata\r\n        1000 .reloc\r\n        F000 .text"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+# M4 proof fixture: certificate binding is correct, but x is declared as a
+# fixed-width machine integer. The proof checker only accepts exact
+# mathematical integers (`int`); an equality over unbounded integers cannot
+# silently justify a claim about fixed-width machine integers (PLAN.md section 3).
+# Expected outcome: invalid-certificate (type mismatch)
+proposition: x + 0 = x
+types: x: i32
+certificate: 8af93760ed0514db1dc9906df62ab06405c2c6b27def0b63096ef6d183ff93aa
+steps:
+  s1: x + 0 = x by normalize
