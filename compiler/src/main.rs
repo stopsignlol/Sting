@@ -62,6 +62,21 @@ fn emit_err(err: &sting::diag::CompileError, format: &ErrorFormat) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Ok(handle) = std::thread::Builder::new()
+        .name("sting-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_main)
+    {
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
+        return;
+    }
+    run_main();
+}
+
+fn run_main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if raw_args.first().map(|s| s.as_str()) == Some("proof") {
         process::exit(sting::proof::run_cli(&raw_args[1..]));
