@@ -609,6 +609,7 @@ pub fn compile_c_to_wasm(
     )))
 }
 
+#[cfg(not(windows))]
 pub(crate) fn find_unix_cc() -> Result<&'static str, CompileError> {
     for candidate in ["cc", "gcc", "clang"] {
         if let Ok(out) = Command::new(candidate).arg("--version").output() {
